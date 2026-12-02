@@ -326,3 +326,17 @@ test("invocation logs are on, whatever upstream sets", () => {
   assert.equal(noBlock.observability.enabled, true);
   assert.equal(noBlock.observability.logs.invocation_logs, true);
 });
+
+// Upstream added a per-minute cron (discussion push, upstream 08b9489ecf) under [env.*.triggers],
+// which `delete cfg.env` drops. A top-level [triggers] would otherwise pass through: 1,440 extra
+// invocations a day against the Free plan's account-wide 100k requests, running upstream's
+// scheduled() handler.
+test("upstream's cron triggers are dropped on both plans", () => {
+  const toml = fixture.replace("[vars]\n", '[triggers]\ncrons = ["* * * * *"]\n\n[vars]\n');
+  assert.deepEqual({ ...parse(toml).triggers }, { crons: ["* * * * *"] }, "the fixture edit took");
+  for (const plan of ["free", "paid"]) {
+    const out = render({ upstreamToml: toml, settings: { ...settings, plan } });
+    assert.equal("triggers" in out, false, plan);
+    assert.equal(out.vars.COGNITO_CLIENT_ID, "69cs1lgme7p8kbgld8n5kseii6", `${plan}: [vars] after it is kept`);
+  }
+});

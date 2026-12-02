@@ -67,6 +67,11 @@ export function renderWrangler({ upstreamToml, settings, tofuOutputs, hostname }
   // Upstream's Worker Loader only served its /mcp code mode, which is removed
   // (patch 0020), so neither plan binds it.
   delete cfg.worker_loaders;
+  // Upstream's per-minute cron (discussion push, upstream 08b9489ecf) runs its scheduled()
+  // handler 1,440 times a day against the Free plan's account-wide 100k Worker requests.
+  // Upstream puts it under [env.*.triggers], dropped with cfg.env above; this drops a
+  // top-level one too, so neither plan deploys a cron for the sync Worker.
+  delete cfg.triggers;
   if (settings.plan === "free") {
     delete cfg.limits;
   } else if (settings.plan !== "paid") {
