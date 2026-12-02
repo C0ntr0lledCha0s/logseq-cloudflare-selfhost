@@ -23,23 +23,47 @@ const skip = !existsSync(bundle)
 
 const leftovers = () => readdirSync(tmpdir()).filter((n) => n.startsWith("release-query-check-"));
 
-test("points the bundle's Cloudflare, Sentry and mldoc imports at stubs and leaves path alone", async () => {
+test("points the bundle's Cloudflare, Sentry, mldoc and emoji-data imports at local modules and leaves path alone", async () => {
   const { rewriteImports } = await import(script);
   const src =
-    'import*as a from"mldoc";import*as b from"cloudflare:workers";import*as c from"@sentry/cloudflare";import*as d from"path";var x=from","';
+    'import*as a from"mldoc";import*as b from"cloudflare:workers";import*as c from"@sentry/cloudflare";import*as e from"@emoji-mart/data";import*as d from"path";var x=from","';
   const out = rewriteImports(src);
   assert.match(out, /from"\.\/stub-0\.mjs"/);
   assert.match(out, /from"\.\/stub-1\.mjs"/);
   assert.match(out, /from"\.\/stub-2\.mjs"/);
+  assert.match(out, /from"\.\/stub-3\.mjs"/);
   assert.match(out, /from"path"/);
   assert.match(out, /from","/, "a string that merely starts with from is untouched");
-  assert.doesNotMatch(out, /from"(mldoc|cloudflare:workers|@sentry\/cloudflare)"/);
+  assert.doesNotMatch(out, /from"(mldoc|cloudflare:workers|@sentry\/cloudflare|@emoji-mart\/data)"/);
 });
 
 test("refuses a bundle whose imports changed, naming the import", async () => {
   const { rewriteImports } = await import(script);
   assert.throws(() => rewriteImports('import*as a from"mldoc";import*as c from"@sentry/cloudflare";'), /cloudflare:workers/);
 });
+
+const emojiData = join(upstream, "deps", "db-sync", "node_modules", "@emoji-mart", "data", "package.json");
+test(
+  "a bundle copied to a temporary directory still loads @emoji-mart/data as a namespace with its keys",
+  { skip: existsSync(emojiData) ? false : ".upstream has no @emoji-mart/data: scripts/build.sh .upstream" },
+  async () => {
+    const { importReleaseBundle } = await import(script);
+    const dir = mkdtempSync(join(tmpdir(), "emoji-bundle-"));
+    try {
+      const fake = join(dir, "main.js");
+      writeFileSync(
+        fake,
+        'import*as a from"mldoc";import*as b from"cloudflare:workers";import*as c from"@sentry/cloudflare";import*as e from"@emoji-mart/data";' +
+          'export const SyncDO = e.emojis.heart.skins[0].native;',
+      );
+      const { SyncDO, close } = await importReleaseBundle(upstream, fake);
+      close();
+      assert.equal(SyncDO, "\u2764\ufe0f");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("assertPlanAndWork accepts plan and work naming each bound, and refuses a missing one or a Datalog echo", async () => {
   const { assertPlanAndWork, MEETING_BOUNDS } = await import(script);

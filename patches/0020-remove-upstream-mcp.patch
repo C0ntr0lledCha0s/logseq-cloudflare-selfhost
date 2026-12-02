@@ -1,8 +1,8 @@
 diff --git a/deps/db-sync/worker/entry.mjs b/deps/db-sync/worker/entry.mjs
-index cb0c8ba33..293b4718f 100644
+index 690e216..e70b485 100644
 --- a/deps/db-sync/worker/entry.mjs
 +++ b/deps/db-sync/worker/entry.mjs
-@@ -1,194 +1,8 @@
+@@ -1,195 +1,9 @@
 -import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 -import { openApiMcpServer } from "@cloudflare/codemode/mcp";
 -import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -16,6 +16,7 @@ index cb0c8ba33..293b4718f 100644
 -  assetImageResource,
 -  assetImageResult,
 -} from "./asset_image.mjs";
+ import { processDiscussionPush } from "./discussion_push.mjs";
  import { apiDocsResponse } from "./api_docs.mjs";
 -import { logseqIconResponse, setLogseqMcpServerInfoIcons } from "./logseq_icon.mjs";
 -import { ensureMcpAcceptHeader } from "./mcp_request.mjs";
@@ -195,9 +196,9 @@ index cb0c8ba33..293b4718f 100644
 -}
 -
  export default {
-   async fetch(request, env, ctx) {
-     const path = new URL(request.url).pathname;
-@@ -196,22 +10,6 @@ export default {
+   scheduled(_controller, env, ctx) {
+     ctx.waitUntil(processDiscussionPush(env));
+@@ -200,22 +14,6 @@ export default {
      if (challengeResponse) return challengeResponse;
      const docsResponse = apiDocsResponse(path, apiDocsHtml);
      if (docsResponse) return docsResponse;
