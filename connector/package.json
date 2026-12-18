@@ -9,7 +9,9 @@
     "types": "wrangler types --config wrangler.test.jsonc --no-include-runtime --strict-vars=false",
     "typecheck": "tsc --noEmit",
     "check:manifest": "node scripts/check-tools-manifest.mjs",
-    "update:manifest": "node scripts/check-tools-manifest.mjs --write"
+    "update:manifest": "node scripts/check-tools-manifest.mjs --write",
+    "check:skill": "node scripts/build-skill.mjs",
+    "update:skill": "node scripts/build-skill.mjs --write"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.2.4",
