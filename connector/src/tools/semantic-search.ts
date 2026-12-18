@@ -25,6 +25,7 @@ import {
   mergeKeywordLists,
   memoryFactors,
   phraseFirst,
+  pickMember,
 } from "../semantic/ranking";
 import { reciprocalRankFusion } from "../semantic/rrf";
 import { statusFields } from "../semantic/status";
@@ -264,32 +265,24 @@ export async function hybridSearch(deps: HybridSearchDeps, args: HybridSearchArg
     deps.store.state(graph.graphId),
     deps.store.counts(graph.graphId),
   ]);
-  const byVector = new Map(blocks.map((b) => [b.vectorId, b]));
   const byUuid = new Map(blocks.map((b) => [b.uuid, b]));
+  const tag = args.tag?.toLowerCase();
+  const allowed = (uuid: string) => tag === undefined || (byUuid.get(uuid)?.tags.includes(tag) ?? false);
+  const pickedHits = vectorHits(blocks, vectorMatches, args.q, tag);
   // Memory mode or updated_after: one signals request for the candidates that survived the deleted-row filter, semantic first.
   let signals = new Map<string, RankingSignal>();
   if (memory || cutoff !== undefined) {
-    const candidates = [
-      ...new Set([...vectorMatches.flatMap((m) => byVector.get(m.id)?.uuid ?? []), ...keyword.map((k) => k.uuid)]),
-    ].slice(0, SIGNALS_LIMIT);
+    const candidates = [...new Set([...pickedHits.map((h) => h.uuid), ...keyword.map((k) => k.uuid)])].slice(0, SIGNALS_LIMIT);
     if (candidates.length > 0) {
       signals = await fetchSignals(deps.access, args.graph, graph.graphId, graph.pat, candidates, args.demote_property?.property);
     }
   }
-  const tag = args.tag?.toLowerCase();
-  const allowed = (uuid: string) => tag === undefined || (byUuid.get(uuid)?.tags.includes(tag) ?? false);
   // updated_after keeps a hit updated at or after the cutoff; a missing uuid or a null updated-at is dropped.
   const recent = (uuid: string) => {
     const updatedAt = signals.get(uuid)?.updatedAt;
     return cutoff === undefined || (updatedAt != null && updatedAt >= cutoff);
   };
-  // A vector whose row is gone was deleted moments ago (Vectorize mutations are asynchronous).
-  const semanticHits = vectorMatches
-    .flatMap(({ id, similarity }) => {
-      const uuid = byVector.get(id)?.uuid;
-      return uuid === undefined ? [] : [{ uuid, similarity }];
-    })
-    .filter((h) => allowed(h.uuid));
+  const semanticHits = pickedHits;
   const taggedKeyword = keyword.map((k) => k.uuid).filter(allowed);
   const recentHits = semanticHits.filter((h) => recent(h.uuid));
   const keywordUuids = taggedKeyword.filter(recent);
@@ -355,6 +348,32 @@ export async function hybridSearch(deps: HybridSearchDeps, args: HybridSearchArg
     ...(cutoff === undefined ? {} : { "before-updated-after": tooOld }),
     ...(min === undefined ? {} : { "below-min-similarity": recentHits.length - floored.length }),
   };
+}
+
+/**
+ * The semantic leg's hits, in vector order (spec 2026-12-03 section 3.5). A section id maps to the one
+ * member `pickMember` chooses (with `tag`, a member carrying it, else the section is dropped); a retired
+ * block id to its own row while it carries that tag. An id with no row is dropped: a vector whose rows
+ * are gone was deleted moments ago (Vectorize mutations are asynchronous). A uuid picked twice keeps
+ * its best semantic rank.
+ */
+function vectorHits(blocks: StoredBlock[], matches: SemanticMatch[], q: string, tag: string | undefined): { uuid: string; similarity: number }[] {
+  const bySection = new Map<string, StoredBlock[]>();
+  const retired = new Map<string, StoredBlock>();
+  for (const b of blocks) {
+    if (b.sectionVectorId !== null) bySection.set(b.sectionVectorId, [...(bySection.get(b.sectionVectorId) ?? []), b]);
+    if (b.retired) retired.set(b.vectorId, b);
+  }
+  const seen = new Set<string>();
+  const hits: { uuid: string; similarity: number }[] = [];
+  for (const { id, similarity } of matches) {
+    const members = bySection.get(id);
+    const row = members ? pickMember(q, members, tag) : retired.get(id);
+    if (row === undefined || (tag !== undefined && !row.tags.includes(tag)) || seen.has(row.uuid)) continue;
+    seen.add(row.uuid);
+    hits.push({ uuid: row.uuid, similarity });
+  }
+  return hits;
 }
 
 /** A memory-mode hit's factors as reported: relevance at 5 dp, the factors at 3 dp, and the raw signal. */

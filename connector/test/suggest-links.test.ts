@@ -1586,19 +1586,39 @@ describe("suggest_links tool", () => {
     const JOURNAL = "00000000-0000-4000-8000-0000000000aa";
     let hit = 0;
 
-    /** One indexed block on `page`, stored in D1 and in the fake index at similarity `cos` to any draft. */
-    async function indexed(page: string, cos: number, title = "x"): Promise<string> {
+    /**
+     * One indexed block on `page`, alone in its own section (each call a new section ordinal), stored by
+     * the real store in D1 and in the fake index at similarity `cos` to any draft. With `retired`, it is
+     * instead a block vector from before migration 0009, still recorded in semantic_retired_vectors.
+     */
+    async function indexed(page: string, cos: number, title = "x", retired = false): Promise<string> {
       hit += 1;
-      const vectorId = `v-${hit}`;
       const uuid = `00000000-0000-4000-9000-${hit.toString(16).padStart(12, "0")}`;
       const store = new SemanticStore(env.DB);
       // The indexer leases a graph, creating its state row, before it writes any block.
       if (!(await store.state(WORK_ID))) await store.lease(WORK_ID, 0, 0);
+      const blockId = `b-${hit}`;
       await store.commit({
-        upserts: [{ vectorId, uuid, pageId: page, pageTitle: title, breadcrumb: [], text: "t", tags: [], document: "t", hash: "h", private: false }],
+        upserts: [{ vectorId: blockId, uuid, pageId: page, pageTitle: title, breadcrumb: [], text: "t", tags: [], document: "t", hash: "h", private: false }],
         deleteVectorIds: [],
         state: initialState(WORK_ID),
       });
+      let vectorId = blockId;
+      if (retired) {
+        await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) VALUES (?, ?)").bind(blockId, WORK_ID).run();
+      } else {
+        vectorId = `s-${hit}`;
+        await store.commitSections({
+          graphId: WORK_ID,
+          pageUuid: page,
+          upserts: [{ vectorId, ordinal: hit, hash: "h", members: 1, words: 1 }],
+          deleteSectionIds: [],
+          members: [{ sectionVectorId: vectorId, uuids: [uuid] }],
+          deleteRetiredIds: [],
+          day: "2026-12-18",
+          embedded: 1,
+        });
+      }
       await vectors.upsert([{ id: vectorId, values: unitAt(cos), namespace: WORK_ID }]);
       return vectorId;
     }
@@ -1663,6 +1683,40 @@ describe("suggest_links tool", () => {
         ["Head of Sales", 0.9],
         ["Māori Health", 0.7],
       ]);
+    });
+
+    // Plan 2026-12-18 stage 3: the same fixture as block vectors from before the switch (retired ids,
+    // as migration 0009 leaves them) and as sections gives the list recorded on the starting tree.
+    it.each([["block vectors from before the switch (retired)", true], ["sections", false]])(
+      "returns the same pages from %s as before the switch",
+      async (_label, retired) => {
+        for (const [page, cos] of [
+          [WI, 0.99], [JOURNAL, 0.98], [SECRET, 0.97], [HOS, 0.6], [HOS, 0.95], [MH, 0.94], [IST, 0.93], [OPS, 0.92], [OPS_INTEL, 0.91], [OI_PAGE, 0.5], [WF, 0.4],
+        ] as const) {
+          await indexed(page, cos, "x", retired);
+        }
+        await warm();
+        const { body } = await suggestOk({ text: "Notes on Workflow Intelligence.", related: true });
+        // Recorded on the starting tree (448fde2), where every vector was a block's.
+        expect(relatedOf(body)).toEqual([
+          ["Head of Sales", 0.95],
+          ["Māori Health", 0.94],
+          ["İstanbul Office", 0.93],
+          ["Operational Intelligence", 0.92],
+          ["Ops Intel", 0.91],
+        ]);
+      },
+    );
+
+    it("drops a stale id: a section with no member rows, and a block id no longer retired", async () => {
+      const section = await indexed(HOS, 0.9);
+      const block = await indexed(MH, 0.8, "x", true);
+      await indexed(IST, 0.7);
+      await env.DB.prepare("DELETE FROM semantic_blocks WHERE section_vector_id = ?").bind(section).run();
+      await env.DB.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id = ?").bind(block).run();
+      await warm();
+      const { body } = await suggestOk({ text: "A note about hiring.", related: true });
+      expect(relatedOf(body)).toEqual([["İstanbul Office", 0.7]]);
     });
 
     it("leaves out pages already linked, excluded, the page being written and ambiguous, so the next ones fill in", async () => {

@@ -745,7 +745,8 @@ export function relatedText(text: string): string {
 
 /**
  * Up to `RELATED_LIMIT` index pages close in meaning to the draft (spec 3.6): one embedding, one
- * Vectorize query of `RELATED_TOP_K` and one `blocksFor` read by vector id. Hits are grouped by page,
+ * Vectorize query of `RELATED_TOP_K` and one `blocksFor` read by vector id (a section's members, or
+ * a retired block vector's row; a stale id maps to no page). Hits are grouped by page,
  * best similarity first; a page not in the titles key (a journal, a page tagged private) or in `skip`
  * is left out.
  */
@@ -766,7 +767,12 @@ async function relatedPages(
     throw error;
   }
   const blocks = await semantic.store.blocksFor(graphId, matches.map((m) => m.id), []);
-  const pageOf = new Map(blocks.map((b) => [b.vectorId, b.pageId]));
+  // A section's page is any member's (a section never spans pages); a retired block id's is its own row's.
+  const pageOf = new Map<string, string>();
+  for (const b of blocks) {
+    if (b.sectionVectorId !== null) pageOf.set(b.sectionVectorId, b.pageId);
+    if (b.retired) pageOf.set(b.vectorId, b.pageId);
+  }
   const titleOf = new Map(pages.map(([uuid, title]) => [uuid, title]));
   const related = new Map<string, RelatedPage>();
   for (const m of [...matches].sort((a, b) => b.similarity - a.similarity)) {

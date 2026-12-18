@@ -9,6 +9,14 @@ export const PAGE_SIZE = 50;
 export const PAGES_PER_RUN = 2;
 /** How long a run holds a graph. Shorter than the one-minute cron, so a finished run never blocks the next. */
 export const LEASE_MS = 50_000;
+/** Dirty pages one run's section step takes per graph: bounds its D1 reads (each page's rows and sections). */
+export const SECTION_PAGES_PER_RUN = 10;
+/** Chunks one run's section step embeds, in one Workers AI call; a page that would cross it waits for the next run, whole. */
+export const SECTION_EMBEDS_PER_RUN = 50;
+/** Chunks embedded per UTC day across all graphs (at most about 2,760 neurons of the 10k daily allowance). */
+export const DAILY_EMBED_CHUNKS = 4_000;
+/** Pages with more indexed blocks than this are refused rather than sectioned (shared with the section builder). */
+export { SECTION_PAGE_ROWS } from "./sections";
 /** Pending pages `sectionCounts` counts exactly; past it the count reads one more (shown as "more than 100"), so the read stops at 101 rows. */
 export const PENDING_PAGES_SHOWN = 100;
 /** Vectors of disconnected graphs deleted per run. */

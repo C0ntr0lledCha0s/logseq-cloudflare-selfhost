@@ -24,6 +24,7 @@ export interface IndexState {
 
 /** A stored block, as semantic_search returns it. */
 export interface StoredBlock {
+  /** The row key (no vector is written under it since migration 0009, unless it is still retired). */
   vectorId: string;
   graphId: string;
   uuid: string;
@@ -33,6 +34,13 @@ export interface StoredBlock {
   text: string;
   tags: string[];
   hash: string;
+  /** The section the block is a member of; null until its page's sections are built. */
+  sectionVectorId: string | null;
+  /**
+   * `vectorId` is still a block vector in Vectorize (semantic_retired_vectors), only during the rebuild
+   * after migration 0009. Read by `blocksFor` and `pageRows`; false from `lookup`.
+   */
+  retired: boolean;
 }
 
 interface StateRow {
@@ -58,6 +66,8 @@ interface BlockRow {
   text: string;
   tags: string;
   hash: string;
+  section_vector_id: string | null;
+  retired?: number;
 }
 
 function toState(row: StateRow): IndexState {
@@ -86,6 +96,8 @@ function toBlock(row: BlockRow): StoredBlock {
     text: row.text,
     tags: JSON.parse(row.tags) as string[],
     hash: row.hash,
+    sectionVectorId: row.section_vector_id,
+    retired: row.retired === 1,
   };
 }
 
@@ -106,6 +118,11 @@ export function initialState(graphId: string): IndexState {
 }
 
 const BLOCK_COLUMNS = "vector_id, graph_id, block_uuid, page_uuid, page_title, breadcrumb, text, tags, hash";
+/** What a read returns: the written columns and the block's section. */
+const READ_COLUMNS = `${BLOCK_COLUMNS}, section_vector_id`;
+/** 1 when the row's own vector id is a retired block vector: one primary-key probe of semantic_retired_vectors. */
+const RETIRED_EXISTS = "EXISTS (SELECT 1 FROM semantic_retired_vectors r WHERE r.vector_id = semantic_blocks.vector_id)";
+const RETIRED = `${RETIRED_EXISTS} AS retired`;
 
 /** What one feed page changes, written in one D1 batch with the graph's new state. */
 export interface PageCommit {
@@ -120,9 +137,7 @@ export interface PageCommit {
 }
 
 /** A block row of a page, with the section it is in (null until the page's sections are built). */
-export interface PageRow extends StoredBlock {
-  sectionVectorId: string | null;
-}
+export type PageRow = StoredBlock;
 
 /** A stored section (table semantic_sections) of one page. */
 export interface StoredSection {
@@ -204,7 +219,7 @@ export class SemanticStore {
     const statements = [
       this.db
         .prepare(
-          `SELECT ${BLOCK_COLUMNS} FROM semantic_blocks
+          `SELECT ${READ_COLUMNS} FROM semantic_blocks
            WHERE graph_id = ? AND block_uuid IN (SELECT value FROM json_each(?))`,
         )
         .bind(graphId, JSON.stringify(uuids)),
@@ -214,7 +229,7 @@ export class SemanticStore {
       const args = range.hi === null ? [graphId, range.lo ?? ""] : [graphId, range.lo ?? "", range.hi];
       statements.push(
         this.db
-          .prepare(`SELECT ${BLOCK_COLUMNS} FROM semantic_blocks WHERE graph_id = ? AND block_uuid > ?${upper}`)
+          .prepare(`SELECT ${READ_COLUMNS} FROM semantic_blocks WHERE graph_id = ? AND block_uuid > ?${upper}`)
           .bind(...args),
       );
     }
@@ -227,31 +242,57 @@ export class SemanticStore {
 
   /**
    * A page's block rows, in block uuid order, through the (graph_id, page_uuid) index
-   * semantic_blocks_graph_page (migration 0009). Sorted here: an ORDER BY block_uuid lets SQLite walk
-   * the (graph_id, block_uuid) index instead and read every row of the graph (measured: 3,050 rows read
+   * semantic_blocks_graph_page (migration 0009), each with whether its own vector is still retired (a
+   * primary-key probe per row). Sorted here: an ORDER BY block_uuid lets SQLite walk the
+   * (graph_id, block_uuid) index instead and read every row of the graph (measured: 3,050 rows read
    * for a 50-row page).
    */
   async pageRows(graphId: string, pageUuid: string): Promise<PageRow[]> {
-    const { results } = await this.db
-      .prepare(`SELECT ${BLOCK_COLUMNS}, section_vector_id FROM semantic_blocks WHERE graph_id = ? AND page_uuid = ?`)
-      .bind(graphId, pageUuid)
-      .all<BlockRow & { section_vector_id: string | null }>();
-    return results
-      .map((r) => ({ ...toBlock(r), sectionVectorId: r.section_vector_id }))
-      .sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
+    return toPageRows((await this.pageRowsStatement(graphId, pageUuid).all<BlockRow>()).results);
+  }
+
+  private pageRowsStatement(graphId: string, pageUuid: string): D1PreparedStatement {
+    return this.db
+      .prepare(`SELECT ${READ_COLUMNS}, ${RETIRED} FROM semantic_blocks WHERE graph_id = ? AND page_uuid = ?`)
+      .bind(graphId, pageUuid);
   }
 
   /** A page's stored sections by ordinal, through the (graph_id, page_uuid) index semantic_sections_graph_page. */
   async pageSections(graphId: string, pageUuid: string): Promise<StoredSection[]> {
-    const { results } = await this.db
-      .prepare(
-        "SELECT vector_id, ordinal, hash, members, words FROM semantic_sections WHERE graph_id = ? AND page_uuid = ?",
-      )
-      .bind(graphId, pageUuid)
-      .all<{ vector_id: string; ordinal: number; hash: string; members: number; words: number }>();
-    return results
-      .map((r) => ({ vectorId: r.vector_id, ordinal: r.ordinal, hash: r.hash, members: r.members, words: r.words }))
-      .sort((a, b) => a.ordinal - b.ordinal);
+    return toSections((await this.pageSectionsStatement(graphId, pageUuid).all<SectionDbRow>()).results);
+  }
+
+  private pageSectionsStatement(graphId: string, pageUuid: string): D1PreparedStatement {
+    return this.db
+      .prepare("SELECT vector_id, ordinal, hash, members, words FROM semantic_sections WHERE graph_id = ? AND page_uuid = ?")
+      .bind(graphId, pageUuid);
+  }
+
+  /**
+   * What one section step reads, in one D1 round trip: each page's rows and sections (`pageRows`,
+   * `pageSections`), the vectors stored across graphs (`vectorTotal`) and the chunks embedded on `day`
+   * (`embedsToday`).
+   */
+  async sectionInputs(
+    graphId: string,
+    pageUuids: string[],
+    day: string,
+  ): Promise<{ pages: { pageUuid: string; rows: PageRow[]; sections: StoredSection[] }[]; vectorTotal: number; embedsToday: number }> {
+    const results = await this.db.batch([
+      ...pageUuids.flatMap((p) => [this.pageRowsStatement(graphId, p), this.pageSectionsStatement(graphId, p)]),
+      this.vectorTotalStatement(),
+      this.embedsTodayStatement(day),
+    ]);
+    const n = pageUuids.length * 2;
+    return {
+      pages: pageUuids.map((pageUuid, i) => ({
+        pageUuid,
+        rows: toPageRows(results[2 * i].results as BlockRow[]),
+        sections: toSections(results[2 * i + 1].results as SectionDbRow[]),
+      })),
+      vectorTotal: sumOf(results[n].results[0] as { n: number } | undefined, "sum(vectors)"),
+      embedsToday: sumOf(results[n + 1].results[0] as { n: number } | undefined, "sum(embeds_today)"),
+    };
   }
 
   /** Up to `limit` unrefused dirty pages of the graph, in page uuid order (the primary key). */
@@ -277,19 +318,20 @@ export class SemanticStore {
 
   /** Vectors stored across all graphs (sections plus retired), from the state rows (migration 0009). */
   async vectorTotal(): Promise<number> {
-    const row = await this.db.prepare("SELECT coalesce(sum(vectors), 0) AS n FROM semantic_state").first<{ n: number }>();
-    if (row === null) throw new Error("sum(vectors) returned no row");
-    return row.n;
+    return sumOf((await this.vectorTotalStatement().first<{ n: number }>()) ?? undefined, "sum(vectors)");
+  }
+
+  private vectorTotalStatement(): D1PreparedStatement {
+    return this.db.prepare("SELECT coalesce(sum(vectors), 0) AS n FROM semantic_state");
   }
 
   /** Chunks embedded on `day` (UTC, YYYY-MM-DD) across all graphs, from the state rows. */
   async embedsToday(day: string): Promise<number> {
-    const row = await this.db
-      .prepare("SELECT coalesce(sum(embeds_today), 0) AS n FROM semantic_state WHERE embeds_day = ?")
-      .bind(day)
-      .first<{ n: number }>();
-    if (row === null) throw new Error("sum(embeds_today) returned no row");
-    return row.n;
+    return sumOf((await this.embedsTodayStatement(day).first<{ n: number }>()) ?? undefined, "sum(embeds_today)");
+  }
+
+  private embedsTodayStatement(day: string): D1PreparedStatement {
+    return this.db.prepare("SELECT coalesce(sum(embeds_today), 0) AS n FROM semantic_state WHERE embeds_day = ?").bind(day);
   }
 
   /**
@@ -310,6 +352,10 @@ export class SemanticStore {
    * page's retired rows and dirty row, and the graph's embeddings for the day.
    */
   async commitSections(c: SectionCommit): Promise<void> {
+    await this.db.batch(this.sectionStatements(c));
+  }
+
+  private sectionStatements(c: SectionCommit): D1PreparedStatement[] {
     const statements = c.upserts.map((x) =>
       this.db
         .prepare(
@@ -321,12 +367,12 @@ export class SemanticStore {
     );
     statements.push(...this.vectorDeletes(c.graphId, c.deleteSectionIds, c.deleteRetiredIds));
     for (const m of c.members) {
-      // The (graph_id, block_uuid) unique index.
+      // The (graph_id, block_uuid) unique index; a member already in this section is not rewritten.
       statements.push(
         this.db
           .prepare(
-            `UPDATE semantic_blocks SET section_vector_id = ?
-             WHERE graph_id = ? AND block_uuid IN (SELECT value FROM json_each(?))`,
+            `UPDATE semantic_blocks SET section_vector_id = ?1
+             WHERE graph_id = ?2 AND block_uuid IN (SELECT value FROM json_each(?3)) AND section_vector_id IS NOT ?1`,
           )
           .bind(m.sectionVectorId, c.graphId, JSON.stringify(m.uuids)),
       );
@@ -340,7 +386,7 @@ export class SemanticStore {
         )
         .bind(c.day, c.embedded, c.embedded, c.day, c.graphId),
     );
-    await this.db.batch(statements);
+    return statements;
   }
 
   /**
@@ -348,7 +394,11 @@ export class SemanticStore {
    * deletes the section and retired rows in `deleteIds`, whose vectors are already deleted.
    */
   async refusePage(graphId: string, pageUuid: string, reason: string, deleteIds: string[]): Promise<void> {
-    await this.db.batch([
+    await this.db.batch(this.refuseStatements({ graphId, pageUuid, reason, deleteIds }));
+  }
+
+  private refuseStatements({ graphId, pageUuid, reason, deleteIds }: PageRefusal): D1PreparedStatement[] {
+    return [
       ...this.vectorDeletes(graphId, deleteIds, deleteIds),
       this.db
         .prepare(
@@ -356,7 +406,16 @@ export class SemanticStore {
            ON CONFLICT(graph_id, page_uuid) DO UPDATE SET refused = excluded.refused`,
         )
         .bind(graphId, pageUuid, reason),
-    ]);
+    ];
+  }
+
+  /**
+   * One section step's writes in one D1 batch, after its Vectorize writes: each built page's
+   * `commitSections` and each refused page's `refusePage`.
+   */
+  async commitSectionStep(commits: SectionCommit[], refusals: PageRefusal[]): Promise<void> {
+    const statements = [...commits.flatMap((c) => this.sectionStatements(c)), ...refusals.flatMap((r) => this.refuseStatements(r))];
+    if (statements.length > 0) await this.db.batch(statements);
   }
 
   /** The graph's stored vectors, pending pages (up to `PENDING_PAGES_SHOWN + 1`) and refused pages. */
@@ -391,13 +450,6 @@ export class SemanticStore {
       );
     }
     return out;
-  }
-
-  /** Vectors stored across all graphs, from the state rows' block counts (migration 0003). */
-  async total(): Promise<number> {
-    const row = await this.db.prepare("SELECT coalesce(sum(blocks), 0) AS n FROM semantic_state").first<{ n: number }>();
-    if (row === null) throw new Error("sum(blocks) returned no row");
-    return row.n;
   }
 
   /** The page's block writes and deletes and the graph's new state, atomically. */
@@ -458,43 +510,59 @@ export class SemanticStore {
   }
 
   /**
-   * Up to `limit` vector IDs of graphs that are no longer connected, after dropping the state of
-   * disconnected graphs that have no rows left.
+   * Up to `limit` vector IDs (sections, then retired block vectors) of graphs that are no longer
+   * connected, after dropping the state of disconnected graphs with no rows left in any of the four
+   * tables. The same batch deletes those graphs' block and dirty rows, which hold no vector.
    */
   async orphans(limit: number): Promise<string[]> {
-    const [, orphans] = await this.db.batch([
+    // Every graph with stored rows has a state row (lease creates it before any write, and it is
+    // dropped below only once no rows are left), so pick the disconnected graphs from the few state
+    // rows and reach their rows through the (graph_id)-led indexes: semantic_sections_graph_page,
+    // semantic_retired_graph, semantic_blocks_graph_page and the semantic_dirty primary key. Filtering
+    // the rows directly, or as a JOIN, scans every row on every run (measured on D1: 2 rows read vs 10,100).
+    const gone = "(SELECT graph_id FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs))";
+    const [, sections, retired] = await this.db.batch([
       this.db.prepare(
         `DELETE FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs)
-         AND NOT EXISTS (SELECT 1 FROM semantic_blocks b WHERE b.graph_id = semantic_state.graph_id)`,
+         AND NOT EXISTS (SELECT 1 FROM semantic_blocks b WHERE b.graph_id = semantic_state.graph_id)
+         AND NOT EXISTS (SELECT 1 FROM semantic_sections x WHERE x.graph_id = semantic_state.graph_id)
+         AND NOT EXISTS (SELECT 1 FROM semantic_retired_vectors r WHERE r.graph_id = semantic_state.graph_id)
+         AND NOT EXISTS (SELECT 1 FROM semantic_dirty d WHERE d.graph_id = semantic_state.graph_id)`,
       ),
-      // Every graph with stored rows has a state row (lease creates it before any write, and it is
-      // dropped above only once no rows are left), so pick the disconnected graphs from the few state
-      // rows and reach their blocks through the (graph_id, block_uuid) index. Filtering the blocks
-      // directly, or as a JOIN, scans every block on every run (measured on D1: 2 rows read vs 10,100).
-      this.db
-        .prepare(
-          `SELECT vector_id FROM semantic_blocks WHERE graph_id IN
-             (SELECT graph_id FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs))
-           LIMIT ?`,
-        )
-        .bind(limit),
+      this.db.prepare(`SELECT vector_id FROM semantic_sections WHERE graph_id IN ${gone} LIMIT ?`).bind(limit),
+      this.db.prepare(`SELECT vector_id FROM semantic_retired_vectors WHERE graph_id IN ${gone} LIMIT ?`).bind(limit),
+      this.db.prepare(`DELETE FROM semantic_blocks WHERE graph_id IN ${gone}`),
+      this.db.prepare(`DELETE FROM semantic_dirty WHERE graph_id IN ${gone}`),
     ]);
-    return (orphans.results as { vector_id: string }[]).map((r) => r.vector_id);
+    const ids = [...(sections.results as { vector_id: string }[]), ...(retired.results as { vector_id: string }[])];
+    return ids.slice(0, limit).map((r) => r.vector_id);
   }
 
+  /** Deletes section and retired rows by vector ID (primary keys), once their vectors are deleted. */
   async deleteVectors(vectorIds: string[]): Promise<void> {
-    await this.db
-      .prepare("DELETE FROM semantic_blocks WHERE vector_id IN (SELECT value FROM json_each(?))")
-      .bind(JSON.stringify(vectorIds))
-      .run();
+    const ids = JSON.stringify(vectorIds);
+    await this.db.batch([
+      this.db.prepare("DELETE FROM semantic_sections WHERE vector_id IN (SELECT value FROM json_each(?))").bind(ids),
+      this.db.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id IN (SELECT value FROM json_each(?))").bind(ids),
+    ]);
   }
 
-  /** Stored blocks of one graph by vector ID, and by block UUID, in one round trip. */
+  /**
+   * Stored blocks of one graph, in one statement (spec 3.5): the members of the sections in
+   * `vectorIds` (the (graph_id, section_vector_id) index), the rows whose own vector id in `vectorIds`
+   * is still a retired block vector and that are in no section yet (primary key, then a primary-key
+   * probe of semantic_retired_vectors), and the rows of the keyword hits in `uuids` (the
+   * (graph_id, block_uuid) index). A row can't answer both as a retired id and through a section: a
+   * block in a section is never resolved by its retired id.
+   */
   async blocksFor(graphId: string, vectorIds: string[], uuids: string[]): Promise<StoredBlock[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT ${BLOCK_COLUMNS} FROM semantic_blocks WHERE graph_id = ?
-         AND (vector_id IN (SELECT value FROM json_each(?)) OR block_uuid IN (SELECT value FROM json_each(?)))`,
+        `SELECT ${READ_COLUMNS}, (section_vector_id IS NULL AND ${RETIRED_EXISTS}) AS retired
+         FROM semantic_blocks WHERE graph_id = ?1
+         AND (section_vector_id IN (SELECT value FROM json_each(?2))
+           OR (vector_id IN (SELECT value FROM json_each(?2)) AND section_vector_id IS NULL AND ${RETIRED_EXISTS})
+           OR block_uuid IN (SELECT value FROM json_each(?3)))`,
       )
       .bind(graphId, JSON.stringify(vectorIds), JSON.stringify(uuids))
       .all<BlockRow>();
@@ -513,4 +581,35 @@ export class SemanticStore {
     if (!row) throw new Error("count query returned no row");
     return row;
   }
+}
+
+interface SectionDbRow {
+  vector_id: string;
+  ordinal: number;
+  hash: string;
+  members: number;
+  words: number;
+}
+
+/** A page refused by the section step: its reason and the section and retired ids already deleted from Vectorize. */
+export interface PageRefusal {
+  graphId: string;
+  pageUuid: string;
+  reason: string;
+  deleteIds: string[];
+}
+
+function toPageRows(rows: BlockRow[]): PageRow[] {
+  return rows.map(toBlock).sort((a, b) => (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0));
+}
+
+function toSections(rows: SectionDbRow[]): StoredSection[] {
+  return rows
+    .map((r) => ({ vectorId: r.vector_id, ordinal: r.ordinal, hash: r.hash, members: r.members, words: r.words }))
+    .sort((a, b) => a.ordinal - b.ordinal);
+}
+
+function sumOf(row: { n: number } | undefined, what: string): number {
+  if (row === undefined) throw new Error(`${what} returned no row`);
+  return row.n;
 }
