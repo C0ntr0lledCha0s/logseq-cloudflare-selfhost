@@ -7,7 +7,7 @@ Areas: connector only. No patch, no migration.
 
 ## 1. Goal
 
-Before a destructive tool deletes anything, a person sees what the delete would remove (page, breadcrumb, snippet, counts) and answers Apply or Cancel. Only Apply writes. The answer is bound to what the person saw: if the graph changed in between, nothing is written.
+Before a destructive tool deletes anything, a person sees what the delete would remove (page, breadcrumb, snippet, counts) and answers Apply or Cancel. Only Apply writes. The answer is bound to what the person saw: if what the preview shows changed in between (its dry run gives a different result), nothing is written.
 
 Acceptance:
 
@@ -86,6 +86,11 @@ Claude is told today to dry-run a large delete and show its summary first, so fo
 ## 7. Not in stage 1
 
 Moves over a threshold, `delete_block`, URL-mode elicitation, and an MCP Apps view. Scheduled sessions keep today's behaviour because they do not declare elicitation.
+
+Known limits:
+
+- The Apply re-check compares the dry run's answer, not the graph: for `delete_page`, its title, counts and first three top-level blocks. An edit the preview doesn't show, such as to a block past those three, doesn't stop the delete.
+- An approval is not single-use: within its 5 minutes, the same `requestState` and answer can be sent again with the same arguments, and each passes the re-check while the dry run still matches.
 
 ## 8. What must be checked live
 

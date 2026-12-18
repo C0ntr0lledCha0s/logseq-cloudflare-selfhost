@@ -279,6 +279,9 @@ describe("write preview: Apply / Cancel", () => {
     expect(message).toMatch(/7 blocks/);
     expect(message).toMatch(/references: 1/);
     expect(message).toMatch(/Apply deletes/);
+    // The re-check compares the dry run, not the whole graph: the form claims only that.
+    expect(message).toContain("If what this preview shows changes before you answer, nothing is deleted.");
+    expect(message).not.toMatch(/if the graph changes/i);
     expect(typeof res.result.requestState).toBe("string");
     // Only the dry run went out, and it is logged as one.
     expect(writes()).toEqual(["dry-run"]);
@@ -509,6 +512,11 @@ describe("write preview: contract", () => {
     }
     for (const t of tools.filter((t) => !Object.hasOwn(PREVIEW_TOOLS, t.name))) expect(t.description, t.name).not.toContain(WRITE_PREVIEW_HINT);
     expect(CONNECTOR_HELP).toContain(WRITE_PREVIEW_HELP);
+    // The Apply re-check compares the dry run, so the text claims no more than what the preview shows.
+    for (const text of [WRITE_PREVIEW_HINT, WRITE_PREVIEW_HELP]) {
+      expect(text).toMatch(/If what the preview shows has changed by Apply/);
+      expect(text).not.toMatch(/if the graph changed (before|between)/i);
+    }
     // The help names exactly the tools that preview.
     const named = [...WRITE_PREVIEW_HELP.matchAll(/\b(delete_[a-z]+)\b/g)].map((m) => m[1]);
     expect([...new Set(named)].sort()).toEqual(Object.keys(PREVIEW_TOOLS).sort());

@@ -184,7 +184,7 @@ export function previewMessage(tool: string, response: Record<string, unknown> |
   const lines = [head, ""];
   if (summary !== "") lines.push(summary, "");
   if (counts.length > 0) lines.push(`Counts: ${counts.join(", ")}`, "");
-  lines.push("Apply deletes what is listed above; Cancel writes nothing. If the graph changes before you answer, nothing is deleted.");
+  lines.push("Apply deletes what is listed above; Cancel writes nothing. If what this preview shows changes before you answer, nothing is deleted.");
   const text = lines.join("\n");
   if (text.length <= MESSAGE_LIMIT) return text;
   const tail = `\n[cut: the preview had ${text.length} characters]\n${lines[lines.length - 1]}`;
