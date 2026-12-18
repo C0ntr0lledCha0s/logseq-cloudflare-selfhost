@@ -41,6 +41,7 @@ Every tool the connector offers, grouped by job. Each row says when to reach for
 | `list_favorites` | Read the sidebar's Favorites list in order. |
 | `list_assets` | List the graph's files and images. |
 | `read_file` | Read a saved asset back by its UUID. |
+| `get_mention` | Read one Claude mention (a block tagged with the agent tag, or a task assigned to Claude) and where to reply; for the mentions routine. |
 
 ## Schema: tags and properties
 
