@@ -18,6 +18,7 @@ import { type SemanticBindings, semanticBindings } from "./semantic/config";
 import { SemanticStore } from "./semantic/store";
 import { registerSemanticTools } from "./tools/semantic-search";
 import { registerSuggestLinksTool } from "./tools/suggest-links";
+import { registerMentionTool } from "./tools/mentions";
 import { registerSyncStatusTool } from "./tools/sync-status";
 import type { OpenApiSpec } from "./tools/spec.mjs";
 import { connectorHostname } from "./config";
@@ -163,6 +164,7 @@ export function mcpHandler(
       registerKbIndexTool(server, access, onSuccess);
       registerSuggestLinksTool(server, access, semantic, onSuccess);
       registerSyncStatusTool(server, access, semantic, onSuccess, audit);
+      registerMentionTool(server, access, onSuccess, audit);
       if (semantic) registerSemanticTools(server, { access, ...semantic }, onSuccess);
       return server;
     },

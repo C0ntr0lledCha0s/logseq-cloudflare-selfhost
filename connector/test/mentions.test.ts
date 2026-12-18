@@ -1,0 +1,244 @@
+// get_mention (spec docs/superpowers/specs/2026-12-18-claude-mentions-design.md §2, plan stage 2).
+// The real tool runs through mcpHandler on real D1; only SYNC is stubbed, serving getBlocks from a
+// small fixture graph the way patch 0002's handler answers it (blocks in request order, the rest in
+// `missing`, `view=outline` adding markdown, block-count and truncated), and recording each request.
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import committedManifest from "../tools-manifest.json";
+import { GraphStore } from "../src/graphs";
+import { mcpHandler } from "../src/mcp";
+import { CONNECTOR_HELP } from "../src/tools/handwritten";
+import { MENTION_HELP, REPLY_MARKER } from "../src/tools/mentions";
+import { FIRST_LINES, HANDWRITTEN_TOOLS, SEMANTIC_TOOLS, annotationsFor } from "../src/tools/spec.mjs";
+
+const ORIGIN = "https://mcp.example.com";
+const WORK_ID = "11111111-1111-1111-1111-111111111111";
+const WORK_TOKEN = "logseq_pat_WorkToken123";
+
+const id = (n: number) => `aaaaaaaa-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+const PAGE = id(1);
+const COMMENTED = id(2);
+const THREAD = id(3);
+const COMMENT = id(4);
+const RANGE_THREAD = id(6);
+const RANGE_COMMENT = id(7);
+const TASK = id(8);
+const PLAIN = id(9);
+const STRAY = id(10);
+const AGENT_PAGE = id(11);
+const MISSING = id(12);
+
+const COMMENT_TAG = { uuid: id(100), ident: "logseq.class/Comment", title: "Comment" };
+const COMMENTS_TAG = { uuid: id(101), ident: "logseq.class/Comments", title: "Comments" };
+const TASK_TAG = { uuid: id(102), ident: "logseq.class/Task", title: "Task" };
+
+type Fixture = { uuid: string; kind: string; title: string; "page-id"?: string; "parent-id"?: string; tags?: unknown[]; properties: unknown[]; markdown: string };
+
+/** The graph as getBlocks sees it; `markdown` is what view=outline adds. */
+const GRAPH: Record<string, Fixture> = {
+  [PAGE]: { uuid: PAGE, kind: "page", title: "Weekly plan", properties: [], markdown: "- whole page outline" },
+  [COMMENTED]: { uuid: COMMENTED, kind: "block", title: "Ship the release", "page-id": PAGE, "parent-id": PAGE, properties: [], markdown: "- Ship the release" },
+  [THREAD]: {
+    uuid: THREAD, kind: "block", title: "", "page-id": PAGE, "parent-id": COMMENTED, tags: [COMMENTS_TAG], properties: [],
+    markdown: "- \n  - [[Claude]] can you check the date?\n  - I think it's Friday",
+  },
+  [COMMENT]: {
+    uuid: COMMENT, kind: "block", title: "[[Claude]] can you check the date?", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG], properties: [],
+    markdown: "- [[Claude]] can you check the date?",
+  },
+  [RANGE_THREAD]: { uuid: RANGE_THREAD, kind: "block", title: "", "page-id": PAGE, "parent-id": PAGE, tags: [COMMENTS_TAG], properties: [], markdown: "- \n  - [[Claude]] summarise these" },
+  [RANGE_COMMENT]: {
+    uuid: RANGE_COMMENT, kind: "block", title: "[[Claude]] summarise these", "page-id": PAGE, "parent-id": RANGE_THREAD, tags: [COMMENT_TAG], properties: [],
+    markdown: "- [[Claude]] summarise these",
+  },
+  [TASK]: {
+    uuid: TASK, kind: "block", title: "Draft the board paper", "page-id": PAGE, "parent-id": PAGE, tags: [TASK_TAG],
+    properties: [
+      { ident: "logseq.property/status", title: "Status", type: "default", value: { uuid: id(200), ident: "logseq.property/status.todo", title: "Todo" } },
+      { ident: "logseq.property/assignee", title: "Assignee", type: "node", value: [{ uuid: AGENT_PAGE, title: "Claude" }] },
+      { ident: "user.property/secret-ish", title: "Other", type: "default", value: "not copied" },
+    ],
+    markdown: "- TODO Draft the board paper\n  - 🤖 Claude: an earlier reply",
+  },
+  [PLAIN]: { uuid: PLAIN, kind: "block", title: "Just a note", "page-id": PAGE, "parent-id": PAGE, properties: [], markdown: "- Just a note" },
+  [STRAY]: { uuid: STRAY, kind: "block", title: "[[Claude]] stray comment", "page-id": PAGE, "parent-id": PLAIN, tags: [COMMENT_TAG], properties: [], markdown: "- [[Claude]] stray comment" },
+};
+
+let syncRequests: { method: string; path: string; ids: string[]; view: string | null }[];
+let consoleSpies: MockInstance[];
+
+function sync(): Fetcher {
+  return {
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const ids = (url.searchParams.get("ids") ?? "").split(",").filter(Boolean);
+      const view = url.searchParams.get("view");
+      syncRequests.push({ method: request.method, path: url.pathname, ids, view });
+      if (request.headers.get("Authorization") !== `Bearer ${WORK_TOKEN}`) return Response.json({ error: "unauthorised" }, { status: 401 });
+      if (request.method !== "GET" || url.pathname !== `/api/v1/graphs/${WORK_ID}/blocks`) {
+        return Response.json({ error: `unexpected sync call ${request.method} ${url.pathname}` }, { status: 599 });
+      }
+      const blocks = ids.flatMap((i) => {
+        const found = GRAPH[i];
+        if (!found) return [];
+        const { markdown, ...rest } = found;
+        return [view === "outline" ? { ...rest, markdown, "block-count": markdown.split("\n").length, truncated: false } : rest];
+      });
+      return Response.json({ blocks, missing: ids.filter((i) => !GRAPH[i]) });
+    },
+  } as unknown as Fetcher;
+}
+
+function testEnv(): Env {
+  return { ...env, SYNC: sync(), AI: undefined, VECTORIZE: undefined, SEMANTIC_MAX_VECTORS: undefined } as unknown as Env;
+}
+
+async function rpc(e: Env, method: string, params: unknown): Promise<any> {
+  const request = new Request(`${ORIGIN}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const ctx = createExecutionContext();
+  const res = await mcpHandler(e, ctx)(request, e, ctx);
+  await waitOnExecutionContext(ctx);
+  const text = await res.text();
+  const json = res.headers.get("Content-Type")?.includes("text/event-stream")
+    ? text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6))).find((m) => m.id === 1)
+    : JSON.parse(text);
+  expect(json.error).toBeUndefined();
+  return json.result;
+}
+
+async function call(args: Record<string, unknown>): Promise<{ isError: boolean; text: string }> {
+  const result = await rpc(testEnv(), "tools/call", { name: "get_mention", arguments: { graph: "work", ...args } });
+  return { isError: result.isError === true, text: result.content.map((c: { text: string }) => c.text).join("\n") };
+}
+
+async function mention(blockId: string): Promise<any> {
+  const result = await call({ "block-id": blockId });
+  expect(result.isError, result.text).toBe(false);
+  return JSON.parse(result.text);
+}
+
+beforeEach(async () => {
+  await env.DB.exec("DELETE FROM graphs; DELETE FROM audit_log;");
+  await new GraphStore(env.DB, env.GRAPH_TOKEN_KEY).add({
+    alias: "work", graphId: WORK_ID, graphName: "Work", mode: "write", permission: "both", expiresAt: null, token: WORK_TOKEN,
+  });
+  syncRequests = [];
+  consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+});
+
+afterEach(() => {
+  for (const spy of consoleSpies) spy.mockRestore();
+});
+
+describe("get_mention", () => {
+  it("a comment on one block: the thread, the commented block, the page and where to reply, in 3 sync requests", async () => {
+    const body = await mention(COMMENT);
+    expect(body).toMatchObject({
+      graph: "work",
+      kind: "comment",
+      block: { uuid: COMMENT, title: "[[Claude]] can you check the date?", tags: ["Comment"], outline: "- [[Claude]] can you check the date?" },
+      page: { uuid: PAGE, title: "Weekly plan" },
+      thread: { uuid: THREAD, outline: "- \n  - [[Claude]] can you check the date?\n  - I think it's Friday", truncated: false },
+      commented: { uuid: COMMENTED, title: "Ship the release" },
+      "range-thread": null,
+      reply: { tool: "insert_block_children", "target-id": THREAD, properties: { Tags: ["logseq.class/Comment"] }, marker: REPLY_MARKER },
+    });
+    expect(syncRequests.map((r) => [r.ids, r.view])).toEqual([
+      [[COMMENT], "outline"],
+      [[THREAD], "outline"],
+      [[COMMENTED, PAGE], "summary"],
+    ]);
+  });
+
+  it("a thread at the top of a page is a range thread: range-thread true, commented null (stage 4 reads its blocks)", async () => {
+    const body = await mention(RANGE_COMMENT);
+    expect(body).toMatchObject({ kind: "comment", thread: { uuid: RANGE_THREAD }, commented: null, "range-thread": true, reply: { "target-id": RANGE_THREAD } });
+    // The thread's parent is the page, so the last read asks for the page once.
+    expect(syncRequests.at(-1)).toMatchObject({ ids: [PAGE], view: "summary" });
+    expect(syncRequests).toHaveLength(3);
+  });
+
+  it("a block tagged Comment whose parent isn't a Comments block: no thread, no reply, and a note saying why", async () => {
+    const body = await mention(STRAY);
+    expect(body).toMatchObject({ kind: "comment", thread: null, commented: null, reply: null, page: { uuid: PAGE, title: "Weekly plan" } });
+    expect(body.note).toMatch(/not in a comment thread/);
+  });
+
+  it("a task: status, assignee, its outline with earlier replies, and the task as the reply target, in 2 sync requests", async () => {
+    const body = await mention(TASK);
+    expect(body).toEqual({
+      graph: "work",
+      kind: "task",
+      block: {
+        uuid: TASK, title: "Draft the board paper", tags: ["Task"], status: "Todo", assignee: ["Claude"],
+        outline: "- TODO Draft the board paper\n  - 🤖 Claude: an earlier reply", truncated: false,
+      },
+      page: { uuid: PAGE, title: "Weekly plan" },
+      reply: { tool: "insert_block_children", "target-id": TASK, properties: null, marker: REPLY_MARKER },
+    });
+    expect(syncRequests.map((r) => [r.ids, r.view])).toEqual([[[TASK], "outline"], [[PAGE], "summary"]]);
+  });
+
+  it("a block that is neither: kind other, no reply target", async () => {
+    const body = await mention(PLAIN);
+    expect(body).toMatchObject({ kind: "other", block: { uuid: PLAIN, tags: [] }, page: { title: "Weekly plan" }, reply: null });
+  });
+
+  it("refuses a block the server doesn't return, naming it, and still records the read as error", async () => {
+    const result = await call({ "block-id": MISSING });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain(`block not found: ${MISSING}`);
+    const rows = (await env.DB.prepare("SELECT tool, kind, status, alias FROM audit_log").all()).results;
+    expect(rows).toEqual([{ tool: "get_mention", kind: "read", status: "error", alias: "work" }]);
+  });
+
+  it("refuses a block-id that isn't a UUID before any sync request", async () => {
+    const result = await call({ "block-id": "not-a-uuid" });
+    expect(result.isError).toBe(true);
+    expect(syncRequests).toEqual([]);
+  });
+
+  it("refuses an unknown graph before any sync request", async () => {
+    const result = await call({ graph: "nope", "block-id": COMMENT });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/unknown graph 'nope'/);
+    expect(syncRequests).toEqual([]);
+  });
+
+  it("records one ok read row per call", async () => {
+    await mention(TASK);
+    const rows = (await env.DB.prepare("SELECT tool, kind, status, graph_id FROM audit_log").all()).results;
+    expect(rows).toEqual([{ tool: "get_mention", kind: "read", status: "ok", graph_id: WORK_ID }]);
+  });
+});
+
+describe("get_mention in the contract", () => {
+  it("is hand-written, not semantic, READ, with a first line of at most 100 characters, and in the manifest once", () => {
+    expect(HANDWRITTEN_TOOLS).toContain("get_mention");
+    expect(SEMANTIC_TOOLS).not.toContain("get_mention");
+    expect(annotationsFor("get_mention")).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    const line = (FIRST_LINES as Record<string, string>).get_mention;
+    expect(line.length).toBeLessThanOrEqual(100);
+    expect(committedManifest.filter((e) => e.name === "get_mention")).toEqual([
+      { name: "get_mention", method: null, path: null, annotations: annotationsFor("get_mention"), firstLine: line },
+    ]);
+  });
+
+  it("connector_help says how to answer a mention: the marker, the Comment tag and the Comments block", () => {
+    expect(CONNECTOR_HELP).toContain(MENTION_HELP);
+    expect(MENTION_HELP).toContain("get_mention");
+    expect(MENTION_HELP).toContain(REPLY_MARKER);
+    expect(MENTION_HELP).toContain("logseq.class/Comment");
+  });
+
+  it("its description starts with the first line and asks for a UUID block-id", async () => {
+    const tool = (await rpc(testEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "get_mention");
+    expect(tool.description.split("\n")[0]).toBe((FIRST_LINES as Record<string, string>).get_mention);
+    expect(tool.inputSchema.required).toEqual(["graph", "block-id"]);
+  });
+});

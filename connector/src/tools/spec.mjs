@@ -19,6 +19,7 @@ export const GRAPH_PARAM_DESCRIPTION = "Graph alias from list_graphs";
 export const HANDWRITTEN_TOOLS = [
   "connector_help",
   "get_activity_log",
+  "get_mention",
   "get_sync_status",
   "kb_index",
   "list_graphs",
@@ -82,6 +83,7 @@ export const ANNOTATIONS = Object.freeze({
   get_blocks: READ,
   get_graph_health: READ,
   get_graph_schema: READ,
+  get_mention: READ,
   get_page: READ,
   get_page_backlinks: READ,
   get_page_outline: READ,
@@ -314,6 +316,7 @@ export const FIRST_LINES = Object.freeze({
   get_blocks: "Up to 100 blocks or pages by UUID in one call, optionally with their outlines.",
   get_graph_health: "Tidy-up report: unused tags and properties, duplicates, page gaps, broken refs, missing tag values.",
   get_graph_schema: "Every tag and property with types, choices and usage counts, in one call.",
+  get_mention: "Read a Claude mention (a comment or an assigned task) and where to post the reply.",
   get_page: "One page's tags and properties by UUID, title or date; get_page_outline reads its content.",
   get_page_backlinks: "How a page is used: links, tagged objects and property values pointing at it, with counts.",
   get_page_outline: "Read a page as markdown with links resolved; depth, root and cursor read a big one in parts.",
