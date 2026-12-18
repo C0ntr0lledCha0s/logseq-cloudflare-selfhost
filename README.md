@@ -1171,7 +1171,7 @@ Today the connector records each mention once and fires the routine; you hand it
 How a fire ends:
 
 - **Fired:** the routine answered 200; the record keeps the session ID and link. Up to 10 blocks go in one fire, so one session answers them together.
-- **429 or 503:** the routine is busy or over its limit (30 fires an hour per routine, 100 per account). Nothing is recorded for that batch or the ones after it, and the result says how long to wait.
+- **429 or 503:** the routine is busy or over its limit (30 fires an hour per routine, 100 per account). Nothing is recorded for that batch or the ones after it, and the result says how long to wait. A known issue that stage 4 must fix: a repeat of the same block delivered while that batch was firing counts as `already fired` and is then dropped, so fire it again.
 - **400, 401, 403 or 404:** the routine is paused, gone or its token revoked. The batch is recorded as `failed` with the status, and the rest are not sent. Fix the routine, delete the failed rows (`wrangler d1 execute`), and fire again.
 - **500, a network error or no answer in 10 seconds:** a session may or may not have started, so the batch stays `firing` and is never sent again automatically; a duplicate session is worse than a missed reply. Check the routine's runs.
 

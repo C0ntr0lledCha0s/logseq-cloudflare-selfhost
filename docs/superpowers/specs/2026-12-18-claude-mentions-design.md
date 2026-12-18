@@ -110,6 +110,8 @@ It returns `{fired, already, failed, deferred, unknown, retry-after?, sessions: 
 
 Stage 4's sync-server check becomes: **the agent tag was added to a block in an app tx.** In `handle-tx-batch!`, for a tx the app sent (not one the semantic API wrote), look for an added `:block/tags` datom whose value is the tag entity named by the graph's setting. Its block is the mention: kind `comment` when the block is also tagged Comment, else `tagged`. A task is a mention when an added `:logseq.property/assignee` datom names the agent's page on a Todo task. Removing or keeping the tag, and any other edit to the block, is not a trigger, so editing an answered comment doesn't fire again; the D1 primary key stops a second fire of the same block anyway. The connector's replies are semantic-API writes, so they never trigger.
 
+Stage 4 must also fix a deferred delete that can lose a mention. When delivery A holds a block as `firing` and delivery B of the same block arrives meanwhile, B counts it as `already`; if A's fire then answers 429 or 503, A deletes the row, so the block never fires. While the wizard is the only feed the owner sees the 429 and fires again, but an automatic feed must not drop the repeat (README §11.13, *How a fire ends*).
+
 For in-thread replies stage 4 still needs patch 0002 to expose the commented block and the thread: a range thread names its blocks in `logseq.property.comments/blocks`, which patch 0002 hides from every read (2.3).
 
 ## 4. Cost (Free plan)

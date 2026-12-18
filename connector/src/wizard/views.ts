@@ -1,7 +1,7 @@
 import { MAX_EXPIRY_DAYS, type ServiceTokenAccess, type ServiceTokenRow, type TokenScope } from "../auth/service-tokens";
 import { EXPIRY_WARN_DAYS, type GraphRecord, daysUntilExpiry } from "../graphs";
 import { escapeHtml, htmlPage } from "../html";
-import type { MentionRecord } from "../mentions/fire";
+import { RECENT_LIMIT, type MentionRecord } from "../mentions/fire";
 
 // Server-rendered pages for the "Connect a graph" wizard. Every dynamic value is escaped, and no
 // page ever takes a token as input: token fields are always rendered empty.
@@ -136,7 +136,7 @@ function mentionsSection(graph: GraphRecord, csrf: string, view: MentionsView, a
   ${csrfField(csrf)}
   <label class="field"><span>Fire for these blocks</span>
   <textarea name="blocks" rows="3" spellcheck="false" required></textarea>
-  <small>Block UUIDs, one per line. Each block fires the routine once; to fire one again, it must not be listed above.</small></label>
+  <small>Block UUIDs, one per line. Each block fires the routine once: a block the connector has recorded before, whether or not it is among the last ${RECENT_LIMIT} records listed above, counts as already fired. To fire one again, delete its record first (README §11.13).</small></label>
   ${choice("kind", "comment", "comment", "Comment", `A comment tagged #${tag}`)}
   ${choice("kind", "tagged", "", "Tagged block", `Another block tagged #${tag}`)}
   ${choice("kind", "task", "", "Task", `A task assigned to ${tag}`)}
