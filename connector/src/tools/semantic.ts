@@ -9,7 +9,7 @@ import { RESULT_CHAR_LIMIT, ToolError, aliasArg, lookupGraph, resolveGraph, runT
 export { resolveGraph };
 import { type AuditContext, audited } from "../audit/log";
 import { type OnSuccess, capWriteResult, compact, reasonGiven, reasonSchema } from "./readable";
-import { type PreviewContext, previewApplies, runPreviewed } from "./write-preview";
+import { PREVIEW_TOOLS, type PreviewContext, WRITE_PREVIEW_HINT, previewApplies, runPreviewed } from "./write-preview";
 import { DELETE_RULES, DRY_RUN_TOOLS, declaredDryRun, deleteReason, noDeleteMessage } from "./deletes.mjs";
 import { ALIAS_PATTERN, type GraphOperation, type OpenApiSpec, annotationsFor, graphOperations, transformSpec } from "./spec.mjs";
 
@@ -135,6 +135,7 @@ function description(op: GraphOperation): string {
   if (CLASS_SCHEMA_TOOLS.has(op.name)) parts.push(CLASS_SCHEMA_HINT);
   if (STAMPING_TOOLS.has(op.name)) parts.push(STAMP_HINT);
   if (HOLDER_STAMPING_TOOLS.has(op.name)) parts.push(HOLDER_STAMP_HINT);
+  if (Object.hasOwn(PREVIEW_TOOLS, op.name)) parts.push(WRITE_PREVIEW_HINT);
   if (parts.length === 0) parts.push(op.operation.summary ?? `${op.method} ${op.path}`);
   return parts.join("\n\n");
 }

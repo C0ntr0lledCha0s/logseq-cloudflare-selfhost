@@ -20,6 +20,7 @@ import { type AuditContext, auditRefusal, audited } from "../audit/log";
 import { ConfigError } from "../config";
 import { ToolError, requestScope, resolveGraph } from "./common";
 import { type OnSuccess, capWriteResult, describeWrite, resultJson, takeReason } from "./readable";
+export { WRITE_PREVIEW_HELP, WRITE_PREVIEW_HINT } from "./write-preview-text";
 
 /** The tools that preview, and where each takes its dry run (as in DRY_RUN_TOOLS): spec §2. */
 export const PREVIEW_TOOLS: Readonly<Record<string, "query" | "body">> = {

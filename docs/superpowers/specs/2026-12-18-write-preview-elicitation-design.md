@@ -78,7 +78,7 @@ Per confirmed delete, compared with today's single call:
 
 - Worker requests: +1 (the round 1 answer and the retry are two MCP calls).
 - Sync-server requests: +3 (round 1's snapshot read and dry run, round 2's dry-run re-check). Each dry run counts against the server's write rate limiter as today's dry runs do.
-- D1: +2 rows written for round 1's dry-run row; a decline writes 2 rows (begin and finish) and reads 1 (the graph).
+- D1: +2 rows written for round 1's dry-run row, and 1 row read for the gate's graph check; a decline writes 2 rows (begin and finish) and reads 1 (the graph).
 - CPU: two SHA-256 digests and one HMAC per round, well inside 10 ms.
 
 Claude is told today to dry-run a large delete and show its summary first, so for those calls the preview replaces that step rather than adding to it.
@@ -100,3 +100,7 @@ Each stage test-first, one commit, `scripts/check.sh` at the end.
 1. Gate and setting: `src/tools/write-preview.ts` (`PREVIEW_TOOLS`, `writePreviewMode`, `declaresFormElicitation`), settings key, tests that a 2026-07-28 call without the capability, a 2025-era call and `off` all behave as today.
 2. Round 1 and round 2 through `registerGraphTools`: the form, signed state, accept writes, decline and cancel write nothing, a changed graph and a different call are refused, audit rows for each. Tests in `test/write-preview.test.ts` drive `mcpHandler` with raw 2026-07-28 requests, with and without `elicitation.form`.
 3. Contract: `HINTS` for the four tools, `connector_help`, `tools-manifest.json`, README §11.8, the skill note.
+
+## 10. Logseq skill note (for the PR body)
+
+The owner's logseq-kb skill should say: on delete_page, delete_blocks, delete_tag and delete_property, a client that shows forms asks the person with the dry run and Apply / Cancel, so Claude need not dry-run those first itself there. "Not deleted: the preview was declined" (or cancelled) means the person said no: report it and don't retry. "The graph changed since the preview" means call again to see the new dry run. In scheduled sessions and on older clients nothing changes: keep dry-running large deletes and showing the summary first.

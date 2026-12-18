@@ -1,0 +1,9 @@
+/** The write preview's contract text (LC-42), kept free of imports so connector_help can load it first. */
+
+/** Added to each preview tool's description (spec §5). */
+export const WRITE_PREVIEW_HINT =
+  "Where the client supports forms (MCP elicitation), this delete first shows the person its dry run (page, breadcrumb, snippet and counts) with Apply and Cancel, and deletes only on Apply. Cancel or decline answers Not deleted: the preview was declined (or cancelled), writes nothing and is logged as refused: don't retry it, ask the person. If the graph changed before Apply, the call is refused (the graph changed since the preview) and nothing is deleted: call again to preview it as it is now. A client without form support gets no form, so dry-run a large delete first and show its summary.";
+
+/** The connector_help entry for the preview. */
+export const WRITE_PREVIEW_HELP =
+  "On clients that support forms (MCP elicitation, protocol 2026-07-28), delete_page, delete_blocks, delete_tag and delete_property show the person their dry run (page, breadcrumb, snippet and counts) with Apply and Cancel before deleting; the owner can turn this off (connector.writePreview off). Apply deletes; Cancel or decline writes nothing and answers Not deleted: the preview was declined (or cancelled), logged as refused: don't retry it, ask the person what they want instead. A delete whose dry run needs an acknowledge-* flag the call didn't give is refused before any form, naming the flag. If the graph changed between the preview and Apply, nothing is deleted (the graph changed since the preview): call again to preview it as it is now. Where there is no form (older clients, scheduled or -p runs, service tokens), the call runs as before, so dry-run a large delete yourself and show its summary first.";

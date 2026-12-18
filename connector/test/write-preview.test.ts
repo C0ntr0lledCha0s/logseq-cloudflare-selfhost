@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
 import type { RequestScope } from "../src/tools/common";
-import { PREVIEW_TOOLS, declaresFormElicitation, writePreviewMode } from "../src/tools/write-preview";
+import { PREVIEW_TOOLS, WRITE_PREVIEW_HELP, WRITE_PREVIEW_HINT, declaresFormElicitation, writePreviewMode } from "../src/tools/write-preview";
+import { CONNECTOR_HELP } from "../src/tools/handwritten";
 import deletePageDryRun from "./fixtures/readable/delete-page-dry-run.json";
 import deletePage from "./fixtures/readable/delete-page.json";
 import deleteBlocksDryRun from "./fixtures/readable/delete-blocks-dry-run.json";
@@ -403,5 +404,25 @@ describe("write preview: Apply / Cancel", () => {
     });
     expect(second.result.isError).toBeFalsy();
     expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
+  });
+});
+
+describe("write preview: contract", () => {
+  it("each preview tool's description and connector_help say what the form does", async () => {
+    const request = new Request(`${ORIGIN}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const { result } = await send(request, testEnv());
+    const tools = result.tools as { name: string; description: string }[];
+    for (const name of Object.keys(PREVIEW_TOOLS)) {
+      expect(tools.find((t) => t.name === name)?.description, name).toContain(WRITE_PREVIEW_HINT);
+    }
+    for (const t of tools.filter((t) => !Object.hasOwn(PREVIEW_TOOLS, t.name))) expect(t.description, t.name).not.toContain(WRITE_PREVIEW_HINT);
+    expect(CONNECTOR_HELP).toContain(WRITE_PREVIEW_HELP);
+    // The help names exactly the tools that preview.
+    const named = [...WRITE_PREVIEW_HELP.matchAll(/\b(delete_[a-z]+)\b/g)].map((m) => m[1]);
+    expect([...new Set(named)].sort()).toEqual(Object.keys(PREVIEW_TOOLS).sort());
   });
 });
