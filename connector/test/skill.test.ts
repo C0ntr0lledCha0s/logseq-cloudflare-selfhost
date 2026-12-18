@@ -1,7 +1,13 @@
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { SKILLS_EXTENSION_ID, SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { skillEntry } from "@modelcontextprotocol/server/ext/skills";
 import committedManifest from "../tools-manifest.json";
+import settings from "../../config/settings.json";
+import { mcpHandler } from "../src/mcp";
 import { SKILL_ENTRIES, SKILL_FILES } from "../src/skill/generated";
+import { SERVES_SKILL, SKILL_CACHE_HINT } from "../src/skill/serve";
 
 const SKILL = "skill://logseq/logseq-connector/";
 const TOOLS = new Set(committedManifest.map((tool) => tool.name));
@@ -39,5 +45,84 @@ describe("the served skill's contract", () => {
         expect(host, uri).toMatch(/(^|\.)example\.com$/);
       }
     }
+  });
+});
+
+/** An SDK client connected to the real MCP handler, in this isolate, with the skill on or off. */
+async function connect(servesSkill: boolean, era: "legacy" | "2026-07-28" = "legacy"): Promise<Client> {
+  const e = env as Env;
+  const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const ctx = createExecutionContext();
+    const response = await mcpHandler(e, ctx, undefined, undefined, servesSkill)(new Request(input, init), e, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  };
+  const client = new Client(
+    { name: "skill-test", version: "0.0.0" },
+    era === "legacy" ? {} : { versionNegotiation: { mode: { pin: era } } },
+  );
+  await client.connect(new StreamableHTTPClientTransport(new URL("https://mcp.example.com/mcp"), { fetch }));
+  return client;
+}
+
+describe("serving the skill", () => {
+  it("is on by default, from config/settings.json", () => {
+    expect(settings.connector.servesSkill).toBe(true);
+    expect(SERVES_SKILL).toBe(true);
+  });
+
+  it("declares the extension, lists, gets and reads the skill, and every file matches its digest", async () => {
+    const client = await connect(true);
+    expect(client.getServerCapabilities()?.extensions?.[SKILLS_EXTENSION_ID]).toBeDefined();
+    const skills = new SkillsClient(client);
+    expect(skills.supported).toBe(true);
+
+    const listing = await skills.list();
+    expect(listing.invalid).toEqual([]);
+    expect(listing.skills).toEqual(SKILL_ENTRIES);
+
+    const uri = "skill://logseq/logseq-connector/SKILL.md";
+    const got = await skills.get(uri);
+    expect(got.skill).toEqual(SKILL_ENTRIES[0]);
+
+    // read() checks each file's size and sha256 digest against the entry, and SKILL.md's frontmatter.
+    const files = Object.keys(SKILL_FILES);
+    expect(files).toHaveLength(3);
+    for (const file of files) {
+      const read = await skills.read(got.skill, file);
+      expect(read.verified, file).toBe(true);
+      expect(read.text, file).toBe(SKILL_FILES[file]);
+    }
+    const manifest = await skills.read(got.skill);
+    expect(manifest.frontmatter).toMatchObject({ name: "logseq-connector" });
+
+    // The plain resources/read a client without the skills helper would send.
+    const read = await client.readResource({ uri });
+    expect(read.contents).toEqual([{ uri, mimeType: "text/markdown", text: SKILL_FILES[uri] }]);
+    await client.close();
+  });
+
+  it("gives an hour's public cache hint on the 2026-07-28 protocol", async () => {
+    const client = await connect(true, "2026-07-28");
+    const skills = new SkillsClient(client);
+    const listing = await skills.list();
+    expect(listing.skills).toEqual(SKILL_ENTRIES);
+    expect({ ttlMs: listing.ttlMs, cacheScope: listing.cacheScope }).toEqual(SKILL_CACHE_HINT);
+    const got = await skills.get(SKILL_ENTRIES[0].uri);
+    expect({ ttlMs: got.ttlMs, cacheScope: got.cacheScope }).toEqual({ ttlMs: 3_600_000, cacheScope: "public" });
+    expect((await skills.read(got.skill)).verified).toBe(true);
+    await client.close();
+  });
+
+  it("serves nothing when the switch is off", async () => {
+    const client = await connect(false);
+    expect(client.getServerCapabilities()?.extensions?.[SKILLS_EXTENSION_ID]).toBeUndefined();
+    const skills = new SkillsClient(client);
+    expect(skills.supported).toBe(false);
+    expect((await skills.list()).skills).toEqual([]);
+    await expect(client.readResource({ uri: "skill://logseq/logseq-connector/SKILL.md" })).rejects.toThrow();
+    // The tools are unchanged.
+    expect((await client.listTools()).tools.length).toBeGreaterThan(0);
+    await client.close();
   });
 });
