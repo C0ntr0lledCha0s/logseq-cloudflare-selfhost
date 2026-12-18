@@ -123,7 +123,7 @@ async function mention(blockId: string): Promise<any> {
 }
 
 beforeEach(async () => {
-  await env.DB.exec("DELETE FROM graphs; DELETE FROM audit_log;");
+  await env.DB.exec("DELETE FROM graphs; DELETE FROM audit_log; DELETE FROM agent_mentions;");
   await new GraphStore(env.DB, env.GRAPH_TOKEN_KEY).add({
     alias: "work", graphId: WORK_ID, graphName: "Work", mode: "write", permission: "both", expiresAt: null, token: WORK_TOKEN,
   });
@@ -180,8 +180,21 @@ describe("get_mention", () => {
       },
       page: { uuid: PAGE, title: "Weekly plan" },
       reply: { tool: "insert_block_children", "target-id": TASK, properties: null, marker: REPLY_MARKER },
+      state: null,
+      "fired-at": null,
+      "session-url": null,
     });
     expect(syncRequests.map((r) => [r.ids, r.view])).toEqual([[[TASK], "outline"], [[PAGE], "summary"]]);
+  });
+
+  it("state, fired-at and session-url come from the connector's record of the mention (stage 3)", async () => {
+    await env.DB.prepare(
+      "INSERT INTO agent_mentions (graph_id, block_uuid, kind, state, created_at, fired_at, session_id, session_url) VALUES (?, ?, 'comment', 'fired', 1, ?, 's1', ?)",
+    )
+      .bind(WORK_ID, COMMENT, Date.parse("2026-12-18T09:00:00.000Z"), "https://claude.ai/code/session_1")
+      .run();
+    expect(await mention(COMMENT.toUpperCase())).toMatchObject({ state: "fired", "fired-at": "2026-12-18T09:00:00.000Z", "session-url": "https://claude.ai/code/session_1" });
+    expect(await mention(TASK)).toMatchObject({ state: null, "fired-at": null, "session-url": null });
   });
 
   it("a block that is neither: kind other, no reply target", async () => {

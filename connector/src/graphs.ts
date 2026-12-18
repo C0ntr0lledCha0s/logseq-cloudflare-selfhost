@@ -16,6 +16,8 @@ export interface GraphRecord {
   lastUsedAt: string | null;
   /** Whether writes send `x-logseq-edit-stamp: claude`, so the server stamps the blocks they touch. */
   editStamps: boolean;
+  /** Whether Claude mentions fire the owner's routine for this graph (migration 0009; off unless the owner turned it on). */
+  mentions: boolean;
 }
 
 /** A connected graph as a tool call uses it: where to send the request, with which PAT, and whether writes are allowed. */
@@ -31,9 +33,9 @@ export interface ResolvedGraph {
   deletesRefusedBy?: string;
 }
 
-/** A new graph starts with edit stamps on (the column's default). */
-export type NewGraph = Omit<GraphRecord, "lastUsedAt" | "editStamps"> & { token: string };
-export type GraphPatch = Partial<Pick<GraphRecord, "alias" | "mode" | "permission" | "expiresAt" | "editStamps">>;
+/** A new graph starts with edit stamps on and Claude mentions off (the columns' defaults). */
+export type NewGraph = Omit<GraphRecord, "lastUsedAt" | "editStamps" | "mentions"> & { token: string };
+export type GraphPatch = Partial<Pick<GraphRecord, "alias" | "mode" | "permission" | "expiresAt" | "editStamps" | "mentions">>;
 
 const DAY_MS = 86_400_000;
 /** Token expiries this close (in days) or closer are flagged to the owner. */
@@ -72,9 +74,10 @@ interface Row {
   expires_at: string | null;
   last_used_at: string | null;
   edit_stamps: number;
+  mentions: number;
 }
 
-const RECORD_COLUMNS = "alias, graph_id, graph_name, mode, permission, expires_at, last_used_at, edit_stamps";
+const RECORD_COLUMNS = "alias, graph_id, graph_name, mode, permission, expires_at, last_used_at, edit_stamps, mentions";
 
 function toRecord(row: Row): GraphRecord {
   return {
@@ -86,6 +89,7 @@ function toRecord(row: Row): GraphRecord {
     expiresAt: row.expires_at,
     lastUsedAt: row.last_used_at,
     editStamps: row.edit_stamps === 1,
+    mentions: row.mentions === 1,
   };
 }
 
@@ -209,6 +213,10 @@ export class GraphStore {
     if (patch.editStamps !== undefined) {
       sets.push("edit_stamps = ?");
       values.push(patch.editStamps ? 1 : 0);
+    }
+    if (patch.mentions !== undefined) {
+      sets.push("mentions = ?");
+      values.push(patch.mentions ? 1 : 0);
     }
     if (sets.length === 0) return;
     await this.db

@@ -6,6 +6,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuditContext } from "../audit/log";
+import { mentionRecord } from "../mentions/fire";
 import { ToolError, lookupGraph, resolveGraph, runTool, textResult, withCallGraphs } from "./common";
 import type { OnSuccess } from "./readable";
 import { type GraphAccess, graphFetch } from "./semantic";
@@ -28,7 +29,7 @@ export const MENTION_HELP =
   `To answer a mention (a comment that names the agent page, or a task assigned to it), call get_mention with the block's UUID first. It returns kind (comment, task or other), the block, its page, and for a comment the thread (the Comments block and its comments as an outline) and the commented block. Answer with the tool and target its reply field names: for a comment, insert_block_children under the thread's Comments block with properties {"Tags": ["${COMMENT}"]}, so the answer joins the thread as a comment; for a task, insert_block_children under the task, then set its Status (Doing while you work, Done when finished) with set_block_property. Start every answer's first line with "${REPLY_MARKER}" and answer once. A range thread (one thread over several blocks) has range-thread true and commented null: its blocks aren't readable yet, so read the page outline around the thread instead.`;
 
 export const MENTION_DESCRIPTION =
-  `Read-only; changes nothing. For one block (block-id, a UUID), returns graph; kind: comment (tagged Comment), task (tagged Task) or other; block (uuid, title, tags as titles, its outline with any children and truncated, and for a task status and assignee as titles); page (uuid and title, or null when the server doesn't return it); and reply: {tool, target-id, properties, marker}, where to post the answer, or null when there is nowhere to post one. For a comment it also returns thread (the Comments block's uuid, its comments as an outline, and truncated), commented (the block the thread is on: uuid and title) and range-thread: true when the thread sits at the top of the page, so it covers several blocks and commented is null; null when it sits under a block, which is then the commented block (a range thread over that block's children can't be told apart until its blocks can be read). A comment whose parent isn't a Comments block gets thread, commented and reply null and a note. Content tagged Private is not returned: a block the server doesn't return is refused as not found. Makes 2 sync requests (3 for a comment).`;
+  `Read-only; changes nothing. For one block (block-id, a UUID), returns graph; kind: comment (tagged Comment), task (tagged Task) or other; block (uuid, title, tags as titles, its outline with any children and truncated, and for a task status and assignee as titles); page (uuid and title, or null when the server doesn't return it); and reply: {tool, target-id, properties, marker}, where to post the answer, or null when there is nowhere to post one. For a comment it also returns thread (the Comments block's uuid, its comments as an outline, and truncated), commented (the block the thread is on: uuid and title) and range-thread: true when the thread sits at the top of the page, so it covers several blocks and commented is null; null when it sits under a block, which is then the commented block (a range thread over that block's children can't be told apart until its blocks can be read). A comment whose parent isn't a Comments block gets thread, commented and reply null and a note. state is the connector's record of this mention: firing, fired or failed, or null when it never fired; fired-at (ISO) and session-url say when and which session answered it. Content tagged Private is not returned: a block the server doesn't return is refused as not found. Makes 2 sync requests (3 for a comment) and reads 1 D1 row.`;
 
 interface Block {
   uuid: string;
@@ -156,7 +157,16 @@ export function registerMentionTool(server: McpServer, access: GraphAccess, onSu
           let status: "ok" | "error" = "error";
           try {
             const graph = await resolveGraph(access, alias, false);
-            const answer = { graph: alias, ...(await readMention(access, alias, graph.pat, graph.graphId, blockId)) };
+            const mention = await readMention(access, alias, graph.pat, graph.graphId, blockId);
+            // One D1 row read by primary key (none on a miss).
+            const record = await mentionRecord(access.env.DB, graph.graphId, blockId);
+            const answer = {
+              graph: alias,
+              ...mention,
+              state: record?.state ?? null,
+              "fired-at": record?.firedAt != null ? new Date(record.firedAt).toISOString() : null,
+              "session-url": record?.sessionUrl ?? null,
+            };
             status = "ok";
             onSuccess(TOOL, alias);
             return textResult(JSON.stringify(answer, null, 2));

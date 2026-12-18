@@ -1134,6 +1134,40 @@ What a service token can't do: manage tokens, reach a graph outside its scope, w
 
 **Cost.** A service-token request reads one D1 row (the token, by its hash) and writes none. The last-use update adds one row read and one row written, at most once an hour per token. Creating a token writes four rows. Applying an edit reads about four rows plus one per connected graph and writes three (the token row, and two for the audit row, which also reads the token row once to check the update wrote). The confirm page, a refused edit and the edit form write nothing. A malformed bearer reads nothing. The limits are the sync server's, as for the claude.ai connector.
 
+### 11.13 Claude mentions (optional)
+
+When you write a comment that names your agent page (say `[[Claude]]`), or assign a Todo task to it, a Claude Code routine can read the request through the connector and answer in the same thread (LC-144, spec `docs/superpowers/specs/2026-12-18-claude-mentions-design.md`). Today the connector records each mention once and fires the routine; you hand it the mentions from the wizard. Stage 4, a sync-server patch, will detect them on save and hand them over through the `Mentions` service entrypoint, with nothing else to set up.
+
+1. **Hand test first (stage 1, no code).** In the Logseq app, comment on a block with `[[Claude]] …`. In a Claude Code session with the connector, call `get_mention` on the comment's UUID, then post the reply it describes: `insert_block_children` under the thread's Comments block with `{"Tags": ["logseq.class/Comment"]}` and a title starting `🤖 Claude:`. Check that the app shows the reply in the thread. If it doesn't, stop: the reply needs a server change first. Do the same for a task assigned to Claude.
+2. **Create a service token** for the routine (11.12): only the graphs it should answer in, **read and write with no deletes**.
+3. **Create the routine** at claude.ai/code/routines. Give its environment the service token as a network secret for the connector's host (11.12), and add only the Logseq connector. A prompt that works:
+
+   > You answer mentions of Claude in my Logseq graph. The message lists a graph alias and lines of `kind uuid`. For each line, call `get_mention` with that graph and block-id. If the thread (or the task's outline) already holds an answer starting with `🤖 Claude:` after the request, skip it. Read the block, its thread and page, and whatever else you need, then post one answer where `reply` says, starting with `🤖 Claude:`. For a task, set its Status to Doing while you work and Done when you finish. Never delete anything. If a request is unclear, reply asking.
+
+4. **Add an API trigger** to the routine. Copy its URL (`https://api.anthropic.com/v1/claude_code/routines/trig_…/fire`) and token (`sk-ant-oat01-…`, shown once) into your password manager.
+5. **Set them as Worker secrets** on the connector, from `connector/`:
+
+   ```bash
+   npx wrangler secret put ROUTINE_FIRE_URL --name logseq-connector
+   ```
+
+   ```bash
+   npx wrangler secret put ROUTINE_FIRE_TOKEN --name logseq-connector
+   ```
+
+   Each prompts for its value, so it never reaches your shell history. A deploy keeps them (`wrangler secret bulk` sets only the connector's own names). Without them the connector works as before, and the mentions box says which one to set.
+6. **Turn it on per graph.** On the graph list, open **Claude mentions**, tick the box and save. It is off for every graph by default, and no MCP tool can change it.
+7. **Fire.** In the same box, paste block UUIDs (one per line), choose Comment or Task and press **Fire**. Each block fires the routine at most once: the connector records it in D1 (`agent_mentions`, keyed by graph and block) before it calls Anthropic, so a repeat counts as `already fired`. The box lists the last 10 records with their state and session.
+
+How a fire ends:
+
+- **Fired:** the routine answered 200; the record keeps the session ID and link. Up to 10 blocks go in one fire, so one session answers them together.
+- **429 or 503:** the routine is busy or over its limit (30 fires an hour per routine, 100 per account). Nothing is recorded for that batch or the ones after it, and the result says how long to wait.
+- **400, 401, 403 or 404:** the routine is paused, gone or its token revoked. The batch is recorded as `failed` with the status, and the rest are not sent. Fix the routine, delete the failed rows (`wrangler d1 execute`), and fire again.
+- **500, a network error or no answer in 10 seconds:** a session may or may not have started, so the batch stays `firing` and is never sent again automatically; a duplicate session is worse than a missed reply. Check the routine's runs.
+
+The fire's text holds the graph alias and `kind uuid` lines only, never graph text, so a crafted comment can't add instructions; the routine reads everything through the connector with its own token. Cost: per fired mention 2 D1 rows read and 3 written, and one fetch per 10 mentions; a repeat reads 1 row and writes none; `get_mention` reads 1 row; the wizard's list reads at most 10 rows per graph that has mentions on. Nothing runs while idle.
+
 ## Backlog
 
 1. **A publish server** at `publish.example.com`. Mobile has no publish URL setting, and rendered pages load from `asset.logseq.com` and jsdelivr.

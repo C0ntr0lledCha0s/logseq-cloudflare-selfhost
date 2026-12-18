@@ -230,6 +230,7 @@ describe("connect a graph", () => {
       lastUsedAt: null,
       // A newly connected graph starts with edit stamps on (migration 0005's default).
       editStamps: true,
+      mentions: false,
     });
     expect(await store().token("my-work-graph")).toBe(TOKEN);
 
@@ -2532,5 +2533,89 @@ describe("service tokens", () => {
         expect(await snap()).toEqual(before);
       });
     });
+  });
+});
+
+// LC-144 stage 3 (spec docs/superpowers/specs/2026-12-18-claude-mentions-design.md §3.3): the Claude
+// mentions box. The fire endpoint is the global fetch, stubbed here, so nothing reaches Anthropic.
+describe("Claude mentions box", () => {
+  const FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/trig_01TestRoutine/fire";
+  const FIRE_TOKEN = "sk-ant-oat01-dummy-wizard-token";
+  const BLOCK_A = "aaaaaaaa-0000-4000-8000-000000000001";
+  const BLOCK_B = "aaaaaaaa-0000-4000-8000-000000000002";
+  const routine = { ROUTINE_FIRE_URL: FIRE_URL, ROUTINE_FIRE_TOKEN: FIRE_TOKEN } as Partial<Env>;
+  let fires: Request[];
+
+  beforeEach(async () => {
+    await env.DB.exec("DELETE FROM agent_mentions");
+    fires = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url !== FIRE_URL) throw new Error(`unexpected fetch ${request.url}`);
+      fires.push(request);
+      return Response.json({ type: "routine_fire", claude_code_session_id: "session_1", claude_code_session_url: "https://claude.ai/code/session_1" });
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(globalThis.fetch).mockRestore();
+  });
+
+  function box(html: string): string {
+    return /<details><summary>Claude mentions[\s\S]*?<\/details>/.exec(html)?.[0] ?? "";
+  }
+
+  it("is off for a new graph, with no fire form, and says which secret is missing", async () => {
+    const h = await harness();
+    await connect(h);
+    expect((await store().get("my-work-graph"))?.mentions).toBe(false);
+    const shown = box((await h.page("/graphs")).html);
+    expect(shown).toContain('<input type="checkbox" name="mentions" value="1">');
+    expect(shown).not.toContain('action="/graphs/my-work-graph/fire"');
+    expect(shown).toContain("Not ready to fire: ROUTINE_FIRE_URL is not set");
+  });
+
+  it("the switch needs the owner session and CSRF token, and saves on and off", async () => {
+    const h = await harness(routine);
+    await connect(h);
+    const other = await harness();
+    expect((await h.page("/graphs/my-work-graph/mentions", { mentions: "1" })).res.status).toBe(403);
+    expect((await h.page("/graphs/my-work-graph/mentions", { csrf: other.csrf, mentions: "1" })).res.status).toBe(403);
+    expect((await store().get("my-work-graph"))?.mentions).toBe(false);
+    expect((await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf, mentions: "1" })).res.status).toBe(303);
+    expect((await store().get("my-work-graph"))?.mentions).toBe(true);
+    const shown = box((await h.page("/graphs")).html);
+    expect(shown).toContain('name="mentions" value="1" checked');
+    expect(shown).toContain('action="/graphs/my-work-graph/fire"');
+    expect(shown).toContain("No mentions have fired yet.");
+    expect(shown).not.toContain("Not ready to fire");
+    expect((await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf })).res.status).toBe(303);
+    expect((await store().get("my-work-graph"))?.mentions).toBe(false);
+    expect((await h.page("/graphs/missing/mentions", { csrf: h.csrf, mentions: "1" })).res.status).toBe(404);
+  });
+
+  it("the fire form fires the routine once per block, lists the records, and never shows the token", async () => {
+    const h = await harness(routine);
+    await connect(h);
+    expect((await h.page("/graphs/my-work-graph/fire", { csrf: h.csrf, kind: "comment", blocks: BLOCK_A })).html).toContain("Claude mentions are off");
+    expect(fires).toEqual([]);
+    await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf, mentions: "1" });
+    const first = await h.page("/graphs/my-work-graph/fire", { csrf: h.csrf, kind: "comment", blocks: `${BLOCK_A}\n${BLOCK_B}\n` });
+    expect(first.res.status).toBe(200);
+    expect(first.html).toContain("2 fired, 0 already fired");
+    expect(first.html).toContain('<a href="https://claude.ai/code/session_1">session</a>');
+    expect(fires).toHaveLength(1);
+    const again = await h.page("/graphs/my-work-graph/fire", { csrf: h.csrf, kind: "comment", blocks: BLOCK_A });
+    expect(again.html).toContain("0 fired, 1 already fired");
+    expect(fires).toHaveLength(1);
+    const shown = box((await h.page("/graphs")).html);
+    expect(shown).toContain(`<code>${BLOCK_A}</code></td><td>comment</td><td>fired</td>`);
+    expect(shown).toContain(`<code>${BLOCK_B}</code>`);
+    const bad = await h.page("/graphs/my-work-graph/fire", { csrf: h.csrf, kind: "note", blocks: BLOCK_A });
+    expect(bad.res.status).toBe(400);
+    expect(bad.html).toContain("mentions[0]: kind must be comment or task");
+    expect((await h.page("/graphs/my-work-graph/fire", { kind: "comment", blocks: BLOCK_A })).res.status).toBe(403);
+    expect([...transcript, ...logged()].join("\n")).not.toContain(FIRE_TOKEN);
+    expect([...transcript, ...logged()].join("\n")).not.toContain("trig_01TestRoutine");
   });
 });

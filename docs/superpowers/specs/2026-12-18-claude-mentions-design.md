@@ -22,7 +22,7 @@ Out of scope: stage 1 (the owner's hand test, no code) and stage 4 (the sync-ser
 - `page`: uuid and title.
 - For a comment: `thread` (the Comments block: uuid and its comments as an outline), `commented` (the block the thread is on: uuid and title) and `range-thread` (true when the thread sits beside several blocks; then `commented` is null, see 2.3).
 - `reply`: where and how to answer. For a comment, `target-id` is the Comments block, with `properties: {"Tags": ["logseq.class/Comment"]}`, for `insert_block_children`. For a task, `target-id` is the task itself.
-- `state`: the connector's record of this mention (`firing`, `fired`, `failed` or null when it never fired), with `fired-at` and `session-url`.
+- `state`: the connector's record of this mention (`firing`, `fired`, `failed` or null when it never fired), with `fired-at` and `session-url`. Added with stage 3, which creates the table.
 
 It reads through existing routes only: `getBlocks` for the block and its parent (one call), `getBlocks` with `view=outline` for the thread, and `getBlocks` for the commented block and the page (one call). That is 2 sync requests for a task and 3 for a comment, plus 1 D1 row for `state`. It refuses a block that isn't on the graph (404 from the server, named), and passes on whatever the server leaves out for Private content (LC-145 tracks the reads by UUID).
 
@@ -51,6 +51,7 @@ CREATE TABLE agent_mentions (
   error TEXT,
   PRIMARY KEY (graph_id, block_uuid)
 ) WITHOUT ROWID;
+CREATE INDEX agent_mentions_recent ON agent_mentions(graph_id, created_at);
 ALTER TABLE graphs ADD COLUMN mentions INTEGER NOT NULL DEFAULT 0 CHECK(mentions = 0 OR mentions = 1);
 ```
 
@@ -67,14 +68,14 @@ The one entry point both feeds call (`src/mentions/fire.ts`):
 5. On 200, mark the batch `fired` with `session_id`, `session_url` and `fired_at`.
 6. On 429 or 503, delete the batch's rows so a later delivery can fire them, stop, and return `retry-after` (seconds, from the header, else 60).
 7. On 400, 401, 403 or 404, mark the batch `failed` with the status and stop: the routine is paused, gone or its token revoked, and firing the rest would fail the same way. The remaining batches' rows are deleted, so they fire once the owner fixes it.
-8. On 500, a network error or a timeout (10 s), leave the batch at `firing`. Whether a session started is unknown, and a duplicate session is worse than a missed reply, so nothing retries it; the wizard lists it.
+8. On 500, a network error or a timeout (10 s), leave the batch at `firing` with the reason in `error`, and delete the remaining batches' rows. Whether a session started is unknown, and a duplicate session is worse than a missed reply, so nothing retries it; the wizard lists it.
 
-It returns `{fired, already, failed, deferred, retry-after?, sessions: [url…]}`.
+It returns `{fired, already, failed, deferred, unknown, retry-after?, sessions: [url…], error?}`; `error` names the status or failure, never the URL or token.
 
 ### 3.3 Feeds
 
 - **Stage 4 (later): a service binding.** The connector exports `Mentions`, a `WorkerEntrypoint` with `deliver(graphId, mentions)`, which calls `deliverMentions`. Only a Worker bound to it can call it; it has no URL.
-- **Now: the owner's form.** The wizard's graph section gets a *Claude mentions* box with the switch, the routine's last fires (state, time, session link) and a *Fire for these blocks* form (block UUIDs and a kind). It runs `deliverMentions` behind the owner session and CSRF check, like every other wizard form. This is the stage 1 hand test from the connector, and the way to re-fire a mention by hand after a failure (after deleting its row).
+- **Now: the owner's form.** The wizard's graph section gets a *Claude mentions* box with the switch, the routine's last fires (state, time, session link) and a *Fire for these blocks* form (block UUIDs and a kind). It runs `deliverMentions` behind the owner session and CSRF check, like every other wizard form. Its actions are `POST /graphs/<alias>/mentions` (the switch) and `POST /graphs/<alias>/fire`. This is the stage 1 hand test from the connector, and the way to re-fire a mention by hand after a failure (after deleting its row).
 - **Not now: the change-feed cron.** Polling `listBlockChanges` each minute costs about 1,440 sync requests a day per enabled graph whether or not anyone mentions Claude, needs a new cursor in D1, and only runs while semantic search is on. It stays the spike's fallback (stage 5).
 
 ### 3.4 Secrets and settings
@@ -85,7 +86,7 @@ It returns `{fired, already, failed, deferred, retry-after?, sessions: [url…]}
 
 ## 4. Cost (Free plan)
 
-Per fired mention: 1 row read (the graph), about 2 rows written (insert with the primary key, then the update to `fired`), 1 outbound fetch. A batch of 10 adds one fetch and one update statement. Idle: nothing. `get_mention`: 2–3 sync requests and 1 D1 row read. The wizard's mentions list reads at most 10 rows per graph (by primary key prefix and `created_at`, see the plan). No KV, Vectorize or Workers AI.
+Measured from D1 meta (`test/mentions-fire.test.ts`): a delivery reads 1 row (the graph); each new mention's insert writes 2 (the row and its `agent_mentions_recent` entry) and reads none, and each batch's update reads 2 and writes 1 per mention. So per fired mention 2 rows read and 3 written, plus one fetch per 10 mentions. A repeat delivery reads 1 row and writes none. Idle: nothing. `get_mention`: 2–3 sync requests and 1 D1 row read. The wizard's mentions list reads at most 10 rows per graph with the switch on (the index gives the newest rows first), and none for a graph with it off. No KV, Vectorize or Workers AI.
 
 ## 5. Safety
 
