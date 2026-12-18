@@ -290,6 +290,26 @@ export class SemanticStore {
       .bind(graphId, pageUuid, SECTION_PAGE_ROWS + 1);
   }
 
+  /**
+   * Every retired block vector of a page, for a refused page whose rows were read only up to
+   * SECTION_PAGE_ROWS + 1: the page's rows through semantic_blocks_graph_page, each with a primary-key
+   * probe of semantic_retired_vectors. Read once per refusal (a refused page is not read again until a
+   * row leaves it), and only while the graph has a retired row at all (one row of semantic_retired_graph),
+   * so a refusal after the rebuild still reads at most SECTION_PAGE_ROWS + 1 rows.
+   */
+  async pageRetired(graphId: string, pageUuid: string): Promise<string[]> {
+    const any = await this.db
+      .prepare("SELECT EXISTS (SELECT 1 FROM semantic_retired_vectors WHERE graph_id = ?) AS any")
+      .bind(graphId)
+      .first<{ any: number }>();
+    if (!any?.any) return [];
+    const { results } = await this.db
+      .prepare(`SELECT vector_id FROM semantic_blocks WHERE graph_id = ? AND page_uuid = ? AND ${RETIRED_EXISTS}`)
+      .bind(graphId, pageUuid)
+      .all<{ vector_id: string }>();
+    return results.map((r) => r.vector_id);
+  }
+
   /** A page's stored sections by ordinal, through the (graph_id, page_uuid) index semantic_sections_graph_page. */
   async pageSections(graphId: string, pageUuid: string): Promise<StoredSection[]> {
     return toSections((await this.pageSectionsStatement(graphId, pageUuid).all<SectionDbRow>()).results);

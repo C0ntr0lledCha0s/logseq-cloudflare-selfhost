@@ -220,9 +220,14 @@ class Run {
     // Every page holding a retired block vector is rebuilt once, which deletes those vectors.
     for (const row of stored.values()) if (retired.has(row.vectorId) && !deleted.has(row.uuid)) dirty.add(row.pageId);
 
-    // Eager delete (spec 3.3): the sections and retired block vectors that held a deleted row's text
-    // leave Vectorize before the cursor moves past the change.
-    const deleteSectionIds = [...new Set([...deleted.values()].flatMap((r) => (r.sectionVectorId === null ? [] : [r.sectionVectorId])))];
+    // Eager delete (spec 3.3): the sections and retired block vectors that held a deleted or moved
+    // row's text leave Vectorize before the cursor moves past the change.
+    // A moved row's old section too: the commit clears its section id, so a later delete of the row
+    // (made private before the old page is rebuilt) could no longer find the section holding its text.
+    const movedRows = moved.map((uuid) => stored.get(uuid)!);
+    const deleteSectionIds = [
+      ...new Set([...deleted.values(), ...movedRows].flatMap((r) => (r.sectionVectorId === null ? [] : [r.sectionVectorId]))),
+    ];
     const deleteRetiredIds = [...deleted.values()].map((r) => r.vectorId).filter((id) => retired.has(id));
     if (deleteSectionIds.length + deleteRetiredIds.length > 0) {
       await this.checkDimensions();
@@ -294,13 +299,17 @@ class Run {
     const refusals: PageRefusal[] = [];
     let total = inputs.vectorTotal;
     let embeds = 0;
-    let stop: "budget" | "full" | "embeds" | null = null;
+    let stop: "budget" | "embeds" | null = null;
+    // The first page skipped because it would pass the cap. Later pages are still taken, since one
+    // that deletes retired vectors or drops ordinals frees room (it would otherwise wait behind it).
     let fullError: string | null = null;
     for (const { pageUuid, rows, sections } of inputs.pages) {
       const retiredIds = rows.filter((r) => r.retired).map((r) => r.vectorId);
       if (rows.length > SECTION_PAGE_ROWS) {
-        refusals.push({ graphId, pageUuid, reason: REFUSED_REASON, deleteIds: [...sections.map((x) => x.vectorId), ...retiredIds] });
-        total -= sections.length + retiredIds.length;
+        // Every retired vector of the page, not only those among the SECTION_PAGE_ROWS + 1 rows read.
+        const allRetired = await store.pageRetired(graphId, pageUuid);
+        refusals.push({ graphId, pageUuid, reason: REFUSED_REASON, deleteIds: [...sections.map((x) => x.vectorId), ...allRetired] });
+        total -= sections.length + allRetired.length;
         continue;
       }
       const chunks = rows.length === 0 ? [] : buildSections(rows[0].pageTitle, rows);
@@ -333,9 +342,8 @@ class Run {
       const added = changed.filter((b) => !byOrdinal.has(b.c.ordinal)).length;
       const removed = dropped.length + retiredIds.length;
       if (added > removed && total + added - removed > bindings.maxVectors) {
-        stop = "full";
-        fullError = `index is full: ${total} of ${bindings.maxVectors} vectors stored and this page adds ${added}; raise connector.semanticSearch.maxVectors (README 11.11)`;
-        break;
+        fullError ??= `index is full: ${total} of ${bindings.maxVectors} vectors stored and this page adds ${added}; raise connector.semanticSearch.maxVectors (README 11.11)`;
+        continue;
       }
       total += added - removed;
       embeds += changed.length;
@@ -383,7 +391,7 @@ class Run {
     result.sections = taken.length;
     result.refused = refusals.length;
     if (stop === "budget") return this.settle(result, "building", DAILY_BUDGET_ERROR);
-    if (stop === "full") return this.settle(result, "full", fullError);
+    if (fullError !== null) return this.settle(result, "full", fullError);
     const ready = state.cursor === null && (await store.pendingReady(graphId));
     return this.settle(result, ready ? "ready" : "building", null);
   }
