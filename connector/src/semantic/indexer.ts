@@ -3,6 +3,7 @@ import type { GraphStore } from "../graphs";
 import { SyncError, SyncStoppedError, syncFetch } from "../sync";
 import {
   DAILY_EMBED_CHUNKS,
+  DAILY_SECTION_BLOCKS,
   DIMENSIONS,
   LEASE_MS,
   ORPHAN_BATCH,
@@ -29,6 +30,8 @@ import { type IndexState, ORPHANED_ERROR, type PageRefusal, type SectionCommit, 
 
 /** The section step's error while the day's chunks are spent; it clears on the first run it doesn't block. */
 export const DAILY_BUDGET_ERROR = "daily embedding budget reached; continues after 00:00 UTC";
+/** The section step's error once the day's block rows are written (DAILY_SECTION_BLOCKS). */
+export const DAILY_BLOCKS_ERROR = "daily section write budget reached; continues after 00:00 UTC";
 
 /** A failed Workers AI or Vectorize call: recorded on the graph and retried by the next run. */
 export class BindingError extends Error {
@@ -120,9 +123,9 @@ interface SectionResult {
   refused: number;
 }
 
-/** A state the section step set that a feed page carries over: `full`, or the daily budget's error. */
+/** A state the section step set that a feed page carries over: `full`, or a daily budget's error. */
 function heldBySectionStep(state: IndexState): boolean {
-  return state.status === "full" || (state.status === "building" && state.error === DAILY_BUDGET_ERROR);
+  return state.status === "full" || (state.status === "building" && (state.error === DAILY_BUDGET_ERROR || state.error === DAILY_BLOCKS_ERROR));
 }
 
 /**
@@ -276,7 +279,8 @@ class Run {
    * The section step for one graph (spec 3.4): up to SECTION_PAGES_PER_RUN dirty pages, each rebuilt
    * from its stored rows. A page over SECTION_PAGE_ROWS is refused; the others' changed chunks are
    * embedded in one call of at most SECTION_EMBEDS_PER_RUN, a page that would cross it waiting whole.
-   * The daily budget and the vector cap stop the step. Vectorize first, then one D1 batch.
+   * The daily embedding and block-write budgets and the vector cap stop the step. Vectorize first,
+   * then one D1 batch.
    */
   async sections(state: IndexState): Promise<SectionResult> {
     const { store, bindings } = this.deps;
@@ -299,7 +303,8 @@ class Run {
     const refusals: PageRefusal[] = [];
     let total = inputs.vectorTotal;
     let embeds = 0;
-    let stop: "budget" | "embeds" | null = null;
+    let blocks = 0;
+    let stop: "budget" | "blocks" | "embeds" | null = null;
     // The first page skipped because it would pass the cap. Later pages are still taken, since one
     // that deletes retired vectors or drops ordinals frees room (it would otherwise wait behind it).
     let fullError: string | null = null;
@@ -338,6 +343,15 @@ class Run {
         stop = "budget";
         break;
       }
+      // The block rows this page writes: each member whose section id changes, and each retired row
+      // deleted. A page with none (an edit inside a built section) is never held by the write budget.
+      const pageBlocks =
+        retiredIds.length +
+        [...changed, ...restamped].reduce((n, b) => n + b.c.members.filter((uuid) => sectionOf.get(uuid) !== b.vectorId).length, 0);
+      if (pageBlocks > 0 && inputs.blocksToday + blocks + pageBlocks > DAILY_SECTION_BLOCKS) {
+        stop = "blocks";
+        break;
+      }
       const dropped = sections.filter((x) => x.ordinal >= chunks.length).map((x) => x.vectorId);
       const added = changed.filter((b) => !byOrdinal.has(b.c.ordinal)).length;
       const removed = dropped.length + retiredIds.length;
@@ -347,6 +361,7 @@ class Run {
       }
       total += added - removed;
       embeds += changed.length;
+      blocks += pageBlocks;
       taken.push({
         chunks: changed.map((b) => ({ vectorId: b.vectorId, text: b.c.text })),
         commit: {
@@ -364,6 +379,7 @@ class Run {
           deleteRetiredIds: retiredIds,
           day,
           embedded: changed.length,
+          blocks: pageBlocks,
         },
       });
     }
@@ -391,6 +407,7 @@ class Run {
     result.sections = taken.length;
     result.refused = refusals.length;
     if (stop === "budget") return this.settle(result, "building", DAILY_BUDGET_ERROR);
+    if (stop === "blocks") return this.settle(result, "building", DAILY_BLOCKS_ERROR);
     if (fullError !== null) return this.settle(result, "full", fullError);
     const ready = state.cursor === null && (await store.pendingReady(graphId));
     return this.settle(result, ready ? "ready" : "building", null);

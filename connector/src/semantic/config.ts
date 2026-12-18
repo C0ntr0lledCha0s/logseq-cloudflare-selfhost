@@ -19,6 +19,14 @@ export const SECTION_EMBEDS_PER_RUN = 50;
  * search, about 460 at 50 searches a day (spec 2026-12-03 section 5.3).
  */
 export const DAILY_EMBED_CHUNKS = 4_000;
+/**
+ * Block rows the section step writes a UTC day across graphs: a block's section id set, or its retired
+ * block vector's row deleted. Each costs 2 to 3 D1 rows written with its indexes, so a rebuilt block
+ * costs 4 to 5 and a day's section writes stay near 20k of the Free plan's 100k (LC-146: migration 0009
+ * alone writes about 53k, and an unbounded rebuild of 10.6k blocks added as much again in the same
+ * day). Above SECTION_PAGE_ROWS, so any page that is not refused fits a new day.
+ */
+export const DAILY_SECTION_BLOCKS = 4_000;
 /** Pages with more indexed blocks than this are refused rather than sectioned (shared with the section builder). */
 export { SECTION_PAGE_ROWS } from "./sections";
 /** Pending pages `sectionCounts` counts exactly; past it the count reads one more (shown as "more than 100"), so the read stops at 101 rows. */

@@ -142,10 +142,10 @@ describe("migration 0009", () => {
       expect(names).toContain(expected);
     }
     const state = await lease(G1);
-    const row = await env.DB.prepare("SELECT vectors, embeds_day, embeds_today FROM semantic_state WHERE graph_id = ?")
+    const row = await env.DB.prepare("SELECT vectors, embeds_day, embeds_today, blocks_today FROM semantic_state WHERE graph_id = ?")
       .bind(state.graphId)
       .first();
-    expect(row).toEqual({ vectors: 0, embeds_day: null, embeds_today: 0 });
+    expect(row).toEqual({ vectors: 0, embeds_day: null, embeds_today: 0, blocks_today: 0 });
   });
 
   it("on 0008-era rows: retires every block vector with its graph, counts them, resets every state row", async () => {
@@ -204,9 +204,9 @@ describe("migration 0009", () => {
     const { results } = await env.DB.prepare("SELECT * FROM semantic_state ORDER BY graph_id").all<Record<string, unknown>>();
     const restarted = { epoch: null, t: null, pending_t: null, cursor: null, last_uuid: null, status: "building", error: null };
     expect(results).toEqual([
-      { graph_id: G1, ...restarted, lease_until: 7, indexed_at: "2026-12-01T00:00:00Z", blocks: 35, vectors: 35, embeds_day: null, embeds_today: 0 },
-      { graph_id: G2, ...restarted, lease_until: 0, indexed_at: null, blocks: 12, vectors: 12, embeds_day: null, embeds_today: 0 },
-      { graph_id: G3, ...restarted, lease_until: 0, indexed_at: null, blocks: 0, vectors: 0, embeds_day: null, embeds_today: 0 },
+      { graph_id: G1, ...restarted, lease_until: 7, indexed_at: "2026-12-01T00:00:00Z", blocks: 35, vectors: 35, embeds_day: null, embeds_today: 0, blocks_today: 0 },
+      { graph_id: G2, ...restarted, lease_until: 0, indexed_at: null, blocks: 12, vectors: 12, embeds_day: null, embeds_today: 0, blocks_today: 0 },
+      { graph_id: G3, ...restarted, lease_until: 0, indexed_at: null, blocks: 0, vectors: 0, embeds_day: null, embeds_today: 0, blocks_today: 0 },
     ]);
     // The block rows are as they were, with section_vector_id null everywhere.
     const after = await env.DB.prepare("SELECT * FROM semantic_blocks ORDER BY vector_id").all<Record<string, unknown>>();

@@ -8,6 +8,7 @@ import { mcpHandler } from "../src/mcp";
 import { ConfigError } from "../src/config";
 import {
   DAILY_EMBED_CHUNKS,
+  DAILY_SECTION_BLOCKS,
   DEFAULT_HALF_LIFE_DAYS,
   DIMENSIONS,
   MEMBER_EMBEDS_PER_SEARCH,
@@ -28,7 +29,7 @@ import {
   workersAiEmbedder,
 } from "../src/semantic/config";
 import { documentText, parseFeedPage, toDocument, vectorId } from "../src/semantic/document";
-import { DAILY_BUDGET_ERROR, runIndexer } from "../src/semantic/indexer";
+import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, runIndexer } from "../src/semantic/indexer";
 import {
   type MemoryOptions,
   type RankingSignal,
@@ -2854,10 +2855,94 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       await expireLeases();
       work.remove(bigBlocks[0]);
       work.remove(bigBlocks[1]);
+      // The first page's 3,000 section ids used most of the day's block-write budget: a new day.
+      await env.DB.exec("UPDATE semantic_state SET blocks_today = 0");
       await drain();
       expect(await dirtyRows()).toEqual([]);
       expect((await sectionRows()).filter((s) => s.page_uuid === big).length).toBeGreaterThan(0);
       await expectExactVectors();
+    });
+
+    // Spec 5.4's drain figure, pinned (REVIEW Cost: a row count in a spec is pinned by a test). D1 bills
+    // index entries as rows written.
+    it("the rebuild's drain writes 4 to 5 D1 rows a block (its retired row and section id, with their indexes)", async () => {
+      const written = async (blocks: number, title: string) => {
+        await seed0008Era(WORK_ID, [{ title, texts: Array.from({ length: blocks }, (_, i) => `zz ${title} ${i}`) }]);
+        const { db, measured } = meteredDb();
+        await expireLeases();
+        await runAt(Date.now(), 10_000, new SemanticStore(db));
+        expect(await dirtyRows()).toEqual([]);
+        expect(await retiredRows()).toEqual([]);
+        return measured.reduce((n, m) => n + m.rowsWritten, 0);
+      };
+      const small = await written(20, "zz Era S");
+      const large = await written(60, "zz Era L");
+      // Measured: 91 rows for a 20-block page and 296 for a 60-block page, listing and state saves
+      // included. Spec 5.4 uses 5 a block: about 53k rows for the 10,580 blocks stored on 2026-12-18.
+      expect(small).toBeGreaterThanOrEqual(20 * 4);
+      expect(small).toBeLessThanOrEqual(20 * 5.2);
+      expect(large).toBeGreaterThanOrEqual(60 * 4);
+      expect(large).toBeLessThanOrEqual(60 * 5.2);
+    });
+
+    // LC-146: the rebuild after migration 0009 writes 4 to 5 D1 rows a block (retired delete, section
+    // id and their indexes). A daily cap on the block rows the section step writes keeps a rebuild from
+    // spending the day's 100k rows written in one go, whenever the deploy lands.
+    it("stops at the daily block-write budget with its own error, leaves the waiting page searchable by its retired vectors, and carries on the next day", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = new Date(today).toISOString().slice(0, 10);
+      const texts = (p: string) => Array.from({ length: 5 }, (_, i) => `zz ${p} block ${i}`);
+      const seeded = await seed0008Era(WORK_ID, [{ title: "zz Era A", texts: texts("a") }, { title: "zz Era B", texts: texts("b") }]);
+      const pages = [...new Set(seeded.map((r) => r.pageId))].sort();
+      // Each page writes 10 block rows (5 retired deletes, 5 section ids): 12 are left of today's budget.
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, blocks_today = ? WHERE graph_id = ?")
+        .bind(day, DAILY_SECTION_BLOCKS - 12, WORK_ID)
+        .run();
+      for (let i = 0; i < 4; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      expect(await dirtyRows()).toEqual([{ page_uuid: pages[1], refused: null }]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "building", error: DAILY_BLOCKS_ERROR });
+      const counted = await env.DB.prepare("SELECT blocks_today FROM semantic_state WHERE graph_id = ?").bind(WORK_ID).first<{ blocks_today: number }>();
+      expect(counted?.blocks_today).toBe(DAILY_SECTION_BLOCKS - 2);
+      // The waiting page's block vectors are untouched, so it still answers by meaning.
+      const waiting = seeded.filter((r) => r.pageId === pages[1]);
+      expect(await retiredRows()).toEqual(waiting.map((r) => r.vectorId).sort());
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: waiting[0].pageId === seeded[0].pageId ? "era a block 3" : "era b block 3", limit: 50 })).text);
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).toContain(waiting[3].uuid);
+
+      // The next UTC day starts a new count.
+      await expireLeases();
+      await runAt(today + DAY_MS);
+      expect(await dirtyRows()).toEqual([]);
+      expect(await retiredRows()).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      const next = await env.DB.prepare("SELECT blocks_today FROM semantic_state WHERE graph_id = ?").bind(WORK_ID).first<{ blocks_today: number }>();
+      expect(next?.blocks_today).toBe(10);
+    });
+
+    it("an edit inside a built section counts no block rows: only rows whose section id changes are written", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = new Date(today).toISOString().slice(0, 10);
+      const page = work.addPage("zz Notes");
+      const first = work.addBlock(page, "zz first note");
+      work.addBlock(page, "zz second note");
+      for (let i = 0; i < 3; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      const read = async () => (await env.DB.prepare("SELECT blocks_today FROM semantic_state WHERE graph_id = ?").bind(WORK_ID).first<{ blocks_today: number }>())?.blocks_today;
+      expect(await read()).toBe(2);
+      // At the cap, an edit that changes a chunk's text but no row's section still goes through.
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, blocks_today = ? WHERE graph_id = ?").bind(day, DAILY_SECTION_BLOCKS, WORK_ID).run();
+      work.edit(first, "zz first note, edited");
+      for (let i = 0; i < 3; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await read()).toBe(DAILY_SECTION_BLOCKS);
     });
 
     it("stops at the daily budget with the visible error and status building; yesterday's count is ignored; clears the next day", async () => {

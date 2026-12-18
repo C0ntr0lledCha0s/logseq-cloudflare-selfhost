@@ -52,6 +52,10 @@ CREATE INDEX semantic_blocks_graph_page ON semantic_blocks (graph_id, page_uuid)
 ALTER TABLE semantic_state ADD COLUMN vectors INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE semantic_state ADD COLUMN embeds_day TEXT;
 ALTER TABLE semantic_state ADD COLUMN embeds_today INTEGER NOT NULL DEFAULT 0;
+-- blocks_today: the block rows the section step wrote on embeds_day (a block's section id set, a
+-- retired row deleted), for the daily write budget (DAILY_SECTION_BLOCKS): each costs 2 to 3 rows
+-- written with its indexes, so the rebuild below cannot spend a day's 100k rows written on its own.
+ALTER TABLE semantic_state ADD COLUMN blocks_today INTEGER NOT NULL DEFAULT 0;
 
 -- Every block vector that exists now is retired, and counted (the one scan of the block rows, once).
 INSERT INTO semantic_retired_vectors (vector_id, graph_id) SELECT vector_id, graph_id FROM semantic_blocks;

@@ -191,6 +191,8 @@ export interface SectionCommit {
   /** UTC day (YYYY-MM-DD) and the chunks embedded for this page, added to the graph's embeds_today. */
   day: string;
   embedded: number;
+  /** The block rows this commit writes (section ids set, retired rows deleted), added to blocks_today. */
+  blocks?: number;
 }
 
 /** A graph's section figures for semantic_index_status. */
@@ -323,14 +325,14 @@ export class SemanticStore {
 
   /**
    * What one section step reads, in one D1 round trip: each page's rows and sections (`pageRows`,
-   * `pageSections`), the vectors stored across graphs (`vectorTotal`) and the chunks embedded on `day`
-   * (`embedsToday`).
+   * `pageSections`), the vectors stored across graphs (`vectorTotal`) and the chunks embedded and block
+   * rows written by section steps on `day` (`embedsToday`, `blocksToday`).
    */
   async sectionInputs(
     graphId: string,
     pageUuids: string[],
     day: string,
-  ): Promise<{ pages: { pageUuid: string; rows: PageRow[]; sections: StoredSection[] }[]; vectorTotal: number; embedsToday: number }> {
+  ): Promise<{ pages: { pageUuid: string; rows: PageRow[]; sections: StoredSection[] }[]; vectorTotal: number; embedsToday: number; blocksToday: number }> {
     const results = await this.db.batch([
       ...pageUuids.flatMap((p) => [this.pageRowsStatement(graphId, p), this.pageSectionsStatement(graphId, p)]),
       this.vectorTotalStatement(),
@@ -345,6 +347,7 @@ export class SemanticStore {
       })),
       vectorTotal: sumOf(results[n].results[0] as { n: number } | undefined, "sum(vectors)"),
       embedsToday: sumOf(results[n + 1].results[0] as { n: number } | undefined, "sum(embeds_today)"),
+      blocksToday: sumOf(results[n + 1].results[0] as { blocks: number } | undefined, "sum(blocks_today)", "blocks"),
     };
   }
 
@@ -384,7 +387,9 @@ export class SemanticStore {
   }
 
   private embedsTodayStatement(day: string): D1PreparedStatement {
-    return this.db.prepare("SELECT coalesce(sum(embeds_today), 0) AS n FROM semantic_state WHERE embeds_day = ?").bind(day);
+    return this.db
+      .prepare("SELECT coalesce(sum(embeds_today), 0) AS n, coalesce(sum(blocks_today), 0) AS blocks FROM semantic_state WHERE embeds_day = ?")
+      .bind(day);
   }
 
   /**
@@ -434,10 +439,11 @@ export class SemanticStore {
       this.db.prepare("DELETE FROM semantic_dirty WHERE graph_id = ? AND page_uuid = ?").bind(c.graphId, c.pageUuid),
       this.db
         .prepare(
-          `UPDATE semantic_state SET embeds_today = CASE WHEN embeds_day = ? THEN embeds_today + ? ELSE ? END,
-             embeds_day = ? WHERE graph_id = ?`,
+          `UPDATE semantic_state SET embeds_today = CASE WHEN embeds_day = ?1 THEN embeds_today + ?2 ELSE ?2 END,
+             blocks_today = CASE WHEN embeds_day = ?1 THEN blocks_today + ?3 ELSE ?3 END,
+             embeds_day = ?1 WHERE graph_id = ?4`,
         )
-        .bind(c.day, c.embedded, c.embedded, c.day, c.graphId),
+        .bind(c.day, c.embedded, c.blocks ?? 0, c.graphId),
     );
     return statements;
   }
@@ -729,7 +735,8 @@ function toSections(rows: SectionDbRow[]): StoredSection[] {
     .sort((a, b) => a.ordinal - b.ordinal);
 }
 
-function sumOf(row: { n: number } | undefined, what: string): number {
-  if (row === undefined) throw new Error(`${what} returned no row`);
-  return row.n;
+function sumOf(row: object | undefined, what: string, column = "n"): number {
+  const value = (row as Record<string, unknown> | undefined)?.[column];
+  if (typeof value !== "number") throw new Error(`${what} returned no row`);
+  return value;
 }

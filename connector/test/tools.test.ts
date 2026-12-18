@@ -15,6 +15,7 @@ import { thousands } from "../src/tools/suggest-links";
 import { SEMANTIC_HELP } from "../src/tools/semantic-search";
 import {
   DAILY_EMBED_CHUNKS,
+  DAILY_SECTION_BLOCKS,
   MEMBER_EMBEDS_PER_SEARCH,
   MEMBER_EMBED_CHARS,
   PENDING_PAGES_SHOWN,
@@ -3386,6 +3387,7 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
       `"more than ${PENDING_PAGES_SHOWN}"`,
       `more than ${thousands(SECTION_PAGE_ROWS)} indexed blocks`,
       `${thousands(DAILY_EMBED_CHUNKS)} sections a day`,
+      `at most ${thousands(DAILY_SECTION_BLOCKS)} blocks a day`,
       `at most ${RELATED_LIMIT} pages`,
       `the ${RELATED_TOP_K} index sections nearest`,
       "its best section's similarity",
@@ -3436,6 +3438,7 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
     const changed = {
       PENDING_PAGES_SHOWN: 7,
       DAILY_EMBED_CHUNKS: 1_234,
+      DAILY_SECTION_BLOCKS: 3_456,
       SECTION_PAGE_ROWS: 2_345,
       RELATED_LIMIT: 9,
       RELATED_TOP_K: 33,

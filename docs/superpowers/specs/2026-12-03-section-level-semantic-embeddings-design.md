@@ -258,10 +258,10 @@ About 100 changed blocks on about 15–25 pages: about 25–75 chunk embeddings 
 *Corrected (2026-12-18): the figures above undercount rows written about threefold.* D1 bills each index entry as a row written. Measured on the test pool's D1 (`rows_written`):
 
 - **Migration 0009: 5 rows a stored block**, not 1: the retired copy writes 3 (the row, its primary-key index and the `graph_id` index), and each of the two new indexes on `semantic_blocks` writes 1. `semantic-migration.test.ts` pins both. For the 10,580 blocks stored on 2026-12-18 that is about 53k rows in the one deploy.
-- **Drain: about 4 rows a block** (2 for the retired delete, 2 for the `section_vector_id` update with its index), 4 a section and about 4 a page, measured by a review probe and not yet pinned by a test: about 42k + 6.5k + 1.6k ≈ 50k for 1,629 sections on 401 pages.
-- **Total about 103k, over one day's 100k cap** if the migration and the drain bill to the same UTC day, before any normal traffic. Going over stops sign-ins and graph tokens until 00:00 UTC.
+- **Drain: 4 to 5 rows a block** (the retired row and the `section_vector_id` update, with their indexes), pinned by `semantic.test.ts` (91 rows for a 20-block page, 296 for a 60-block page, listing and state saves included): about 53k at 5 a block, plus about 4 a section and 4 a page.
+- **Total about 110k, over one day's 100k cap** if the migration and the drain bill to the same UTC day, before any normal traffic. Going over stops sign-ins and graph tokens until 00:00 UTC.
 
-The drain cannot start until the full listing ends (about 106 runs, 1 h 45 min, which writes only dirty rows). So a deploy between about 22:20 and 23:50 UTC puts the migration on one day and the drain on the next, about half the cap each. Rollout step 3 (section 9) says so. Making the split not depend on the clock (a daily cap on drained pages, or a cheaper retired table) is open.
+**Daily block-write budget (as built, LC-146).** The section step counts the block rows it writes (a block's section id set, a retired row deleted) in `semantic_state.blocks_today`, beside `embeds_today`, and stops for the day at `DAILY_SECTION_BLOCKS` = 4,000 across graphs with status `building` and `daily section write budget reached; continues after 00:00 UTC`. A page that writes no block row (an edit inside a built section) is never held. So a day's section writes are about 20k rows: the deploy day is about 53k + 20k, and the rebuild of 10,580 blocks takes three UTC days instead of one, with search answering from the old block vectors for pages still waiting. The deploy no longer needs a time window.
 
 Neurons, with the count above: 1.30M characters is about 325k tokens, about 600 neurons for the whole rebuild, as estimated.
 
@@ -317,7 +317,7 @@ Everything runs in the real connector test pool (vitest with `@cloudflare/vitest
 
 1. **Step 0 (before any code):** run the read-only measurement (5.1) and record sections, the largest page and the split share. Apply the stop line. *As built:* step 0 could not run in the build environment (no D1 credentials), so the build went ahead with the stop line unchecked. The owner runs `node scripts/measure-sections.mjs` before merge; a total over 6,500 sends the spec back for a decision.
 2. Build stage by stage (sections, migration and store, indexer, search mapping, contract text), each test-first.
-3. Merge deploys (`deploy` workflow), which applies migration 0009 and starts the rebuild. **Merge so the deploy runs between about 22:20 and 23:50 UTC** (5.4): the migration's about 53k rows written then bill to one day and the drain's about 50k to the next.
+3. Merge deploys (`deploy` workflow), which applies migration 0009 and starts the rebuild. The migration writes about 53k rows that day and the daily block-write budget (5.4) holds the drain to about 20k a day, so the rebuild takes about three days whenever the deploy lands. Avoid another bulk write on the deploy day.
 4. Watch `semantic_index_status`: `building` with `pending-pages` falling, `index.stored-vectors` falling, `index.vectors` (Vectorize's own count) following it, then `ready`. Check the usage workflow's D1 and neuron figures for that day against 5.4.
 5. On the live graph, compare a handful of the owner's own questions before and after (recorded before the deploy, read-only), with attention to narrative pages (risk 7.2).
 6. The PR names the commit its checks ran on and repeats what `scripts/check.sh` skipped.
