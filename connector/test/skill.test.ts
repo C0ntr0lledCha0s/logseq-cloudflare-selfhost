@@ -44,11 +44,11 @@ describe("the served skill's contract", () => {
   });
 
   it("flags a UUID, an email address, a host outside example.com and a private term", () => {
-    expect(personalDetails("See https://mcp.example.com/mcp, sync.example.com and claude.ai; read SKILL.md.")).toEqual([]);
-    expect(personalDetails("page 6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60")).toEqual(["6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60"]);
-    expect(personalDetails("mail someone@example.com")).toEqual(["someone@example.com"]);
-    expect(personalDetails("open https://mcp.someone.xyz/mcp")).toEqual(["mcp.someone.xyz"]);
-    expect(personalDetails("open notes.someone.co.uk")).toEqual(["notes.someone.co.uk"]);
+    expect(personalDetails("See https://mcp.example.com/mcp, sync.example.com and claude.ai; read SKILL.md on SDK 2.4.0.", [])).toEqual([]);
+    expect(personalDetails("page 6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60", [])).toEqual(["6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60"]);
+    expect(personalDetails("mail someone@acme.xyz", [])).toEqual(["someone@acme.xyz"]);
+    expect(personalDetails("open https://mcp.someone.xyz/mcp", [])).toEqual(["mcp.someone.xyz"]);
+    expect(personalDetails("open notes.someone.co.uk", [])).toEqual(["notes.someone.co.uk"]);
     expect(personalDetails("my graph is Secret-Garden", ["secret-garden"])).toEqual(["secret-garden"]);
   });
 });

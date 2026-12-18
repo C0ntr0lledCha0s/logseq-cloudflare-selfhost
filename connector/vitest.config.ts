@@ -1,16 +1,6 @@
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
-import { existsSync, readFileSync } from "node:fs";
 import { defineConfig } from "vitest/config";
-
-/**
- * Owner-specific words the served skill must not hold, kept out of the repo: the untracked, git-ignored
- * connector/.skill-private-terms and the SKILL_PRIVATE_TERMS environment variable (one per line or comma).
- */
-function skillPrivateTerms(): string[] {
-  const file = new URL("./.skill-private-terms", import.meta.url);
-  const raw = [existsSync(file) ? readFileSync(file, "utf8") : "", process.env.SKILL_PRIVATE_TERMS ?? ""].join("\n");
-  return raw.split(/[\n,]/).map((term) => term.trim()).filter((term) => term && !term.startsWith("#"));
-}
+import { skillPrivateTerms } from "./vitest.skill-terms.mjs";
 
 export default defineConfig(async () => {
   const migrations = await readD1Migrations("./migrations");
