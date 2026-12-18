@@ -20,6 +20,7 @@ import { registerSemanticTools } from "./tools/semantic-search";
 import { registerSuggestLinksTool } from "./tools/suggest-links";
 import { registerMentionTool } from "./tools/mentions";
 import { registerSyncStatusTool } from "./tools/sync-status";
+import { previewVerify } from "./tools/write-preview";
 import type { OpenApiSpec } from "./tools/spec.mjs";
 import { connectorHostname } from "./config";
 import { FAVICON_PATH, FAVICON_SIZE } from "./favicon";
@@ -157,12 +158,13 @@ export function mcpHandler(
           // The icon a client such as claude.ai can show for the connector (src/favicon.ts).
           icons: [{ src: `https://${connectorHostname(env)}${FAVICON_PATH}`, mimeType: "image/png", sizes: [FAVICON_SIZE] }],
         },
-        { instructions: SERVER_INSTRUCTIONS },
+        // A write preview's requestState (LC-42) is checked before its handler runs: -32602 when forged or expired.
+        { instructions: SERVER_INSTRUCTIONS, requestState: { verify: previewVerify(env) } },
       );
       withFirstLines(server);
       registerHandwrittenTools(server, env, store, semantic !== null, servesSkill);
       registerActivityLogTool(server, { log, access, timeZone: TIME_ZONE });
-      registerGraphTools(server, graphTools, onSuccess, audit);
+      registerGraphTools(server, graphTools, onSuccess, audit, env);
       registerAssetTools(server, access, onSuccess, audit);
       registerKbIndexTool(server, access, onSuccess);
       registerSuggestLinksTool(server, access, semantic, onSuccess);
