@@ -1,8 +1,8 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker.cljs b/deps/db-sync/src/logseq/db_sync/worker.cljs
-index e7f58a7..e2ca584 100644
+index 34fcd28..e2ca584 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker.cljs
-@@ -36,15 +36,10 @@
+@@ -36,17 +36,10 @@
                              :transaction (fn [f] (.transactionSync storage f))}))
                 (set! (.-conn this) nil)
                 (set! (.-schema-ready this) false)
@@ -10,6 +10,8 @@ index e7f58a7..e2ca584 100644
 -                     sockets (.getWebSockets state)]
 -                 (doseq [^js ws sockets]
 -                   (when-let [attachment (.deserializeAttachment ws)]
+-                     (when-let [graph-id (presence/attachment->graph-id attachment)]
+-                       (aset this "graph-id" graph-id))
 -                     (when-let [user (presence/attachment->user attachment)]
 -                       (swap! presence assoc ws user))))
 -                 (.setWebSocketAutoResponse
@@ -100,28 +102,31 @@ index 4a310a3..f49a28f 100644
      (= :semantic/graph-schema handler) (handle-graph-schema context)
      (= :semantic/datalog-query handler) (datalog/handle-query context)
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/presence.cljs b/deps/db-sync/src/logseq/db_sync/worker/presence.cljs
-index cca6a94..3aa96b9 100644
+index 7857899..a06d16c 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/presence.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/presence.cljs
-@@ -31,6 +31,17 @@
+@@ -37,6 +37,20 @@
    (or (.-presence self)
        (set! (.-presence self) (atom {}))))
  
 +(defn rebuild-presence!
 +  "Puts each socket's user back in the presence atom from its serialised attachment, as the DO
-+  constructor does after a wake from hibernation. A socket whose attachment holds no user (one that
-+  never identified a user) stays out, as it was before the wake."
++  constructor does after a wake from hibernation, and restores the DO's graph-id from the
++  attachment that carries one. A socket whose attachment holds no user (one that never identified a
++  user) stays out, as it was before the wake."
 +  [^js self sockets]
 +  (let [presence (presence* self)]
 +    (doseq [^js ws sockets]
 +      (when-let [attachment (.deserializeAttachment ws)]
++        (when-let [graph-id (attachment->graph-id attachment)]
++          (aset self "graph-id" graph-id))
 +        (when-let [user (attachment->user attachment)]
 +          (swap! presence assoc ws user))))))
 +
  (defn online-users
    [^js self]
    (vec (distinct (vals @(presence* self)))))
-@@ -66,3 +77,26 @@
+@@ -72,3 +86,26 @@
  (defn remove-presence!
    [^js self ^js ws]
    (swap! (presence* self) dissoc ws))
@@ -149,10 +154,10 @@ index cca6a94..3aa96b9 100644
 +                (when (string? editing-block-uuid) (parse-uuid editing-block-uuid))))
 +        (vals @(presence* self))))
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
-index e9cb650..77d7018 100644
+index 79b0077..5c1a183 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
-@@ -32,6 +32,8 @@
+@@ -33,6 +33,8 @@
      :handler :semantic/pages-backlinks :operation-id "getPageBacklinks" :scope "logseq/read" :rate-class :read}
     {:method "GET" :path "/api/v1/graphs/:graph-id/health" :internal-path "/semantic/health"
      :handler :semantic/graph-health :operation-id "getGraphHealth" :scope "logseq/read" :rate-class :read}
@@ -161,7 +166,7 @@ index e9cb650..77d7018 100644
     {:method "GET" :path "/api/v1/graphs/:graph-id/knowledge-index" :internal-path "/semantic/knowledge-index"
      :handler :semantic/knowledge-index :operation-id "listKnowledgeIndex" :scope "logseq/read" :rate-class :read}
     {:method "DELETE" :path "/api/v1/graphs/:graph-id/pages/:page-id" :internal-path "/semantic/pages/:page-id"
-@@ -183,6 +185,7 @@
+@@ -184,6 +186,7 @@
     "getPageOutline" ["Read a page as an outline" "Returns a page with its tags and property values, plus its whole block tree as a markdown outline: page and block references appear as [[titles]] instead of UUIDs, task status as [Status], a heading as its markdown prefix (## Section), a code block as a ```lang fence, a math block as $$…$$ and a quote block as > lines (none with a heading prefix), and other block property values (user and library properties, and built-ins the editor shows such as Priority and Deadline) as indented key:: value lines. Large pages are truncated (see truncated and block-count). Unavailable for E2EE graphs."]
     "listPageReferences" ["List references to a page" "Returns a cursor-paginated flat list of blocks and pages that reference the addressed page. Results are not recursively expanded."]
     "getPageBacklinks" ["Show how a page is used" "Returns everything that points at a page, tag or property, grouped by relation with a complete count for each: references (blocks and pages whose text links it), tagged (objects tagged with it), property-values (entities with a property whose value is it, or whose text value links it, each with that property) and other (references Logseq records for other reasons, such as using it as a property key). Each group lists at most limit items, most recently updated first; total counts distinct entities. Use listPageReferences or listTagObjects to page through a whole group. Unavailable for E2EE graphs."]
@@ -169,7 +174,7 @@ index e9cb650..77d7018 100644
     "getGraphHealth" ["Check graph health" "Runs graph-health checks for a periodic review and returns, per check, a complete count and the first limit items in title order (mismatched-choice-values in holder order): orphan-tags (user tags nothing is tagged with and no tag extends), orphan-properties (user properties without any value), duplicate-titles (pages, journals, tags and properties whose titles are equal ignoring case), pages-without-summary (non-journal user pages whose first top-level block does not start with summary-prefix), pages-without-tags (non-journal user pages with no tag) and mismatched-choice-values (values that are not one of their property's own choices: another property's choice with the same title, on a property with choices or on a user property without them, such as a node property, reason another-propertys-choice; something other than a choice, reason not-a-choice; or the property's own choice that the holder's tags do not allow, reason out-of-scope. Values cleared to Logseq's empty placeholder are left out; each item names the holder, the property, the value, the property the value's choice belongs to and the reason) and orphan-choices (choices whose property is gone or has neither an ident nor a title, in value order; each item gives the choice's uuid, value and reason owner-deleted or owner-unnamed; a choice that has lost every reference to its property, as a delete of the property with :db/retractEntity leaves it, can't be told from a block and isn't listed) and broken-refs (blocks and pages whose title refers, as [[uuid]], #[[uuid]] or ((uuid)), to a uuid with no entity, reason missing, or to one in the Recycle bin itself or through its page, reason in-recycle-bin, in holder order; each item names the holder, its page, target-uuid and reason, one per holder and target, and a property value's ref is reported as the block that holds the value; a ref to Private content is not listed, since its target exists, and code holds no refs: a code or math block, an inline code span and a fenced block are not scanned) and missing-tag-properties (objects tagged with a tag, or with a tag that extends it, that hold no value for one of that tag's expected properties or hold Logseq's empty placeholder for it, in holder order; each item names the holder, its page, the tag and the missing properties by ident and title, one per object and tag). missing-tag-properties checks only the expected tag-property pairs: tag-properties, a JSON array of 1 to 50 pairs {\"tag\": …, \"property\": …} (each a UUID, ident or title), or, when it is not given, the stored pairs in the Worker's HEALTH_TAG_PROPERTIES secret, set from the HEALTH_TAG_PROPERTIES GitHub secret or config/settings.json health.expectedTagProperties. Each pair's tag must be a user tag and its property a user property that the tag, or a tag it extends, lists and that has no default value; any other tag-properties pair is refused with 400 naming its entry (tag-properties[N]) and the reason, and nothing is checked. The stored pairs serve every graph on the Worker, so a stored pair that doesn't resolve in this graph is skipped, not refused: skipped names each one by its entry (HEALTH_TAG_PROPERTIES[N]) and reason, and the other pairs are checked. A malformed stored value is refused with 400. The stored pairs are read only when the check runs. With no pairs the check lists nothing and answers a note saying how to give them. Its result names the pairs it checked (pairs, each tag's uuid and title and the property's ident and title) and where they came from (pairs-from: input, settings or none). tag-properties without the missing-tag-properties check is refused. Private content and the Recycle bin are left out of every check; a tag or property used only by Private objects is in use. created-after and updated-after narrow the two page checks and summary-prefix sets pages-without-summary's prefix; each is refused with 400 unless checks names a check it applies to. A call without checks runs orphan-tags, orphan-properties, mismatched-choice-values and orphan-choices. duplicate-titles, pages-without-summary, pages-without-tags, broken-refs and missing-tag-properties run only when named in checks: each reads every page, title or tagged object, so on a large graph name one of them per call. To page through one check, pass it alone in checks with its next-cursor. Unavailable for E2EE graphs."]
     "listKnowledgeIndex" ["List the knowledge index" "Returns a cursor-paginated index of the non-journal user pages in title order, for building a knowledge-base overview: each page's tags, the classes they extend, its summary (the text after summary-prefix in its first top-level block, links shown as titles), how many entities reference it (as in getPageBacklinks' total), when it was created and last updated, and its aliases (the titles of its alias pages, sorted, leaving out hidden and recycled ones and any an excluded tag leaves out; [] when it has none). Built-in pages are left out, and so are pages tagged with any tag named in exclude-tags or a tag that extends one. Unavailable for E2EE graphs."]
     "getPage" ["Get a page" "Returns one page block by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status and Description), without loading its block tree."]
-@@ -730,7 +733,10 @@
+@@ -731,7 +734,10 @@
      (or (contains? label-checked-operations operation-id)
          (contains? #{"batchInsertBlockTrees" "batchMoveBlocks" "batchSetBlockProperty" "batchDeleteBlockProperty"
                       "deleteBlocks"} operation-id))
@@ -181,7 +186,7 @@ index e9cb650..77d7018 100644
  
  (defn- operation-responses* [operation-id]
    (merge {"200" (case operation-id
-@@ -748,6 +754,7 @@
+@@ -749,6 +755,7 @@
                    "searchGraph" (list-response :results "SearchResultResponse" "A cursor page of search results")
                    "getPageBacklinks" (entity-response "PageBacklinksResponse" "A page's usage grouped by relation")
                    "getGraphHealth" (entity-response "GraphHealthResponse" "Counts and items for each check run")
@@ -189,7 +194,7 @@ index e9cb650..77d7018 100644
                    "listKnowledgeIndex"
                    (list-response :pages "KnowledgeIndexEntry" "A cursor page of knowledge index entries")
                    "listBlockChanges" (entity-response "BlockChangesResponse" "A cursor page of changed blocks")
-@@ -1177,6 +1184,29 @@
+@@ -1178,6 +1185,29 @@
                                                                  :description "The whole list after the call, in sidebar order, as listFavorites returns it."
                                                                  :items {:$ref "#/components/schemas/Favorite"}}
                                                      :dry-run {:type "boolean" :description "With dry-run=true: true; nothing was written."}}}
@@ -221,10 +226,10 @@ index e9cb650..77d7018 100644
                                                              :description "In sidebar order; empty when the graph has none."
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs
 new file mode 100644
-index 0000000..d4b0b6b
+index 0000000..c8c97ac
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs
-@@ -0,0 +1,491 @@
+@@ -0,0 +1,503 @@
 +(ns logseq.db-sync.semantic-sync-status-test
 +  "getSyncStatus (patch 0055): one read-only answer for a graph's sync state. t and checksum are the
 +  DO's sync_meta values (the checksum as stored, never recomputed), last-written-at and last-op the
@@ -620,6 +625,18 @@ index 0000000..d4b0b6b
 +            (is (contains? (get-in no-actor [:body :clients]) :own)))
 +          (testing "no sockets"
 +            (is (= {:connected 0 :users 0 :own 0 :others 0 :editing 0} (get-in none [:body :clients])))))))))
++
++;; Upstream's discussion push (08b9489ecf) stores the DO's graph-id in each socket's attachment and
++;; the constructor restores it on a wake; rebuild-presence! replaced that loop, so it must restore it.
++(deftest rebuild-restores-graph-id-test
++  (let [live #js {}
++        ws (socket)
++        _ (aset live "graph-id" "graph-1")
++        _ (presence/add-presence! live ws user-a)
++        awake (woken nil [ws (socket)])
++        bare (woken nil [(socket) (socket #js {})])]
++    (is (= "graph-1" (aget awake "graph-id")) "the graph-id comes back from the attachment")
++    (is (nil? (aget bare "graph-id")) "sockets without a graph-id in their attachment set none")))
 +
 +(deftest editing-cleared-is-not-counted-test
 +  (async done

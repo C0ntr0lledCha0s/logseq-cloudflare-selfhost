@@ -97,9 +97,11 @@ export function bundlePath(upstream) {
 }
 
 // The bundle's bare imports that Node can't load as they are. `path` is Node's own.
-const STUBBED = ["cloudflare:workers", "@sentry/cloudflare", "mldoc"];
+// @emoji-mart/data (upstream's discussion push) is JSON: the copy in a temporary directory can't
+// resolve it, and Node won't import JSON as `import * as` without an attribute.
+const STUBBED = ["cloudflare:workers", "@sentry/cloudflare", "mldoc", "@emoji-mart/data"];
 
-/** Points the bundle's Cloudflare, Sentry and mldoc imports at local stubs; refuses a bundle missing one. */
+/** Points the bundle's Cloudflare, Sentry, mldoc and emoji-data imports at local modules; refuses a bundle missing one. */
 export function rewriteImports(source) {
   let out = source;
   for (const [i, spec] of STUBBED.entries()) {
@@ -111,12 +113,20 @@ export function rewriteImports(source) {
 }
 
 function stubs(dbSync) {
-  const mldoc = pathToFileURL(createRequire(join(dbSync, "package.json")).resolve("mldoc")).href;
+  const require = createRequire(join(dbSync, "package.json"));
+  const mldoc = pathToFileURL(require.resolve("mldoc")).href;
+  // The real data, with its top-level keys as named exports, as the Workers bundler gives a JSON
+  // module imported as a namespace.
+  const emojiData = require.resolve("@emoji-mart/data");
+  const emojiKeys = Object.keys(require(emojiData)).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k));
   return [
     "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }\n",
     "export const captureException = (e) => { console.error('sentry stub:', e?.message ?? e); };\n" +
       "export const withSentry = (_config, handler) => handler;\n",
     `import m from ${JSON.stringify(mldoc)};\nexport const Mldoc = m.Mldoc;\nexport default m;\n`,
+    `import { createRequire } from "node:module";\n` +
+      `const m = createRequire(import.meta.url)(${JSON.stringify(emojiData)});\nexport default m;\n` +
+      emojiKeys.map((k) => `export const ${k} = m[${JSON.stringify(k)}];\n`).join(""),
   ];
 }
 
@@ -155,8 +165,8 @@ export function seededDatabase(upstream, preseed = []) {
 }
 
 /**
- * Imports the release bundle from a temporary copy whose Cloudflare, Sentry and mldoc imports point
- * at stubs: {SyncDO, Database (better-sqlite3), close}. close() removes the copy.
+ * Imports the release bundle from a temporary copy whose Cloudflare, Sentry, mldoc and emoji-data
+ * imports point at local modules: {SyncDO, Database (better-sqlite3), close}. close() removes the copy.
  */
 export async function importReleaseBundle(upstream, bundle = bundlePath(upstream)) {
   const dbSync = join(upstream, "deps", "db-sync");
