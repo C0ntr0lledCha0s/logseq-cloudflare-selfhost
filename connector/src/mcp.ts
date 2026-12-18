@@ -159,7 +159,7 @@ export function mcpHandler(
         { instructions: SERVER_INSTRUCTIONS },
       );
       withFirstLines(server);
-      registerHandwrittenTools(server, env, store, semantic !== null);
+      registerHandwrittenTools(server, env, store, semantic !== null, servesSkill);
       registerActivityLogTool(server, { log, access, timeZone: TIME_ZONE });
       registerGraphTools(server, graphTools, onSuccess, audit);
       registerAssetTools(server, access, onSuccess, audit);

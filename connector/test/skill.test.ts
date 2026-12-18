@@ -8,6 +8,7 @@ import settings from "../../config/settings.json";
 import { mcpHandler } from "../src/mcp";
 import { SKILL_ENTRIES, SKILL_FILES } from "../src/skill/generated";
 import { SERVES_SKILL, SKILL_CACHE_HINT } from "../src/skill/serve";
+import { SKILL_HELP } from "../src/tools/handwritten";
 
 const SKILL = "skill://logseq/logseq-connector/";
 const TOOLS = new Set(committedManifest.map((tool) => tool.name));
@@ -124,5 +125,17 @@ describe("serving the skill", () => {
     // The tools are unchanged.
     expect((await client.listTools()).tools.length).toBeGreaterThan(0);
     await client.close();
+  });
+
+  it("names the skill in connector_help only while it is served", async () => {
+    const help = async (servesSkill: boolean) => {
+      const client = await connect(servesSkill);
+      const result = await client.callTool({ name: "connector_help", arguments: {} });
+      await client.close();
+      return (result.content as { type: string; text: string }[]).map((part) => part.text).join("");
+    };
+    expect(SKILL_HELP).toContain("skill://logseq/logseq-connector/SKILL.md");
+    expect(await help(true)).toContain(SKILL_HELP);
+    expect(await help(false)).not.toContain("logseq-connector");
   });
 });

@@ -112,12 +112,24 @@ function expiryWarning(graph: GraphRecord, now: number, host: string): string | 
   return `token expires in ${days} ${days === 1 ? "day" : "days"} — replace it at https://${host}/graphs`;
 }
 
+/** connector_help's line about the served skill (src/skill/serve.ts), added only while it is served. */
+export const SKILL_HELP =
+  "This connector also serves a skill, logseq-connector (skill://logseq/logseq-connector/SKILL.md, through skills/list and resources/read where the client supports MCP skills): the retrieval and writing playbook, every tool by job, and the connector's quirks. Load it when a task reads or writes a graph; the owner's own Logseq skill, when loaded, wins on anything about their graph.";
+
 /**
  * `list_graphs` and `connector_help`. Neither calls the sync server or returns anything secret. The
- * help mentions semantic_search only when it is registered.
+ * help mentions semantic_search only when it is registered, and the skill only when it is served.
  */
-export function registerHandwrittenTools(server: McpServer, env: Env, store: GraphStore, semantic: boolean): void {
-  const help = semantic ? `${CONNECTOR_HELP} ${SEMANTIC_HELP}` : CONNECTOR_HELP;
+export function registerHandwrittenTools(
+  server: McpServer,
+  env: Env,
+  store: GraphStore,
+  semantic: boolean,
+  servesSkill = false,
+): void {
+  const help = [CONNECTOR_HELP, semantic ? SEMANTIC_HELP : null, servesSkill ? SKILL_HELP : null]
+    .filter((part) => part !== null)
+    .join(" ");
 
   server.registerTool(
     "list_graphs",
