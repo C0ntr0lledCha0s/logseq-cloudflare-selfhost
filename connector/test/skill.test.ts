@@ -40,14 +40,46 @@ describe("the served skill's contract", () => {
   });
 
   it("holds no personal or deployment details", () => {
-    for (const [uri, text] of Object.entries(SKILL_FILES)) {
-      expect(text, uri).not.toMatch(/c0ntr0l|\.cyou|bdo\b|\bjames\b|mcneil|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      for (const host of text.match(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:com|net|org|io|dev|nz|cyou)\b/gi) ?? []) {
-        expect(host, uri).toMatch(/(^|\.)example\.com$/);
-      }
-    }
+    for (const [uri, text] of Object.entries(SKILL_FILES)) expect(personalDetails(text), uri).toEqual([]);
+  });
+
+  it("flags a UUID, an email address, a host outside example.com and a private term", () => {
+    expect(personalDetails("See https://mcp.example.com/mcp, sync.example.com and claude.ai; read SKILL.md.")).toEqual([]);
+    expect(personalDetails("page 6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60")).toEqual(["6f1c2e3a-0b4d-4c5e-8f9a-1b2c3d4e5f60"]);
+    expect(personalDetails("mail someone@example.com")).toEqual(["someone@example.com"]);
+    expect(personalDetails("open https://mcp.someone.xyz/mcp")).toEqual(["mcp.someone.xyz"]);
+    expect(personalDetails("open notes.someone.co.uk")).toEqual(["notes.someone.co.uk"]);
+    expect(personalDetails("my graph is Secret-Garden", ["secret-garden"])).toEqual(["secret-garden"]);
   });
 });
+
+/** Hosts the skill may name besides example.com and its subdomains. */
+const PUBLIC_HOSTS = new Set(["claude.ai"]);
+/** Last labels that make a dotted word a file name, not a host. */
+const FILE_EXTENSIONS = new Set(["md", "json", "jsonc", "ts", "mjs", "js", "html", "csv", "txt", "edn", "toml", "sh", "yml", "yaml", "png", "jpg", "pdf"]);
+/**
+ * Owner-specific words to refuse as well, from the untracked, git-ignored connector/.skill-private-terms
+ * or the SKILL_PRIVATE_TERMS environment variable (one per line or comma). vitest.config.ts reads them and
+ * binds them; with neither present the list is empty and only the generic checks run.
+ */
+const PRIVATE_TERMS = (env as unknown as { SKILL_PRIVATE_TERMS?: string[] }).SKILL_PRIVATE_TERMS ?? [];
+
+/** What in `text` looks personal or deployment-specific: UUIDs, email addresses, hosts outside example.com, private terms. */
+function personalDetails(text: string, privateTerms: string[] = PRIVATE_TERMS): string[] {
+  const found = [...text.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi)].map((m) => m[0]);
+  const emails = [...text.matchAll(/[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi)].map((m) => m[0]);
+  found.push(...emails);
+  const withoutEmails = emails.reduce((rest, email) => rest.replace(email, " "), text);
+  for (const [host] of withoutEmails.matchAll(/\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b/gi)) {
+    const last = host.slice(host.lastIndexOf(".") + 1).toLowerCase();
+    if (FILE_EXTENSIONS.has(last) || /^\d+$/.test(last)) continue;
+    if (/(^|\.)example\.com$/i.test(host) || PUBLIC_HOSTS.has(host.toLowerCase())) continue;
+    found.push(host);
+  }
+  const lower = text.toLowerCase();
+  for (const term of privateTerms) if (term && lower.includes(term.toLowerCase())) found.push(term);
+  return found;
+}
 
 /** An SDK client connected to the real MCP handler, in this isolate, with the skill on or off. */
 async function connect(servesSkill: boolean, era: "legacy" | "2026-07-28" = "legacy"): Promise<Client> {
