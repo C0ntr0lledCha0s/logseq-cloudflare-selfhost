@@ -275,7 +275,7 @@ describe("vector counter triggers", () => {
 });
 
 describe("SemanticStore section primitives", () => {
-  it("commit marks pages dirty; dirtyPages skips refused pages and honours its limit; re-marking clears refused", async () => {
+  it("commit marks pages dirty; dirtyPages skips refused pages and honours its limit; re-marking clears refused only for a page a row left", async () => {
     const state = await lease(G1);
     await lease(G2);
     const pages = Array.from({ length: 12 }, (_, i) => `p-${String(i).padStart(2, "0")}`);
@@ -298,8 +298,11 @@ describe("SemanticStore section primitives", () => {
       .first<{ refused: string }>();
     expect(refused?.refused).toBe("page has 3,001 indexed blocks; the limit is 3,000");
 
-    // Marking a refused page dirty again clears its reason.
+    // Marking a refused page dirty again keeps its reason (an edit can't bring it under the limit);
+    // marking it as a page a row left (`shrunk`) clears it.
     await store().commit({ upserts: [], deleteVectorIds: [], dirty: ["p-00"], state });
+    expect(await store().dirtyPages(G1, 100)).toEqual(pages.slice(2));
+    await store().commit({ upserts: [], deleteVectorIds: [], dirty: ["p-00"], shrunk: ["p-00"], state });
     expect(await store().dirtyPages(G1, 100)).toEqual(["p-00", ...pages.slice(2)]);
     expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 11, refused: 1 });
     expect(await store().dirtyPages(G2, 100)).toEqual(["p-other"]);

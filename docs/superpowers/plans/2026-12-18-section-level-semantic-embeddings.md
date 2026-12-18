@@ -74,10 +74,10 @@ Inputs the spec implies that no headline test exercises. Each is pinned by a tes
 2. **Two top-level blocks with identical text, one with children:** one group, every block a member of exactly one chunk (Stage 1).
 3. **A group of exactly 1,500 characters and one of 1,501:** the first is one chunk; the second splits at the next breadcrumb level, and each sub-chunk starts with `Page > Top` crumbs cut to 120 characters (Stage 1).
 4. **A split whose child subtree is itself over the limit, and a single block over the limit inside it:** recursive split, then the cut; `split` and `cut` set on the right chunks (Stage 1).
-5. **A block moved from page A to page B in one feed page:** both pages dirty; the row's old `section_vector_id` stays until A's step rebuilds A (Stage 3).
+5. **A block moved from page A to page B in one feed page:** both pages dirty; the row's old `section_vector_id` is cleared in the feed step's batch, so a later delete of the block can't delete A's section (Stage 3; changed in review round 1).
 6. **A row whose only change is its tags, and a row tagged `#Private` in mixed case:** the first dirties nothing; the second is deleted, its section vector deleted before the D1 commit (Stage 3).
 7. **A block hidden under a hidden parent, and a recycled page:** removed via the feed's `removed`, eager delete of section and retired ids, the re-embedded text holds none of their text (Stage 3).
-8. **A page with 3,000 rows and one with 3,001; the 3,001-row page shrinks to 2,999 later:** sectioned, refused with the exact reason, then sectioned again once an edit re-dirties it (Stage 3).
+8. **A page with 3,000 rows and one with 3,001; the 3,001-row page shrinks to 2,999 later:** sectioned, refused with the exact reason, then sectioned again once a row leaving it re-dirties it; an edit or an added row keeps it refused without re-reading it (Stage 3; review round 1).
 9. **A run where 60 chunks are due across three pages:** the first pages whose chunks fit under 50 are done whole; the page that would cross waits for the next run (Stage 3).
 10. **`embeds_today` from yesterday plus today's 3,990 and a page of 20 chunks:** yesterday's count is ignored (a different `embeds_day`); today's plus 20 exceeds 4,000, so the step stops with the budget error and status `building` (Stage 3).
 11. **The cap reached by sections plus retired ids of another graph:** `full`; a page step that deletes more retired ids than it adds sections is never refused by the cap (Stage 3).

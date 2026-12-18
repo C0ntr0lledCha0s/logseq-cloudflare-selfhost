@@ -192,19 +192,31 @@ class Run {
     }
     for (const row of inRange) if (!listed.has(row.uuid)) deleted.set(row.uuid, row);
     // A changed document rewrites the row and dirties its page; a change of tags or page alone only
-    // rewrites the row (tags are not in section text; a move dirties both pages below).
+    // rewrites the row (tags are not in section text; a move dirties both pages below, and the commit
+    // clears a moved row's section id, which names a section of the page it left).
     const changed: BlockDocument[] = kept.filter((d) => stored.get(d.uuid)?.hash !== d.hash);
     const relabelled = kept.filter((d) => {
       const row = stored.get(d.uuid);
       return row !== undefined && row.hash === d.hash && (row.pageId !== d.pageId || row.tags.join("\n") !== d.tags.join("\n"));
     });
     const dirty = new Set<string>();
+    // Pages a row left (moved away or deleted): only these can fall back under SECTION_PAGE_ROWS, so
+    // only these lift a refusal.
+    const shrunk = new Set<string>();
+    const moved: string[] = [];
     for (const d of changed) dirty.add(d.pageId);
     for (const d of kept) {
       const row = stored.get(d.uuid);
-      if (row !== undefined && row.pageId !== d.pageId) dirty.add(row.pageId).add(d.pageId);
+      if (row !== undefined && row.pageId !== d.pageId) {
+        dirty.add(row.pageId).add(d.pageId);
+        shrunk.add(row.pageId);
+        moved.push(d.uuid);
+      }
     }
-    for (const row of deleted.values()) dirty.add(row.pageId);
+    for (const row of deleted.values()) {
+      dirty.add(row.pageId);
+      shrunk.add(row.pageId);
+    }
     // Every page holding a retired block vector is rebuilt once, which deletes those vectors.
     for (const row of stored.values()) if (retired.has(row.vectorId) && !deleted.has(row.uuid)) dirty.add(row.pageId);
 
@@ -245,6 +257,8 @@ class Run {
         upserts,
         deleteVectorIds: [...deleted.values()].map((r) => r.vectorId),
         dirty: [...dirty],
+        shrunk: [...shrunk],
+        moved,
         deleteSectionIds,
         deleteRetiredIds,
         state: next,
@@ -296,6 +310,17 @@ class Run {
         chunks.map(async (c) => ({ c, hash: await chunkHash(c.text), vectorId: await sectionVectorId(graphId, pageUuid, c.ordinal) })),
       );
       const changed = built.filter((b) => byOrdinal.get(b.c.ordinal)?.hash !== b.hash);
+      // An unchanged chunk whose members did change (a top-level block with the same text as another
+      // joined or left it, so the text did not change): its members and counts are written, not
+      // embedded. A member left when the count changed, and joined when its section id is another's or
+      // null; the words follow the members, since the text is unchanged.
+      const sectionOf = new Map(rows.map((r) => [r.uuid, r.sectionVectorId]));
+      const wordsOf = (c: (typeof built)[number]["c"]) => c.members.reduce((n, uuid) => n + wordCount(textOf.get(uuid) ?? ""), 0);
+      const restamped = built.filter((b) => {
+        const stored = byOrdinal.get(b.c.ordinal);
+        if (stored === undefined || stored.hash !== b.hash) return false;
+        return stored.members !== b.c.members.length || b.c.members.some((uuid) => sectionOf.get(uuid) !== b.vectorId);
+      });
       if (taken.length > 0 && embeds + changed.length > SECTION_EMBEDS_PER_RUN) {
         stop = "embeds";
         break;
@@ -319,15 +344,15 @@ class Run {
         commit: {
           graphId,
           pageUuid,
-          upserts: changed.map((b) => ({
+          upserts: [...changed, ...restamped].map((b) => ({
             vectorId: b.vectorId,
             ordinal: b.c.ordinal,
             hash: b.hash,
             members: b.c.members.length,
-            words: b.c.members.reduce((n, uuid) => n + wordCount(textOf.get(uuid) ?? ""), 0),
+            words: wordsOf(b.c),
           })),
           deleteSectionIds: dropped,
-          members: changed.map((b) => ({ sectionVectorId: b.vectorId, uuids: b.c.members })),
+          members: [...changed, ...restamped].map((b) => ({ sectionVectorId: b.vectorId, uuids: b.c.members })),
           deleteRetiredIds: retiredIds,
           day,
           embedded: changed.length,

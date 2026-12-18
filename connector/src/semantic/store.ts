@@ -138,8 +138,19 @@ const RETIRED = `${RETIRED_EXISTS} AS retired`;
 export interface PageCommit {
   upserts: BlockDocument[];
   deleteVectorIds: string[];
-  /** Pages to mark dirty (their sections are rebuilt); marking a refused page clears its reason. */
+  /**
+   * Pages to mark dirty (their sections are rebuilt). Marking a refused page clears its reason only
+   * for a page in `shrunk` (a row left it); an edit or an added row can't bring it under the limit,
+   * so it stays refused and its rows are not read again.
+   */
   dirty?: string[];
+  shrunk?: string[];
+  /**
+   * Block uuids whose page changed: their section id, a section of the page they left, is cleared, so
+   * deleting the block later can't delete that page's section. A separate statement, not a column of
+   * the upsert, so an edit in place writes no section index entry.
+   */
+  moved?: string[];
   /** Section and retired vector rows of this graph to delete (their vectors already deleted from Vectorize). */
   deleteSectionIds?: string[];
   deleteRetiredIds?: string[];
@@ -467,8 +478,19 @@ export class SemanticStore {
   }
 
   /** The page's block writes and deletes and the graph's new state, atomically. */
-  async commit({ upserts, deleteVectorIds, dirty = [], deleteSectionIds = [], deleteRetiredIds = [], state }: PageCommit): Promise<void> {
+  async commit({ upserts, deleteVectorIds, dirty = [], shrunk = [], moved = [], deleteSectionIds = [], deleteRetiredIds = [], state }: PageCommit): Promise<void> {
     const statements = this.vectorDeletes(state.graphId, deleteSectionIds, deleteRetiredIds);
+    if (moved.length > 0) {
+      // The (graph_id, block_uuid) unique index.
+      statements.push(
+        this.db
+          .prepare(
+            `UPDATE semantic_blocks SET section_vector_id = NULL
+             WHERE graph_id = ? AND block_uuid IN (SELECT value FROM json_each(?)) AND section_vector_id IS NOT NULL`,
+          )
+          .bind(state.graphId, JSON.stringify(moved)),
+      );
+    }
     statements.push(...upserts.map((d) =>
       this.db
         .prepare(
@@ -500,10 +522,11 @@ export class SemanticStore {
       statements.push(
         this.db
           .prepare(
-            `INSERT INTO semantic_dirty (graph_id, page_uuid) SELECT ?, value FROM json_each(?) WHERE true
-             ON CONFLICT(graph_id, page_uuid) DO UPDATE SET refused = NULL`,
+            `INSERT INTO semantic_dirty (graph_id, page_uuid) SELECT ?1, value FROM json_each(?2) WHERE true
+             ON CONFLICT(graph_id, page_uuid) DO UPDATE SET refused = NULL
+             WHERE excluded.page_uuid IN (SELECT value FROM json_each(?3))`,
           )
-          .bind(state.graphId, JSON.stringify(dirty)),
+          .bind(state.graphId, JSON.stringify(dirty), JSON.stringify(shrunk)),
       );
     }
     statements.push(this.saveStatement(state));
