@@ -2861,7 +2861,8 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(await dirtyRows()).toEqual([]);
       expect((await sectionRows()).filter((s) => s.page_uuid === big).length).toBeGreaterThan(0);
       await expectExactVectors();
-    });
+      // Thousands of rows through real D1: about 2 s on CI, and over the default 5 s on a busy runner.
+    }, 30_000);
 
     // Spec 5.4's drain figure, pinned (REVIEW Cost: a row count in a spec is pinned by a test). D1 bills
     // index entries as rows written.
@@ -3148,7 +3149,8 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(await semanticStore().vectorTotal()).toBe(3);
       expect((await stateOf()).error).toBeNull();
       await expectExactVectors();
-    });
+      // Thousands of rows through real D1: about 2 s on CI, and over the default 5 s on a busy runner.
+    }, 30_000);
 
     it("a block moved to a page that is not rebuilt (refused) loses its old page's section id, so deleting it later deletes no section of the page it left", async () => {
       const homePage = work.addPage("zz Home");
