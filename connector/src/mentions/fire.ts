@@ -18,7 +18,7 @@ const FIRE_URL = /^https:\/\/api\.anthropic\.com\/v1\/claude_code\/routines\/tri
 const FIRE_TOKEN = /^sk-ant-oat01-[A-Za-z0-9_-]+$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export type MentionKind = "comment" | "task";
+export type MentionKind = "comment" | "tagged" | "task";
 export interface Mention {
   blockId: string;
   kind: MentionKind;
@@ -67,7 +67,7 @@ function validate(raw: unknown): Mention[] {
     const { blockId, kind } = entry as Record<string, unknown>;
     const id = typeof blockId === "string" ? blockId.toLowerCase() : "";
     if (!UUID.test(id)) throw new MentionsError(`mentions[${i}]: blockId must be a UUID`);
-    if (kind !== "comment" && kind !== "task") throw new MentionsError(`mentions[${i}]: kind must be comment or task`);
+    if (kind !== "comment" && kind !== "tagged" && kind !== "task") throw new MentionsError(`mentions[${i}]: kind must be comment, tagged or task`);
     const earlier = seen.get(id);
     if (earlier !== undefined) throw new MentionsError(`mentions[${i}]: the same block as mentions[${earlier}]`);
     seen.set(id, i);
@@ -79,7 +79,7 @@ function validate(raw: unknown): Mention[] {
 export function fireText(alias: string, mentions: Mention[]): string {
   return [
     `Logseq mentions to answer in graph ${alias}.`,
-    `For each line, call get_mention with graph ${alias} and that block-id, then answer once as its reply field says.`,
+    `For each line, call get_mention with graph ${alias} and that block-id, then answer once as its reply field says and finish as its after field says.`,
     ...mentions.map((m) => `${m.kind} ${m.blockId}`),
   ].join("\n");
 }

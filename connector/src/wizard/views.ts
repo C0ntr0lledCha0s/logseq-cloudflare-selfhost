@@ -117,6 +117,7 @@ function sessionLink(url: string | null): string {
 }
 
 function mentionsSection(graph: GraphRecord, csrf: string, view: MentionsView, action: (name: string) => string): string {
+  const tag = escapeHtml(graph.mentionTag);
   const rows = view.recent
     .map(
       (m) =>
@@ -136,8 +137,9 @@ function mentionsSection(graph: GraphRecord, csrf: string, view: MentionsView, a
   <label class="field"><span>Fire for these blocks</span>
   <textarea name="blocks" rows="3" spellcheck="false" required></textarea>
   <small>Block UUIDs, one per line. Each block fires the routine once; to fire one again, it must not be listed above.</small></label>
-  ${choice("kind", "comment", "comment", "Comment", "A comment that names the agent page")}
-  ${choice("kind", "task", "", "Task", "A task assigned to the agent page")}
+  ${choice("kind", "comment", "comment", "Comment", `A comment tagged #${tag}`)}
+  ${choice("kind", "tagged", "", "Tagged block", `Another block tagged #${tag}`)}
+  ${choice("kind", "task", "", "Task", `A task assigned to ${tag}`)}
   <button>Fire</button>
 </form>`;
   return `<details><summary>Claude mentions${graph.mentions ? " (on)" : ""}</summary>
@@ -145,7 +147,10 @@ function mentionsSection(graph: GraphRecord, csrf: string, view: MentionsView, a
   ${csrfField(csrf)}
   <fieldset><legend>Claude mentions</legend>
   <label class="check"><input type="checkbox" name="mentions" value="1"${checked(graph.mentions)}> Answer mentions of Claude with my routine</label>
-  <small>A comment that names the agent page, or a task assigned to it, starts the Claude Code routine set on this connector. Off by default; no tool can turn it on.</small>
+  <small>A comment given the tag #${tag} (or another block given it, or a task assigned to ${tag}) starts the Claude Code routine set on this connector. Off by default; no tool can turn it on.</small>
+  <label class="field"><span>Agent tag</span>
+  <input type="text" name="mention-tag" value="${tag}" maxlength="64" required spellcheck="false" autocomplete="off">
+  <small>One word. Create this tag once in Logseq with a claude-status property (choices open and answered); typing #${tag} in a comment then asks Claude (README §11.13).</small></label>
   </fieldset>
   <button>Save</button>
 </form>

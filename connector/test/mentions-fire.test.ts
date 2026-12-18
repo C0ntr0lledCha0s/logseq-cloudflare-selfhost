@@ -118,7 +118,7 @@ describe("deliverMentions refuses before writing or firing", () => {
       [[], "mentions must hold at least one entry"],
       [comments(1, MAX_PER_CALL + 1), `at most ${MAX_PER_CALL} mentions per call`],
       [[...comments(1, 2), { blockId: "nope", kind: "comment" }], "mentions[2]: blockId must be a UUID"],
-      [[{ blockId: uuid(1), kind: "note" }], "mentions[0]: kind must be comment or task"],
+      [[{ blockId: uuid(1), kind: "note" }], "mentions[0]: kind must be comment, tagged or task"],
       [[{ blockId: uuid(1), kind: "task" }, { blockId: uuid(1).toUpperCase(), kind: "comment" }], "mentions[1]: the same block as mentions[0]"],
       [[null], "mentions[0]: must be {blockId, kind}"],
     ];
@@ -130,22 +130,24 @@ describe("deliverMentions refuses before writing or firing", () => {
 
 describe("deliverMentions fires", () => {
   it("200: one fire per batch with the bearer token and anthropic-version, the text only the alias and kind uuid lines, rows fired with the session", async () => {
-    const result = await deliver([{ blockId: uuid(1), kind: "comment" }, { blockId: uuid(2).toUpperCase(), kind: "task" }]);
-    expect(result).toEqual({ fired: 2, already: 0, failed: 0, deferred: 0, unknown: 0, sessions: ["https://claude.ai/code/session_1"] });
+    const result = await deliver([{ blockId: uuid(1), kind: "comment" }, { blockId: uuid(2).toUpperCase(), kind: "task" }, { blockId: uuid(3), kind: "tagged" }]);
+    expect(result).toEqual({ fired: 3, already: 0, failed: 0, deferred: 0, unknown: 0, sessions: ["https://claude.ai/code/session_1"] });
     expect(fired).toHaveLength(1);
     expect(fired[0].url).toBe(FIRE_URL);
     expect(fired[0].headers).toMatchObject({ authorization: `Bearer ${FIRE_TOKEN}`, "anthropic-version": "2023-06-01", "content-type": "application/json" });
     expect(fired[0].body.text).toBe(
       [
         "Logseq mentions to answer in graph work.",
-        "For each line, call get_mention with graph work and that block-id, then answer once as its reply field says.",
+        "For each line, call get_mention with graph work and that block-id, then answer once as its reply field says and finish as its after field says.",
         `comment ${uuid(1)}`,
         `task ${uuid(2)}`,
+        `tagged ${uuid(3)}`,
       ].join("\n"),
     );
     expect(await rows()).toEqual([
       { block_uuid: uuid(1), kind: "comment", state: "fired", fired_at: NOW, session_id: "session_1", session_url: "https://claude.ai/code/session_1", error: null },
       { block_uuid: uuid(2), kind: "task", state: "fired", fired_at: NOW, session_id: "session_1", session_url: "https://claude.ai/code/session_1", error: null },
+      { block_uuid: uuid(3), kind: "tagged", state: "fired", fired_at: NOW, session_id: "session_1", session_url: "https://claude.ai/code/session_1", error: null },
     ]);
   });
 

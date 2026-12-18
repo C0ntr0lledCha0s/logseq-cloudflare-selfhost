@@ -18,6 +18,8 @@ export interface GraphRecord {
   editStamps: boolean;
   /** Whether Claude mentions fire the owner's routine for this graph (migration 0009; off unless the owner turned it on). */
   mentions: boolean;
+  /** The agent tag's name: a block given this tag asks Claude (migration 0009; default Claude). */
+  mentionTag: string;
 }
 
 /** A connected graph as a tool call uses it: where to send the request, with which PAT, and whether writes are allowed. */
@@ -27,6 +29,8 @@ export interface ResolvedGraph {
   pat: string;
   /** Whether writes send `x-logseq-edit-stamp: claude` (migration 0005; on unless the owner turned it off). */
   editStamps: boolean;
+  /** The agent tag's name (migration 0009), read from the same row so get_mention reads no more. */
+  mentionTag: string;
   /** Set when a read-only service token lowered `mode` to read (e.g. `service token 'ci'`); the write refusal names it. */
   readOnlyBy?: string;
   /** Set when a write-no-delete service token reaches this graph (e.g. `service token 'worker'`); every delete is refused naming it. */
@@ -34,8 +38,8 @@ export interface ResolvedGraph {
 }
 
 /** A new graph starts with edit stamps on and Claude mentions off (the columns' defaults). */
-export type NewGraph = Omit<GraphRecord, "lastUsedAt" | "editStamps" | "mentions"> & { token: string };
-export type GraphPatch = Partial<Pick<GraphRecord, "alias" | "mode" | "permission" | "expiresAt" | "editStamps" | "mentions">>;
+export type NewGraph = Omit<GraphRecord, "lastUsedAt" | "editStamps" | "mentions" | "mentionTag"> & { token: string };
+export type GraphPatch = Partial<Pick<GraphRecord, "alias" | "mode" | "permission" | "expiresAt" | "editStamps" | "mentions" | "mentionTag">>;
 
 const DAY_MS = 86_400_000;
 /** Token expiries this close (in days) or closer are flagged to the owner. */
@@ -75,9 +79,10 @@ interface Row {
   last_used_at: string | null;
   edit_stamps: number;
   mentions: number;
+  mention_tag: string;
 }
 
-const RECORD_COLUMNS = "alias, graph_id, graph_name, mode, permission, expires_at, last_used_at, edit_stamps, mentions";
+const RECORD_COLUMNS = "alias, graph_id, graph_name, mode, permission, expires_at, last_used_at, edit_stamps, mentions, mention_tag";
 
 function toRecord(row: Row): GraphRecord {
   return {
@@ -90,6 +95,7 @@ function toRecord(row: Row): GraphRecord {
     lastUsedAt: row.last_used_at,
     editStamps: row.edit_stamps === 1,
     mentions: row.mentions === 1,
+    mentionTag: row.mention_tag,
   };
 }
 
@@ -146,9 +152,9 @@ export class GraphStore {
    */
   async resolve(alias: string): Promise<ResolvedGraph | null> {
     const row = await this.db
-      .prepare("SELECT graph_id, mode, token_ct, token_iv, key_id, edit_stamps FROM graphs WHERE alias = ?")
+      .prepare("SELECT graph_id, mode, token_ct, token_iv, key_id, edit_stamps, mention_tag FROM graphs WHERE alias = ?")
       .bind(alias)
-      .first<{ graph_id: string; mode: GraphMode; token_ct: string; token_iv: string; key_id: string; edit_stamps: number }>();
+      .first<{ graph_id: string; mode: GraphMode; token_ct: string; token_iv: string; key_id: string; edit_stamps: number; mention_tag: string }>();
     if (!row) return null;
     if (row.key_id !== KEY_ID) throw new Error(`unsupported token key id: ${row.key_id}`);
     const plain = await crypto.subtle.decrypt(
@@ -156,7 +162,7 @@ export class GraphStore {
       await this.key,
       fromBase64url(row.token_ct),
     );
-    return { graphId: row.graph_id, mode: row.mode, pat: new TextDecoder().decode(plain), editStamps: row.edit_stamps === 1 };
+    return { graphId: row.graph_id, mode: row.mode, pat: new TextDecoder().decode(plain), editStamps: row.edit_stamps === 1, mentionTag: row.mention_tag };
   }
 
   /** Rejects an invalid alias or token, a duplicate alias, and a graph ID that is already connected. */
@@ -217,6 +223,10 @@ export class GraphStore {
     if (patch.mentions !== undefined) {
       sets.push("mentions = ?");
       values.push(patch.mentions ? 1 : 0);
+    }
+    if (patch.mentionTag !== undefined) {
+      sets.push("mention_tag = ?");
+      values.push(patch.mentionTag);
     }
     if (sets.length === 0) return;
     await this.db

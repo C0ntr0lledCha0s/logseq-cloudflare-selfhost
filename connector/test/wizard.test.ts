@@ -231,6 +231,7 @@ describe("connect a graph", () => {
       // A newly connected graph starts with edit stamps on (migration 0005's default).
       editStamps: true,
       mentions: false,
+      mentionTag: "Claude",
     });
     expect(await store().token("my-work-graph")).toBe(TOKEN);
 
@@ -2594,6 +2595,27 @@ describe("Claude mentions box", () => {
     expect((await h.page("/graphs/missing/mentions", { csrf: h.csrf, mentions: "1" })).res.status).toBe(404);
   });
 
+  it("the agent tag is Claude by default, saves with the switch, and a name #tag can't type is refused naming the field", async () => {
+    const h = await harness(routine);
+    await connect(h);
+    let shown = box((await h.page("/graphs")).html);
+    expect(shown).toContain('name="mention-tag" value="Claude"');
+    expect((await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf, mentions: "1", "mention-tag": " ask " })).res.status).toBe(303);
+    expect(await store().get("my-work-graph")).toMatchObject({ mentions: true, mentionTag: "ask" });
+    shown = box((await h.page("/graphs")).html);
+    expect(shown).toContain('name="mention-tag" value="ask"');
+    expect(shown).toContain("#ask");
+    // The switch alone (no tag field posted) keeps the tag.
+    await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf });
+    expect(await store().get("my-work-graph")).toMatchObject({ mentions: false, mentionTag: "ask" });
+    for (const bad of ["", "#Claude", "Ask Claude", "[[Claude]]", "a,b", "x".repeat(65)]) {
+      const refused = await h.page("/graphs/my-work-graph/mentions", { csrf: h.csrf, mentions: "1", "mention-tag": bad });
+      expect(refused.res.status, bad).toBe(400);
+      expect(refused.html, bad).toContain("Agent tag:");
+    }
+    expect(await store().get("my-work-graph")).toMatchObject({ mentions: false, mentionTag: "ask" });
+  });
+
   it("the fire form fires the routine once per block, lists the records, and never shows the token", async () => {
     const h = await harness(routine);
     await connect(h);
@@ -2613,7 +2635,7 @@ describe("Claude mentions box", () => {
     expect(shown).toContain(`<code>${BLOCK_B}</code>`);
     const bad = await h.page("/graphs/my-work-graph/fire", { csrf: h.csrf, kind: "note", blocks: BLOCK_A });
     expect(bad.res.status).toBe(400);
-    expect(bad.html).toContain("mentions[0]: kind must be comment or task");
+    expect(bad.html).toContain("mentions[0]: kind must be comment, tagged or task");
     expect((await h.page("/graphs/my-work-graph/fire", { kind: "comment", blocks: BLOCK_A })).res.status).toBe(403);
     expect([...transcript, ...logged()].join("\n")).not.toContain(FIRE_TOKEN);
     expect([...transcript, ...logged()].join("\n")).not.toContain("trig_01TestRoutine");

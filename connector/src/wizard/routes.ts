@@ -648,10 +648,21 @@ async function revokeToken({ env }: FormCtx, id: string): Promise<Response> {
   return new Response(null, { status: 303, headers: { Location: "/tokens", "Cache-Control": "no-store" } });
 }
 
-/** POST /graphs/:alias/mentions: the Claude mentions switch (an unticked box is not posted, so it saves off). */
+/** One word #name can type and autocomplete: no spaces, #, [, ] or commas (migration 0009 allows 1–64 characters). */
+const MENTION_TAG = /^[^\s#[\],]{1,64}$/u;
+
+/**
+ * POST /graphs/:alias/mentions: the Claude mentions switch (an unticked box is not posted, so it
+ * saves off) and the agent tag's name. A form without the tag field keeps the current tag.
+ */
 async function setMentions({ store, form }: FormCtx, alias: string): Promise<Response> {
   if (!(await store.get(alias))) return notFound();
-  await store.update(alias, { mentions: text(form, "mentions") === "1" });
+  const posted = form.get("mention-tag");
+  const mentionTag = typeof posted === "string" ? posted.trim() : undefined;
+  if (mentionTag !== undefined && !MENTION_TAG.test(mentionTag)) {
+    return messagePage(400, "Not saved", "Agent tag: use one word of 1–64 characters, without spaces, #, [, ] or commas, so #name types it.");
+  }
+  await store.update(alias, { mentions: text(form, "mentions") === "1", ...(mentionTag !== undefined ? { mentionTag } : {}) });
   return toList();
 }
 
