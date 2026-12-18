@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { CallToolResult } from "@modelcontextprotocol/server";
+import type { CallToolResult, InputRequiredResult } from "@modelcontextprotocol/server";
 import { type ServiceTokenAccess, rank } from "../auth/access";
 import type { GraphMode, GraphStore, ResolvedGraph } from "../graphs";
 import type { GraphAccess } from "./semantic";
@@ -70,16 +70,25 @@ export function capResult(
  * result with its message; any other error propagates to the MCP server, which reports it as a failed call.
  * Writes pass `reasonGiven`, so the log line says whether the call gave a reason.
  */
+export function runTool(name: string, alias: string | undefined, call: () => Promise<CallToolResult>, reasonGiven?: boolean): Promise<CallToolResult>;
+export function runTool(
+  name: string,
+  alias: string | undefined,
+  call: () => Promise<CallToolResult | InputRequiredResult>,
+  reasonGiven?: boolean,
+): Promise<CallToolResult | InputRequiredResult>;
 export async function runTool(
   name: string,
   alias: string | undefined,
-  call: () => Promise<CallToolResult>,
+  call: () => Promise<CallToolResult | InputRequiredResult>,
   reasonGiven?: boolean,
-): Promise<CallToolResult> {
+): Promise<CallToolResult | InputRequiredResult> {
   const started = Date.now();
   let status = "error";
   try {
-    const result = capResult(await call());
+    const answer = await call();
+    // A write preview's form (LC-42) carries no content to cap.
+    const result = "content" in answer ? capResult(answer as CallToolResult) : answer;
     status = "ok";
     return result;
   } catch (error) {

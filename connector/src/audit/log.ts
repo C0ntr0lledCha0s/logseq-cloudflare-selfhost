@@ -742,6 +742,47 @@ export function audited(
   });
 }
 
+/**
+ * Logs a write call that was turned down before anything reached the sync server, and answers its
+ * entry id: a write preview that was declined, cancelled or refused before its form (LC-42). The row is
+ * `refused`, not a dry run, with `message` as its error; it holds no snapshot, as nothing was read for
+ * it. Costs a pending row and its outcome (begin and finish) and the graph's D1 read.
+ */
+export async function auditRefusal(
+  ctx: AuditContext,
+  tool: string,
+  alias: string,
+  args: Record<string, unknown>,
+  message: string,
+): Promise<number> {
+  return withCallGraphs(async () => {
+    try {
+      if ((await ctx.log.ready()) === "missing") throw new ToolError(AUDIT_MIGRATION_MISSING, "audit-unavailable");
+      const graphId = (await lookupGraph(ctx.access, alias))?.graphId ?? null;
+      const { reason } = takeReason(args);
+      const pages = pagesAddressed(args);
+      const id = await ctx.log.begin({
+        at: Date.now(),
+        graphId,
+        alias,
+        tool,
+        dryRun: false,
+        reason: reason ?? null,
+        client: ctx.client,
+        session: ctx.session,
+        addressed: addressedBy(args),
+        pages,
+        before: null,
+      });
+      await ctx.log.finish(id, { status: "refused", error: message, targets: null, pages });
+      return id;
+    } catch (error) {
+      if (error instanceof ToolError) throw error;
+      throw new ToolError(`audit log unavailable: ${messageOf(error)}; nothing was written`, "audit-unavailable");
+    }
+  });
+}
+
 /** The short client family `client` stores: never the User-Agent itself (design §3.8). */
 export function userAgentFamily(userAgent: string | null): "claude-ai" | "claude-code" | "other" {
   if (userAgent === null) return "other";

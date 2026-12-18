@@ -5,6 +5,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
+import type { RequestScope } from "../src/tools/common";
 import { PREVIEW_TOOLS, declaresFormElicitation, writePreviewMode } from "../src/tools/write-preview";
 import deletePageDryRun from "./fixtures/readable/delete-page-dry-run.json";
 import deletePage from "./fixtures/readable/delete-page.json";
@@ -22,6 +23,8 @@ type SyncHandler = (request: Request) => Response | Promise<Response>;
 let syncHandler: SyncHandler;
 let syncRequests: { method: string; url: URL; body: string }[];
 let consoleSpies: MockInstance[];
+/** The scope each request runs in: OAuth unless a test sets a service token's. */
+let scope: RequestScope;
 
 function testEnv(overrides: Record<string, unknown> = {}): Env {
   const sync = {
@@ -46,6 +49,7 @@ beforeEach(async () => {
     token: "logseq_pat_WorkToken123",
   });
   syncRequests = [];
+  scope = { kind: "oauth" };
   syncHandler = () => Response.json({ error: "unexpected sync call" }, { status: 500 });
   consoleSpies = (["log", "info", "warn", "error", "debug"] as const).map((m) => vi.spyOn(console, m));
 });
@@ -148,7 +152,7 @@ async function legacyCall(name: string, args: Record<string, unknown>, e: Env = 
 
 async function send(request: Request, e: Env): Promise<Rpc> {
   const ctx = createExecutionContext();
-  const res = await mcpHandler(e, ctx)(request, e, ctx);
+  const res = await mcpHandler(e, ctx, { client: null, session: null }, scope)(request, e, ctx);
   await waitOnExecutionContext(ctx);
   const text = await res.text();
   const json = res.headers.get("Content-Type")?.includes("text/event-stream")
@@ -239,9 +243,165 @@ describe("write preview: the gate", () => {
     expect(writes()).toHaveLength(1);
   });
 
+  it("a write-no-delete service token gets today's refusal, not a form first", async () => {
+    scope = { kind: "service", name: "routine", graphIds: new Set([WORK_ID]), access: "write-no-delete" };
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const before = await lastAuditId();
+    const res = await modernCall("delete_page", PAGE_ARGS, FORM);
+    expect(res.result.resultType ?? "complete").toBe("complete");
+    expect(res.result.isError).toBe(true);
+    expect(syncRequests).toHaveLength(0);
+    expect(await auditRows(before)).toMatchObject([{ status: "refused" }]);
+  });
+
   it("a tool outside the four (update_block) gets no form even when the client declares it", async () => {
     syncHandler = () => Response.json({ updated: true });
     const res = await modernCall("update_block", { graph: "work", "block-id": BLOCK, body: { title: "x" }, reason: "edit" }, FORM);
     expect(res.result.resultType ?? "complete").toBe("complete");
+  });
+});
+
+describe("write preview: Apply / Cancel", () => {
+  it("round 1 dry-runs, writes nothing and asks with the dry run's facts", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const before = await lastAuditId();
+    const res = await modernCall("delete_page", PAGE_ARGS, FORM);
+    expect(res.status).toBe(200);
+    expect(res.result.resultType).toBe("input_required");
+    const ask = res.result.inputRequests.confirm;
+    expect(ask.method).toBe("elicitation/create");
+    expect(ask.params.mode ?? "form").toBe("form");
+    expect(ask.params.requestedSchema.properties.apply).toMatchObject({ type: "boolean", default: true });
+    const message: string = ask.params.message;
+    expect(message.length).toBeLessThanOrEqual(4000);
+    expect(message).toContain("Scratch");
+    expect(message).toMatch(/7 blocks/);
+    expect(message).toMatch(/references: 1/);
+    expect(message).toMatch(/Apply deletes/);
+    expect(typeof res.result.requestState).toBe("string");
+    // Only the dry run went out, and it is logged as one.
+    expect(writes()).toEqual(["dry-run"]);
+    expect(await auditRows(before)).toMatchObject([{ tool: "delete_page", status: "ok", dry_run: 1, reason: "tidy up" }]);
+  });
+
+  it("Apply re-checks the dry run, then deletes, logged as one ok row", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const before = await lastAuditId();
+    const { second } = await previewThenAnswer({ action: "accept", content: { apply: true } });
+    expect(second.status).toBe(200);
+    expect(second.result.resultType ?? "complete").toBe("complete");
+    expect(second.result.isError).toBeFalsy();
+    expect(textOf(second.result)).toMatch(/Deleted/);
+    expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
+    const rows = await auditRows(before);
+    expect(rows).toMatchObject([
+      { status: "ok", dry_run: 1 },
+      { status: "ok", dry_run: 0, reason: "tidy up" },
+    ]);
+  });
+
+  it("Apply with no content counts as Apply (the checkbox defaults to true)", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const { second } = await previewThenAnswer({ action: "accept" });
+    expect(second.result.isError).toBeFalsy();
+    expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
+  });
+
+  it.each([
+    ["decline", { action: "decline" }, /declined/],
+    ["cancel", { action: "cancel" }, /cancelled/],
+    ["accept with apply unticked", { action: "accept", content: { apply: false } }, /declined/],
+    ["no answer", undefined, /no answer/],
+  ])("%s writes nothing, says so and is logged as refused", async (_label, answer, why) => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const before = await lastAuditId();
+    const { second } = await previewThenAnswer(answer as Record<string, unknown> | undefined);
+    expect(second.status).toBe(200);
+    const text = textOf(second.result);
+    expect(text).toMatch(/^Not deleted: the preview was/);
+    expect(text).toMatch(why);
+    expect(text).toMatch(/nothing was written/);
+    expect(text).toMatch(/Logged as audit entry \d+/);
+    expect(writes()).toEqual(["dry-run"]);
+    const rows = await auditRows(before);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ tool: "delete_page", status: "refused", dry_run: 0, reason: "tidy up" });
+    expect(rows[1].error).toMatch(why);
+  });
+
+  it("a graph that changed between preview and Apply is refused, naming why, and nothing is deleted", async () => {
+    let references = 1;
+    syncHandler = server(() => ({ ...PAGE_DRY, references, affected: [{ ...PAGE_DRY.affected[0], references }] }), deletePage.response);
+    const before = await lastAuditId();
+    const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+    references = 2;
+    const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+      requestState: first.result.requestState,
+      inputResponses: { confirm: { action: "accept", content: { apply: true } } },
+    });
+    expect(second.result.isError).toBe(true);
+    expect(textOf(second.result)).toMatch(/graph changed since the preview/);
+    expect(textOf(second.result)).toMatch(/nothing was written/);
+    expect(writes()).toEqual(["dry-run", "dry-run"]);
+    const rows = await auditRows(before);
+    expect(rows[1]).toMatchObject({ status: "refused", dry_run: 0 });
+    expect(rows[1].error).toMatch(/graph changed since the preview/);
+  });
+
+  it("an approval for one call does not apply another: different arguments are refused", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const other = "6aeee59b-56a8-447b-b682-000000000000";
+    const { second } = await previewThenAnswer({ action: "accept", content: { apply: true } }, { ...PAGE_ARGS, "page-id": other });
+    expect(second.result.isError).toBe(true);
+    expect(textOf(second.result)).toMatch(/approval was for a different call/);
+    expect(writes()).toEqual(["dry-run"]);
+  });
+
+  it("a forged or altered requestState is rejected by the SDK before the handler runs", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+    const state: string = first.result.requestState;
+    const [v, body, mac] = state.split(".");
+    const decoded = JSON.parse(atob(body.replace(/-/g, "+").replace(/_/g, "/")));
+    decoded.p.fingerprint = "0".repeat(64);
+    const forged = [v, btoa(JSON.stringify(decoded)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), mac].join(".");
+    const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+      requestState: forged,
+      inputResponses: { confirm: { action: "accept", content: { apply: true } } },
+    });
+    expect(second.error?.code).toBe(-32602);
+    expect(writes()).toEqual(["dry-run"]);
+  });
+
+  it("a dry run that needs an acknowledgement the call did not give is refused without a form", async () => {
+    syncHandler = server(() => deletePageDryRun.response, deletePage.response);
+    const before = await lastAuditId();
+    const { "acknowledge-references": _, ...args } = PAGE_ARGS;
+    const res = await modernCall("delete_page", args, FORM);
+    expect(res.result.resultType ?? "complete").toBe("complete");
+    expect(res.result.isError).toBe(true);
+    expect(textOf(res.result)).toMatch(/needs acknowledge-references set to true/);
+    expect(writes()).toEqual(["dry-run"]);
+    const rows = await auditRows(before);
+    expect(rows.map((r) => [r.status, r.dry_run])).toEqual([
+      ["ok", 1],
+      ["refused", 0],
+    ]);
+  });
+
+  it("delete_blocks (body dry run): the form names each block's page, breadcrumb and snippet, and Apply deletes", async () => {
+    syncHandler = bodyServer(() => deleteBlocksDryRun.response, deleteBlocks.response);
+    const args = { graph: "work", body: { "block-ids": [BLOCK] }, reason: "done" };
+    const first = await modernCall("delete_blocks", args, FORM);
+    const message: string = first.result.inputRequests.confirm.params.message;
+    expect(message).toContain("Nov 5th, 2026");
+    expect(message).toContain("Notes");
+    expect(message).toContain("Book flights");
+    const second = await modernCall("delete_blocks", args, FORM, {
+      requestState: first.result.requestState,
+      inputResponses: { confirm: { action: "accept", content: { apply: true } } },
+    });
+    expect(second.result.isError).toBeFalsy();
+    expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
   });
 });

@@ -9,6 +9,7 @@ import { RESULT_CHAR_LIMIT, ToolError, aliasArg, lookupGraph, resolveGraph, runT
 export { resolveGraph };
 import { type AuditContext, audited } from "../audit/log";
 import { type OnSuccess, capWriteResult, compact, reasonGiven, reasonSchema } from "./readable";
+import { type PreviewContext, previewApplies, runPreviewed } from "./write-preview";
 import { DELETE_RULES, DRY_RUN_TOOLS, declaredDryRun, deleteReason, noDeleteMessage } from "./deletes.mjs";
 import { ALIAS_PATTERN, type GraphOperation, type OpenApiSpec, annotationsFor, graphOperations, transformSpec } from "./spec.mjs";
 
@@ -371,11 +372,22 @@ function loggedRead(audit: AuditContext, tool: string, alias: string, args: Reco
  * snippet, then the reason, then the audit entry. `onSuccess` runs after each call the sync server
  * accepted, with a write's reason and the targets its response names.
  */
-export function registerGraphTools(server: McpServer, tools: GraphTool[], onSuccess: OnSuccess, audit: AuditContext): void {
+export function registerGraphTools(
+  server: McpServer,
+  tools: GraphTool[],
+  onSuccess: OnSuccess,
+  audit: AuditContext,
+  /** The write preview (LC-42); without it no call previews. */
+  env?: PreviewContext["env"],
+): void {
+  const preview: PreviewContext | undefined = env === undefined ? undefined : { env, audit, onSuccess };
   for (const tool of tools) {
     const write = !tool.config.annotations.readOnlyHint;
-    server.registerTool(tool.name, tool.config, (args) => {
+    server.registerTool(tool.name, tool.config, async (args, ctx) => {
       const alias = aliasArg(args);
+      if (write && preview && alias !== undefined && (await previewApplies(preview, tool.name, alias, args, ctx))) {
+        return runTool(tool.name, alias, () => runPreviewed(preview, tool.name, alias, args, ctx, (rest) => tool.handler(rest)), reasonGiven(args));
+      }
       return runTool(
         tool.name,
         alias,
