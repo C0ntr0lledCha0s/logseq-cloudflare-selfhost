@@ -646,6 +646,10 @@ export class SemanticStore {
    * block in a section is never resolved by its retired id. Each row carries its section's words and
    * members (a primary-key probe of semantic_sections per row, as a correlated subquery rather than a
    * join, so the columns of the two tables never clash).
+   *
+   * The three kinds are a UNION of row keys, each branch on its own index, and the rows are then read
+   * by primary key. Written as one WHERE with the three conditions ORed, SQLite scanned every block
+   * row of the graph on each search; a test meters the rows read.
    */
   async blocksFor(graphId: string, vectorIds: string[], uuids: string[]): Promise<StoredBlock[]> {
     const { results } = await this.db
@@ -653,10 +657,16 @@ export class SemanticStore {
         `SELECT ${READ_COLUMNS}, (section_vector_id IS NULL AND ${RETIRED_EXISTS}) AS retired,
            (SELECT x.words FROM semantic_sections x WHERE x.vector_id = semantic_blocks.section_vector_id) AS section_words,
            (SELECT x.members FROM semantic_sections x WHERE x.vector_id = semantic_blocks.section_vector_id) AS section_members
-         FROM semantic_blocks WHERE graph_id = ?1
-         AND (section_vector_id IN (SELECT value FROM json_each(?2))
-           OR (vector_id IN (SELECT value FROM json_each(?2)) AND section_vector_id IS NULL AND ${RETIRED_EXISTS})
-           OR block_uuid IN (SELECT value FROM json_each(?3)))`,
+         FROM semantic_blocks WHERE vector_id IN (
+           SELECT b.vector_id FROM semantic_blocks b
+             WHERE b.graph_id = ?1 AND b.section_vector_id IN (SELECT value FROM json_each(?2))
+           UNION
+           SELECT b.vector_id FROM semantic_blocks b
+             WHERE b.vector_id IN (SELECT value FROM json_each(?2)) AND +b.graph_id = ?1 AND b.section_vector_id IS NULL
+               AND EXISTS (SELECT 1 FROM semantic_retired_vectors r WHERE r.vector_id = b.vector_id)
+           UNION
+           SELECT b.vector_id FROM semantic_blocks b
+             WHERE b.graph_id = ?1 AND b.block_uuid IN (SELECT value FROM json_each(?3)))`,
       )
       .bind(graphId, JSON.stringify(vectorIds), JSON.stringify(uuids))
       .all<BlockRow>();

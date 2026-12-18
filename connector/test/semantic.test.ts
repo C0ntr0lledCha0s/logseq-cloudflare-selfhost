@@ -3657,6 +3657,36 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       );
     });
 
+    // Spec 5.3: a search reads the rows it returns, not the graph. The single statement with three ORed
+    // IN branches scanned every block row of the graph on each search (measured on the owner's index:
+    // about 9,500 rows a search).
+    it("blocksFor reads rows in proportion to what it returns, not to the graph's blocks", async () => {
+      const [r1] = await seed0008Era(WORK_ID, [{ title: "zz Era", texts: ["zz era one"] }]);
+      const store = semanticStore();
+      const state = (await store.state(WORK_ID))!;
+      const doc = (n: number, pageId: string) =>
+        toDocument(WORK_ID, { uuid: `00000000-0000-4000-a000-${String(n).padStart(12, "0")}`, pageId, pageTitle: "zz New", breadcrumb: [], text: `zz block ${n}`, tags: [] });
+      const filler = await Promise.all(Array.from({ length: 900 }, (_, i) => doc(i + 10, `zz-page-${i % 30}`)));
+      const [n1, n2, kw] = await Promise.all([doc(1, "zz-page-new"), doc(2, "zz-page-new"), doc(3, "zz-page-kw")]);
+      for (let i = 0; i < filler.length; i += 50) await store.commit({ upserts: filler.slice(i, i + 50), deleteVectorIds: [], state });
+      await store.commit({ upserts: [n1, n2, kw], deleteVectorIds: [], state });
+      await store.commitSections({
+        graphId: WORK_ID, pageUuid: "zz-page-new", upserts: [{ vectorId: "zz-section", ordinal: 0, hash: "h", members: 2, words: 6 }],
+        deleteSectionIds: [], members: [{ sectionVectorId: "zz-section", uuids: [n1.uuid, n2.uuid] }], deleteRetiredIds: [], day: "2026-12-18", embedded: 1,
+      });
+      const { db, measured } = meteredDb();
+      // 50 vector ids (one section, one retired, 48 stale) and 50 keyword uuids (one stored), as a search sends.
+      const stale = Array.from({ length: 48 }, (_, i) => `zz-stale-${i}`);
+      const missing = Array.from({ length: 49 }, (_, i) => `11111111-0000-4000-a000-${String(i).padStart(12, "0")}`);
+      const rows = await new SemanticStore(db).blocksFor(WORK_ID, ["zz-section", r1.vectorId, ...stale], [kw.uuid, ...missing]);
+      expect(rows.map((r) => r.uuid).sort()).toEqual([n1.uuid, n2.uuid, kw.uuid, r1.uuid].sort());
+      const read = measured.reduce((n, m) => n + m.rowsRead, 0);
+      // 4 rows returned from 904 stored. The cost is the lists, not the graph: the 50 vector ids are read
+      // twice and the 50 uuids once, with an index probe each, plus a few rows per hit (322 measured, and
+      // the same with 304 stored). The ORed statement read 1,060 here and 460 with 304 stored.
+      expect(read).toBeLessThanOrEqual(350);
+    });
+
     it("semantic_search answers a section hit with its best member; with a tag, a section with no tagged member is dropped while a keyword hit stays", async () => {
       const alpha = work.addPage("zz Alpha");
       const meetings = work.addBlock(alpha, "zz Meetings");

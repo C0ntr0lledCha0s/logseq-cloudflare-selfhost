@@ -184,6 +184,13 @@ describe("migration 0009", () => {
     const copy = cost.find((c) => c.query.startsWith("INSERT INTO semantic_retired_vectors"));
     console.log(`migration 0009 copy of 47 rows: read ${copy?.rowsRead}, written ${copy?.rowsWritten}`);
     expect(copy?.rowsWritten).toBe(47 * 3);
+    // The whole migration, per stored block (spec 5.4): the copy's 3, and 1 for each of the two new
+    // indexes on semantic_blocks, which D1 bills as rows written. 5 a block, so about 53k rows for the
+    // 10.6k blocks stored on 2026-12-18, over half of one day's 100k: the rest is a few state rows.
+    const written = cost.reduce((n, c) => n + c.rowsWritten, 0);
+    console.log(`migration 0009 in all, 47 rows: written ${written}; ${cost.filter((c) => c.rowsWritten > 0).map((c) => `${c.query.slice(0, 40).replace(/\s+/g, " ")}=${c.rowsWritten}`).join("; ")}`);
+    expect(written).toBeGreaterThanOrEqual(47 * 5);
+    expect(written).toBeLessThanOrEqual(47 * 5 + 30);
 
     // Every block vector_id is retired, with its own graph, and nothing else is.
     const retired = await env.DB.prepare(

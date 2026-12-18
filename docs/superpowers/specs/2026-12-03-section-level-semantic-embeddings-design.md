@@ -219,6 +219,18 @@ The live counts come from the brief and from `semantic_index_status` (2). Sectio
 
 *As built:* the script is `scripts/measure-sections.mjs`. It reads `semantic_blocks` through the D1 REST query API (needs `CLOUDFLARE_API_TOKEN` with D1 read, `CLOUDFLARE_ACCOUNT_ID` and `CONNECTOR_D1_DATABASE_ID`; exits 2 naming any that is missing), pages each graph's rows by the `(graph_id, block_uuid)` unique index rather than `OFFSET`, and prints counts only, with graphs labelled "graph 1", "graph 2" by descending row count, never an id, title or text. It exits 1 when the total is over 6,500. It was not run in the build environment, which has no D1 credentials, so the measured count, the largest page and the split share are still unrecorded: the range above is still the panel's estimate, and the stop line is unchecked until the owner runs the script. README 11.11 says the same, and gets the measured figures once they exist.
 
+*Estimate by a second route (2026-12-18, read-only, not the D1 run).* With no D1 credentials in the session either, every page of the owner's main graph was read through the connector (`list_pages`, then `get_page_outline` with `uuids: true` and `properties: none`, about 830 requests), each outline was parsed into rows (page title, ancestors' text, own text; blank blocks dropped) and the real `buildSections` was run over them. Counts only:
+
+- 773 pages, 401 with content blocks; 11,614 rows (the index held 10,580 that day, so the outline shows about 10% more than the feed indexes, and the section count is if anything overstated).
+- **1,629 sections**, 14% of the rows: a quarter of the 6,500 stop line, and under the panel's 2,500–3,500. At 384 dimensions that is 0.63M of 5M (13%).
+- Sections per page: median 1, p95 18, most 136. Members per section: median 6, p90 14, most 57; 292 sections hold one block.
+- Largest page 843 rows; 2 pages over 500; **none near `SECTION_PAGE_ROWS`**, so no page would be refused (11.4).
+- 66.7% of sections come from a split group and 1.4% (23) are cut.
+- Section text is 1.30M characters in all, against 2.23M for the per-block documents: the crumbs written once per section instead of once per block are the saving.
+- Of the rows, 24% have one or two words (16% are such labels with children) and 20% repeat a text found five or more times.
+
+This is not the D1 count plan step 0 asks for: the rows come from the outline, not from `semantic_blocks`, so text differs in small ways (resolved links, the 10% of blocks the feed leaves out). The margin under the stop line is fourfold, so the difference cannot carry the total over it. The D1 run stays the owner's to do for the record.
+
 ### 5.2 Per cron run
 
 | Part | Rows read | Rows written | Neurons |
@@ -231,7 +243,7 @@ Idle runs add one indexed read: 1,440 rows a day. Workers requests don't change 
 
 ### 5.3 Per day, steady state
 
-About 100 changed blocks on about 15–25 pages: about 25–75 chunk embeddings (under 30 neurons; today's per-block embedding of the same edits is similar), and about 2–5k extra rows read for page re-reads. Queries: `blocksFor` now reads the members of up to 50 matched sections, about 250–1,000 rows per `semantic_search` instead of about 50 (the `(graph_id, section_vector_id)` index keeps it to those rows). At about 50 queries a day that is under 50k rows, 1% of the 5M daily reads. `suggest_links` `related` reads ≤ 20 section rows by primary key.
+About 100 changed blocks on about 15–25 pages: about 25–75 chunk embeddings (under 30 neurons; today's per-block embedding of the same edits is similar), and about 2–5k extra rows read for page re-reads. Queries: `blocksFor` now reads the members of up to 50 matched sections, about 250–1,000 rows per `semantic_search` instead of about 50 (the `(graph_id, section_vector_id)` index keeps it to those rows). *Corrected (2026-12-18):* as first built it did not: the one statement ORed its three `IN` conditions, so SQLite scanned every block row of the graph on each search (1,060 rows read with 904 stored, in the test pool). `blocksFor` is now a UNION of the three row-key lookups, each on its own index, and a test meters it (322 rows read for 50 vector ids and 50 uuids, the same at 304 and 904 stored rows). At about 50 queries a day that is under 50k rows, 1% of the 5M daily reads. `suggest_links` `related` reads ≤ 20 section rows by primary key.
 
 **Search-time member embedding (as built, commit 10d0765; not yet put to the owner, see 11.1).** `semantic_search` also embeds the block documents of its nearest sections, up to `MEMBER_EMBEDS_PER_SEARCH` = 50 blocks and `MEMBER_EMBED_CHARS` = 20,000 characters, in one call per search. At most that is about 5,000 tokens, about 9 neurons (1,841 per million tokens); a typical search over a few multi-block sections is about 1–3k characters, under 1–2 neurons. The query alone was about 0.2 neurons. These embeddings are not counted in `embeds_today`, so `DAILY_EMBED_CHUNKS` does not bound them: at 50 searches a day the worst case is about 460 neurons (4.6% of the 10k allowance), which with a rebuild day's 2,760 still leaves over 6,500. A day of several hundred searches at the maximum would take thousands, and once the allowance is spent both searching and indexing fail until 00:00 UTC.
 
@@ -242,6 +254,16 @@ About 100 changed blocks on about 15–25 pages: about 25–75 chunk embeddings 
 - Section step: about 9.3k `section_vector_id` writes, about 3k section rows, about 9.3k retired deletes, about 1–2k dirty deletes: about 23–25k rows written in all, plus the migration's 9.3k, so about 33k over the rebuild. That is a third of one day's 100k cap; it can run in one day, and the build should not run alongside another bulk write.
 - Neurons: sections embed each block's text once, with crumbs written once per section instead of once per block: about 0.3M tokens, about 550 neurons, once (today's per-block documents are about 370k tokens, ~680 neurons). Well inside `DAILY_EMBED_CHUNKS`.
 - Vectorize: about 9,253 deletes and about 3k upserts, spread over the drain. Stored dimensions only fall.
+
+*Corrected (2026-12-18): the figures above undercount rows written about threefold.* D1 bills each index entry as a row written. Measured on the test pool's D1 (`rows_written`):
+
+- **Migration 0009: 5 rows a stored block**, not 1: the retired copy writes 3 (the row, its primary-key index and the `graph_id` index), and each of the two new indexes on `semantic_blocks` writes 1. `semantic-migration.test.ts` pins both. For the 10,580 blocks stored on 2026-12-18 that is about 53k rows in the one deploy.
+- **Drain: about 4 rows a block** (2 for the retired delete, 2 for the `section_vector_id` update with its index), 4 a section and about 4 a page, measured by a review probe and not yet pinned by a test: about 42k + 6.5k + 1.6k ≈ 50k for 1,629 sections on 401 pages.
+- **Total about 103k, over one day's 100k cap** if the migration and the drain bill to the same UTC day, before any normal traffic. Going over stops sign-ins and graph tokens until 00:00 UTC.
+
+The drain cannot start until the full listing ends (about 106 runs, 1 h 45 min, which writes only dirty rows). So a deploy between about 22:20 and 23:50 UTC puts the migration on one day and the drain on the next, about half the cap each. Rollout step 3 (section 9) says so. Making the split not depend on the clock (a daily cap on drained pages, or a cheaper retired table) is open.
+
+Neurons, with the count above: 1.30M characters is about 325k tokens, about 600 neurons for the whole rebuild, as estimated.
 
 ### 5.5 CPU
 
@@ -295,7 +317,7 @@ Everything runs in the real connector test pool (vitest with `@cloudflare/vitest
 
 1. **Step 0 (before any code):** run the read-only measurement (5.1) and record sections, the largest page and the split share. Apply the stop line. *As built:* step 0 could not run in the build environment (no D1 credentials), so the build went ahead with the stop line unchecked. The owner runs `node scripts/measure-sections.mjs` before merge; a total over 6,500 sends the spec back for a decision.
 2. Build stage by stage (sections, migration and store, indexer, search mapping, contract text), each test-first.
-3. Merge deploys (`deploy` workflow), which applies migration 0009 and starts the rebuild.
+3. Merge deploys (`deploy` workflow), which applies migration 0009 and starts the rebuild. **Merge so the deploy runs between about 22:20 and 23:50 UTC** (5.4): the migration's about 53k rows written then bill to one day and the drain's about 50k to the next.
 4. Watch `semantic_index_status`: `building` with `pending-pages` falling, `index.stored-vectors` falling, `index.vectors` (Vectorize's own count) following it, then `ready`. Check the usage workflow's D1 and neuron figures for that day against 5.4.
 5. On the live graph, compare a handful of the owner's own questions before and after (recorded before the deploy, read-only), with attention to narrative pages (risk 7.2).
 6. The PR names the commit its checks ran on and repeats what `scripts/check.sh` skipped.
