@@ -23,6 +23,14 @@ export const PENDING_PAGES_SHOWN = 100;
 export const ORPHAN_BATCH = 500;
 /** Nearest neighbours fetched per query (Vectorize allows 100 without values or metadata). */
 export const SEMANTIC_TOP_K = 50;
+/**
+ * Members one search re-ranks: the blocks of its nearest sections, whole sections in vector order, are
+ * embedded in one call (each as its block document) and ranked by their own similarity, up to this many
+ * blocks and MEMBER_EMBED_CHARS characters (about 5,000 tokens, under 10 neurons). Sections past it keep
+ * one hit, `pickMember`'s, at the section's similarity.
+ */
+export const MEMBER_EMBEDS_PER_SEARCH = 50;
+export const MEMBER_EMBED_CHARS = 20_000;
 /** suggest_links' `related: true`: pages returned, characters of the draft embedded, and vectors queried. */
 export const RELATED_LIMIT = 5;
 export const RELATED_TEXT_CHARS = 2_000;

@@ -7,8 +7,11 @@ import { createConnector } from "../src/index";
 import { mcpHandler } from "../src/mcp";
 import { ConfigError } from "../src/config";
 import {
+  DAILY_EMBED_CHUNKS,
   DEFAULT_HALF_LIFE_DAYS,
   DIMENSIONS,
+  MEMBER_EMBEDS_PER_SEARCH,
+  MEMBER_EMBED_CHARS,
   PAGES_PER_RUN,
   REFERENCE_COUNT_CAP,
   SIGNALS_LIMIT,
@@ -36,6 +39,7 @@ import {
   wordCount,
 } from "../src/semantic/ranking";
 import { reciprocalRankFusion } from "../src/semantic/rrf";
+import { DOCUMENT_CHARS } from "../src/semantic/sections";
 import { SemanticStore, type StoredBlock } from "../src/semantic/store";
 import { type OpenApiSpec, SEMANTIC_TOOLS, graphOperations } from "../src/tools/spec.mjs";
 import {
@@ -148,7 +152,8 @@ function logged(): string[] {
 /**
  * A block alone on a new page titled `pageTitle` (with `pageId`'s tags and signals), so it is a section
  * of its own, and `crafted` answers that section's text with a vector at exactly `cos` to the query's
- * axis 0 (a given vector as it is; null: orthogonal, never found by meaning). The index embeds sections, so blocks sharing a page
+ * axis 0 (a given vector as it is; null: orthogonal, never found by meaning), and the block's document, which
+ * search embeds to re-rank a section's members, with the same vector. The index embeds sections, so blocks sharing a page
  * would share one vector.
  */
 function craftedBlock(
@@ -163,7 +168,10 @@ function craftedBlock(
   const own = work.addPage(pageTitle, [...(page?.tags ?? [])]);
   if (page?.signals) work.setSignals(own, page.signals);
   const [section] = sectionTexts(pageTitle, [{ uuid: "x", breadcrumb: [], text }]);
-  crafted.vectors.set(section, cos === null ? axis(2) : Array.isArray(cos) ? cos : unitAt(cos));
+  const vector = cos === null ? axis(2) : Array.isArray(cos) ? cos : unitAt(cos);
+  crafted.vectors.set(section, vector);
+  // Search re-ranks a section's members by their block documents: the same vector, as the block is alone.
+  crafted.vectors.set(documentText({ pageTitle, breadcrumb: [], text }), vector);
   return work.addBlock(own, text, opts);
 }
 
@@ -834,11 +842,12 @@ describe("tools", () => {
     expect(byUuid.get(page)).toMatchObject({ resource: "pages", text: "Car", "found-by": ["keyword"] });
     expect(byUuid.get(other)).toMatchObject({ page: "Recipes", text: "Car-free Sunday lunch" });
     expect((byUuid.get(other) as { "found-by": string[] })["found-by"]).toContain("keyword");
-    // The WOF and tyres blocks are one section (the Car page's): neither holds the word "car", so the
-    // hit is the longer member, and the WOF block is not a separate hit.
+    // The WOF and tyres blocks are one section (the Car page's); search re-ranks its members, so each
+    // is a hit of its own, found by meaning.
     expect(byUuid.get(tyres)).toMatchObject({ page: "Car", breadcrumb: [], text: "Rotate the tyres at the mechanic" });
     expect((byUuid.get(tyres) as { "found-by": string[] })["found-by"]).toContain("semantic");
-    expect(byUuid.has(wof)).toBe(false);
+    expect(byUuid.get(wof)).toMatchObject({ page: "Car", breadcrumb: [], text: "Book the WOF before March" });
+    expect((byUuid.get(wof) as { "found-by": string[] })["found-by"]).toContain("semantic");
     for (let i = 1; i < body.results.length; i++) expect(body.results[i - 1].score).toBeGreaterThanOrEqual(body.results[i].score);
     expect(home.searchRequests).toHaveLength(0);
     expect(work.searchRequests[0].searchParams.get("types")).toBe("blocks,pages");
@@ -982,7 +991,7 @@ describe("similarity and ranks", () => {
     expect(hit(body, meaning)).toMatchObject({ similarity: 0.7, "semantic-rank": 1, "keyword-rank": null, "found-by": ["semantic"] });
   });
 
-  it("an indexed keyword hit outside the semantic top 50 has null similarity, from one Vectorize query", async () => {
+  it("an indexed keyword hit outside the semantic top 50 has null similarity, from one Vectorize query and no embedding of its block", async () => {
     const filler = work.addPage("Filler");
     for (let i = 0; i < 51; i++) block("Filler", filler, `filler line ${i}`, 0.9);
     const target = block("Accounts", work.addPage("Accounts"), "Northwind invoice", 0.1);
@@ -994,7 +1003,10 @@ describe("similarity and ranks", () => {
     const body = await search();
     expect(hit(body, target)).toMatchObject({ similarity: null, "semantic-rank": null, "keyword-rank": 1, "found-by": ["keyword"] });
     expect(index.queries).toBe(1);
-    expect(crafted.calls).toEqual([[Q]]);
+    // The query, then the 50 nearest sections' blocks (re-ranked); the target's block is not among them.
+    expect(crafted.calls.map((c) => c.length)).toEqual([1, 50]);
+    expect(crafted.calls[0]).toEqual([Q]);
+    expect(crafted.calls[1]).not.toContain("Accounts > Northwind invoice");
     expect(work.searchRequests).toHaveLength(1);
   });
 
@@ -2036,7 +2048,7 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
     expect(work.signalsRequests).toHaveLength(2);
   });
 
-  it("costs one embedding, one Vectorize query, the same searches and D1 statements, and one signals request", async () => {
+  it("costs two embedding calls (the query, then the hit sections' blocks), one Vectorize query, the same searches and D1 statements, and one signals request", async () => {
     const page = work.addPage("Stock");
     block("Stock", page, "Pallet count for aisle four", 0.9, { ageDays: 10 });
     work.addPage("Northwind warehouse");
@@ -2070,7 +2082,7 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
     const memory = await measure({
       rank: "memory", half_life_days: 30, demote_tags: ["x"], demote_property: { property: "user.property/x", values: ["y"] },
     });
-    expect(relevance).toMatchObject({ embeddings: 1, queries: 1, signals: 0 });
+    expect(relevance).toMatchObject({ embeddings: 2, queries: 1, signals: 0 });
     expect(relevance.searches).toHaveLength(1);
     expect(memory).toEqual({ ...relevance, signals: 1 });
     expect(relevance.statements.filter((sql) => sql.includes("semantic_"))).toHaveLength(3);
@@ -2436,7 +2448,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
    * Block rows as the per-block indexer left them before migration 0009 (stored by the real store),
    * their vectors in the fake index under block ids, then migration 0009's copy and reset for that graph.
    */
-  async function seed0008Era(graphId: string, pages: { title: string; texts: string[] }[]): Promise<{ uuid: string; vectorId: string; pageId: string }[]> {
+  async function seed0008Era(graphId: string, pages: { title: string; texts: string[]; tags?: string[] }[]): Promise<{ uuid: string; vectorId: string; pageId: string }[]> {
     const store = semanticStore();
     await store.lease(graphId, 0, 0);
     const fake = graphId === WORK_ID ? work : home;
@@ -2445,8 +2457,9 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
     for (const p of pages) {
       const pageId = fake.addPage(p.title);
       for (const text of p.texts) {
-        const uuid = fake.addBlock(pageId, text);
-        const doc = await toDocument(graphId, { uuid, pageId, pageTitle: p.title, breadcrumb: [], text, tags: [] });
+        const tags = p.tags ?? [];
+        const uuid = fake.addBlock(pageId, text, { tags });
+        const doc = await toDocument(graphId, { uuid, pageId, pageTitle: p.title, breadcrumb: [], text, tags });
         docs.push(doc);
         out.push({ uuid, vectorId: doc.vectorId, pageId });
         await index.upsert([{ id: doc.vectorId, values: fakeEmbed(doc.document), namespace: graphId }]);
@@ -2830,6 +2843,38 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
     });
 
+    it("a spent budget does not stop a step that embeds nothing: a page emptied, and a page that only lost its last chunk", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = new Date(today).toISOString().slice(0, 10);
+      const emptied = work.addPage("zz Emptied");
+      const only = work.addBlock(emptied, longText(0));
+      const shrunk = work.addPage("zz Shrunk");
+      work.addBlock(shrunk, longText(1));
+      const last = work.addBlock(shrunk, longText(2));
+      for (let i = 0; i < 5 && (await semanticStore().state(WORK_ID))?.status !== "ready"; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      expect((await sectionRows()).map((x) => [x.page_uuid, x.ordinal]).sort()).toEqual([[emptied, 0], [shrunk, 0], [shrunk, 1]].sort());
+      const kept = (await sectionRows()).find((x) => x.page_uuid === shrunk && x.ordinal === 0)!;
+      // Over the cap (two graphs' steps can each pass the check before the other commits).
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, embeds_today = ? WHERE graph_id = ?")
+        .bind(day, DAILY_EMBED_CHUNKS + 1, WORK_ID)
+        .run();
+      work.remove(only);
+      work.remove(last);
+      embedder.calls = [];
+      await expireLeases();
+      await runAt(today);
+      expect(embedder.calls).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await dirtyRows()).toEqual([]);
+      expect(await sectionRows()).toEqual([kept]);
+      expect([...index.vectors.keys()]).toEqual([kept.vector_id]);
+      expect(await semanticStore().embedsToday(day)).toBe(DAILY_EMBED_CHUNKS + 1);
+      await expectExactVectors();
+    });
+
     it("a graph held full, or by the budget, is not rewritten by each run's feed page while nothing changes", async () => {
       const page = work.addPage("zz Work");
       for (let i = 0; i < 3; i++) work.addBlock(page, longText(i));
@@ -2945,9 +2990,10 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       const uuids = body.results.map((r: { uuid: string }) => r.uuid);
       expect(uuids[0]).toBe(seeded[20].uuid); // through its retired id
       expect(new Set(uuids).size).toBe(uuids.length);
-      // Page 0's section, picked by its words (the title search for the phrase finds only block 10).
+      // Page 0's section, re-ranked (the title search for the phrase finds only block 10): block 0 is a
+      // hit; the other member shares no word with the query (similarity 0), so it is left out.
       expect(body.results.find((r: { uuid: string }) => r.uuid === seeded[0].uuid)?.similarity).not.toBeNull();
-      expect(uuids).not.toContain(seeded[1].uuid); // the other member of page 0's section
+      expect(uuids).not.toContain(seeded[1].uuid);
 
       // A split write (possible only if the page step's two writes were split): block 0 is both
       // retired and in a live section. It is returned once, through the section.
@@ -2956,9 +3002,13 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q, limit: 50 })).text);
       const zero = body.results.filter((r: { uuid: string }) => r.uuid === seeded[0].uuid);
       expect(zero).toHaveLength(1);
-      const section0 = (await sectionRows()).find((s) => s.page_uuid === seeded[0].pageId)!;
-      const viaSection = (await index.query(fakeEmbed(q), { topK: 50, namespace: WORK_ID })).matches.find((m) => m.id === section0.vector_id)!;
-      expect(zero[0].similarity).toBe(Number(viaSection.score.toFixed(3)));
+      // Through the section: at its own block document's similarity (the section is re-ranked), not the
+      // retired vector's, which resolves nothing while the block is in a section.
+      const viaRetired = (await index.query(fakeEmbed(q), { topK: 50, namespace: WORK_ID })).matches.find((m) => m.id === seeded[0].vectorId)!;
+      const qv = fakeEmbed(q);
+      const own = fakeEmbed(documentText({ pageTitle: "zz Era 00", breadcrumb: [], text: "zz era block 0 pricing" })).reduce((n, x, i) => n + x * qv[i], 0);
+      expect(viaRetired.score.toFixed(3)).not.toBe(own.toFixed(3));
+      expect(zero[0].similarity).toBe(Number(own.toFixed(3)));
       await env.DB.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id = ?").bind(seeded[0].vectorId).run();
       await index.deleteByIds([seeded[0].vectorId]);
 
@@ -2973,6 +3023,44 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(state?.vectors).toBe((await sectionRows()).length);
       expect(index.vectors.size).toBe(11);
       await expectExactVectors();
+    });
+    it("with a tag, a retired block id is a hit only while its block carries the tag, as a section member is", async () => {
+      const [plain, tagged] = await seed0008Era(WORK_ID, [
+        { title: "zz Era Plain", texts: ["zz quarterly pricing review"] },
+        { title: "zz Era Ops", texts: ["zz quarterly pricing runbook"], tags: ["ops"] },
+      ]);
+      const q = "quarterly pricing";
+      const all = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const semantic = (body: { results: { uuid: string; "found-by": string[] }[] }) =>
+        body.results.filter((r) => r["found-by"].includes("semantic")).map((r) => r.uuid).sort();
+      expect(semantic(all)).toEqual([plain.uuid, tagged.uuid].sort());
+      const filtered = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q, tag: "ops" })).text);
+      expect(filtered.results.map((r: { uuid: string }) => r.uuid)).toEqual([tagged.uuid]);
+      expect(semantic(filtered)).toEqual([tagged.uuid]);
+    });
+
+    it("a block found twice by the semantic leg (Vectorize answering an id twice) is one hit, at its best similarity", async () => {
+      const page = work.addPage("zz Atlas");
+      const hiring = work.addBlock(page, "zz Interviewing two backend engineers");
+      const retired = await seed0008Era(WORK_ID, [{ title: "zz Era Hiring", texts: ["zz hiring backend engineers"] }]);
+      await drain();
+      const query = index.query.bind(index);
+      index.query = async (vector: number[], opts: { topK: number; namespace: string }) => {
+        const answer = await query(vector, opts);
+        // Each id answered twice, the copy just below the original, so a kept copy would push every later hit down a rank.
+        return { ...answer, matches: answer.matches.flatMap((m) => [m, { ...m, score: m.score - 1e-9 }]) };
+      };
+      const q = "hiring backend engineers";
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const uuids = body.results.map((r: { uuid: string }) => r.uuid);
+      expect(uuids).toContain(hiring);
+      expect(uuids).toContain(retired[0].uuid);
+      expect(new Set(uuids).size).toBe(uuids.length);
+      index.query = query;
+      const once = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const view = (b: { results: { uuid: string; similarity: number | null; "semantic-rank": number | null }[] }) =>
+        b.results.map((r) => [r.uuid, r.similarity, r["semantic-rank"]]);
+      expect(view(body)).toEqual(view(once));
     });
   });
 
@@ -3103,6 +3191,97 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(filtered.results[0]["found-by"].sort()).toEqual(["keyword", "semantic"]);
       const noKeyword = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "pricing decision", tag: "ops" })).text);
       expect(noKeyword.results.map((r: { uuid: string }) => r.uuid)).toEqual([tagged]);
+    });
+
+    it("semantic_search ranks a section's members by their own similarity, as a block index would; a member sharing nothing with the query is left out", async () => {
+      const atlas = work.addPage("zz Atlas");
+      const outage = work.addBlock(atlas, "zz Postmortem: the outage on Tuesday was a bad config deploy");
+      const hiring = work.addBlock(atlas, "zz Interviewing two backend engineers");
+      const recruit = work.addBlock(atlas, "zz Recruit a contractor");
+      await drain();
+      expect(new Set([await sectionOf(outage), await sectionOf(hiring), await sectionOf(recruit)]).size).toBe(1);
+      embedder.calls = [];
+      const q = "Are we hiring?";
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      // Each member is a hit at the cosine of its own block document, nearest first.
+      const cos = (text: string) => {
+        const a = fakeEmbed(q);
+        const b = fakeEmbed(documentText({ pageTitle: "zz Atlas", breadcrumb: [], text }));
+        return a.reduce((sum, x, i) => sum + x * b[i], 0);
+      };
+      const expected = [
+        { uuid: hiring, similarity: cos("zz Interviewing two backend engineers") },
+        { uuid: recruit, similarity: cos("zz Recruit a contractor") },
+      ].sort((x, y) => y.similarity - x.similarity);
+      expect(expected.every((e) => e.similarity > 0)).toBe(true);
+      expect(body.results.map((r: { uuid: string; similarity: number; "semantic-rank": number }) => [r.uuid, r.similarity, r["semantic-rank"]])).toEqual(
+        expected.map((e, i) => [e.uuid, Number(e.similarity.toFixed(3)), i + 1]),
+      );
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).not.toContain(outage);
+      // One embedding of the query, then one call for the section's block documents.
+      expect(embedder.calls.map((c) => [...c].sort())).toEqual([
+        [q],
+        ["zz Atlas > zz Interviewing two backend engineers", "zz Atlas > zz Postmortem: the outage on Tuesday was a bad config deploy", "zz Atlas > zz Recruit a contractor"],
+      ]);
+    });
+
+    it("semantic_search re-ranks at most MEMBER_EMBEDS_PER_SEARCH blocks and MEMBER_EMBED_CHARS characters, whole sections in vector order; a section past either keeps one hit, its pick, at the section's similarity", async () => {
+      // Sections of three blocks: the 17th would take the re-rank to 51 blocks.
+      const groups = Math.floor(MEMBER_EMBEDS_PER_SEARCH / 3) + 1;
+      const fit = (groups - 1) * 3;
+      for (let i = 0; i < groups; i++) {
+        const page = work.addPage(`zz Recruiting ${i}`);
+        work.addBlock(page, `zz recruit note ${i} first`);
+        work.addBlock(page, `zz recruit note ${i} second longer`);
+        work.addBlock(page, `zz recruit note ${i} third`);
+      }
+      await drain();
+      expect(await sectionRows()).toHaveLength(groups);
+      embedder.calls = [];
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?", limit: 50 })).text);
+      const semantic = body.results.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic"));
+      // 16 sections re-ranked (48 blocks), the 17th one hit: its longest member, by pickMember.
+      expect(semantic).toHaveLength(fit + 1);
+      expect(embedder.calls.map((c) => c.length)).toEqual([1, fit]);
+      const embedded = new Set(embedder.calls[1]);
+      const past = semantic.filter((r: { page: string; text: string }) => !embedded.has(`${r.page} > ${r.text}`));
+      expect(past).toHaveLength(1);
+      expect(past[0].text).toMatch(/^zz recruit note \d+ second longer$/);
+    });
+
+    it("semantic_search stops the re-rank at MEMBER_EMBED_CHARS characters before the block limit, at the first section that does not fit; the sections past it keep a hit each", async () => {
+      // Long blocks near the query (one 1,500-character document each), then a short block further away.
+      const pages = Math.ceil(MEMBER_EMBED_CHARS / DOCUMENT_CHARS) + 1;
+      for (let i = 0; i < pages; i++) work.addBlock(work.addPage(`zz Long ${i}`), `zz hiring ${i} ${"recruit ".repeat(250)}`.trim());
+      const short = work.addBlock(work.addPage("zz Short"), `zz hiring ${"lorem ".repeat(20)}`.trim());
+      await drain();
+      embedder.calls = [];
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?", limit: 50 })).text);
+      const sent = embedder.calls.slice(1).flat();
+      expect(embedder.calls).toHaveLength(2);
+      expect(sent.reduce((n, t) => n + t.length, 0)).toBeLessThanOrEqual(MEMBER_EMBED_CHARS);
+      expect(sent).toHaveLength(Math.floor(MEMBER_EMBED_CHARS / DOCUMENT_CHARS));
+      expect(sent.every((t) => t.startsWith("zz Long "))).toBe(true);
+      // The short block would fit the characters left, but it comes after a section that did not.
+      const semantic = body.results.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic"));
+      expect(semantic).toHaveLength(pages + 1);
+      expect(semantic.at(-1).uuid).toBe(short);
+    });
+
+    it("semantic_search fails the call, naming the member ranking, when the member embedding fails", async () => {
+      const atlas = work.addPage("zz Atlas");
+      work.addBlock(atlas, "zz Postmortem: the outage on Tuesday was a bad config deploy");
+      work.addBlock(atlas, "zz Interviewing two backend engineers");
+      await drain();
+      const embed = embedder.embed.bind(embedder);
+      let calls = 0;
+      embedder.embed = async (texts: string[]) => {
+        calls += 1;
+        if (calls === 2) throw new Error("model down");
+        return embed(texts);
+      };
+      const failed = await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?" });
+      expect(failed).toEqual({ isError: true, text: "section member ranking failed: model down" });
     });
 
     it.each([

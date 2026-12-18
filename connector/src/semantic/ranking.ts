@@ -103,6 +103,19 @@ function sharedWords(words: ReadonlySet<string>, text: string): number {
   return contentWords(text).filter((w) => words.has(w)).length;
 }
 
+/** Cosine similarity of two vectors (0 when either is all zeros). */
+export function cosine(a: readonly number[], b: readonly number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return na === 0 || nb === 0 ? 0 : dot / Math.sqrt(na * nb);
+}
+
 /**
  * The one block a section hit stands for (spec 2026-12-03 section 3.5). With `tag` (lowercased, as
  * stored tags are), only members carrying it can be picked, and a section with none gives undefined.

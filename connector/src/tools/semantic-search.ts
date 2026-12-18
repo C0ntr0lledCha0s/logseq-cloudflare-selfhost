@@ -6,6 +6,8 @@ import {
   EMBEDDING_MODEL,
   KEYWORD_LIMIT,
   KEYWORD_TERM_LIMIT,
+  MEMBER_EMBEDS_PER_SEARCH,
+  MEMBER_EMBED_CHARS,
   RANKED_QUERY_WORDS,
   RELATED_LIMIT,
   RELATED_TEXT_CHARS,
@@ -13,6 +15,7 @@ import {
   SIGNALS_LIMIT,
   type SemanticBindings,
 } from "../semantic/config";
+import { documentText } from "../semantic/document";
 import { BindingError } from "../semantic/indexer";
 import {
   type KeywordResult,
@@ -20,6 +23,7 @@ import {
   type RankingSignal,
   applyMemoryRanking,
   contentWords,
+  cosine,
   demoteShortBlocks,
   distinctiveTerms,
   mergeKeywordLists,
@@ -232,10 +236,20 @@ export async function semanticMatches(
   q: string,
   topK = SEMANTIC_TOP_K,
 ): Promise<SemanticMatch[]> {
+  return (await semanticQuery(bindings, graphId, q, topK)).matches;
+}
+
+/** `semanticMatches` with the query's vector, which `vectorHits` compares tied members against. */
+async function semanticQuery(
+  bindings: SemanticBindings,
+  graphId: string,
+  q: string,
+  topK = SEMANTIC_TOP_K,
+): Promise<{ vector: number[]; matches: SemanticMatch[] }> {
   try {
     const [vector] = await bindings.embedder.embed([q]);
     const { matches } = await bindings.index.query(vector, { topK, namespace: graphId });
-    return matches.map((m) => ({ id: m.id, similarity: m.score }));
+    return { vector, matches: matches.map((m) => ({ id: m.id, similarity: m.score })) };
   } catch (error) {
     throw new BindingError("semantic query", error);
   }
@@ -256,8 +270,8 @@ export async function hybridSearch(deps: HybridSearchDeps, args: HybridSearchArg
   const cutoff = args.updated_after === undefined ? undefined : parseUpdatedAfter(args.updated_after);
   const memory = args.rank === "memory";
   const graph = await resolveGraph(deps.access, args.graph, false);
-  const [vectorMatches, keyword] = await Promise.all([
-    semanticMatches(deps.bindings, graph.graphId, args.q),
+  const [{ vector: queryVector, matches: vectorMatches }, keyword] = await Promise.all([
+    semanticQuery(deps.bindings, graph.graphId, args.q),
     keywordResults(deps.access, args.graph, graph.graphId, graph.pat, args.q),
   ]);
   const [blocks, state, counts] = await Promise.all([
@@ -268,7 +282,7 @@ export async function hybridSearch(deps: HybridSearchDeps, args: HybridSearchArg
   const byUuid = new Map(blocks.map((b) => [b.uuid, b]));
   const tag = args.tag?.toLowerCase();
   const allowed = (uuid: string) => tag === undefined || (byUuid.get(uuid)?.tags.includes(tag) ?? false);
-  const pickedHits = vectorHits(blocks, vectorMatches, args.q, tag);
+  const pickedHits = await vectorHits(deps.bindings, queryVector, blocks, vectorMatches, args.q, tag);
   // Memory mode or updated_after: one signals request for the candidates that survived the deleted-row filter, semantic first.
   let signals = new Map<string, RankingSignal>();
   if (memory || cutoff !== undefined) {
@@ -351,29 +365,72 @@ export async function hybridSearch(deps: HybridSearchDeps, args: HybridSearchArg
 }
 
 /**
- * The semantic leg's hits, in vector order (spec 2026-12-03 section 3.5). A section id maps to the one
- * member `pickMember` chooses (with `tag`, a member carrying it, else the section is dropped); a retired
- * block id to its own row while it carries that tag. An id with no row is dropped: a vector whose rows
- * are gone was deleted moments ago (Vectorize mutations are asynchronous). A uuid picked twice keeps
- * its best semantic rank.
+ * The semantic leg's hits, nearest first (spec 2026-12-03 section 3.5). The members of the nearest
+ * sections (with `tag`, only members carrying it), whole sections in vector order up to
+ * MEMBER_EMBEDS_PER_SEARCH blocks and MEMBER_EMBED_CHARS characters, are embedded in one call, each
+ * as its block document, and each is a hit at its own similarity to `queryVector`: the order a block
+ * index would give, so two blocks of one page (a stale and a current price) are both candidates; a
+ * member at similarity 0 or below shares nothing with the query (a sibling matched) and is left out. A
+ * section past the limit, and every section after it, is one hit, the member `pickMember` chooses, at
+ * the section's similarity; a
+ * retired block id is its own row at its own similarity while it carries the tag. An id with no row is
+ * dropped: a vector whose rows are gone was deleted moments ago (Vectorize mutations are
+ * asynchronous). A uuid found twice keeps its best similarity.
  */
-function vectorHits(blocks: StoredBlock[], matches: SemanticMatch[], q: string, tag: string | undefined): { uuid: string; similarity: number }[] {
+async function vectorHits(
+  bindings: SemanticBindings,
+  queryVector: number[],
+  blocks: StoredBlock[],
+  matches: SemanticMatch[],
+  q: string,
+  tag: string | undefined,
+): Promise<{ uuid: string; similarity: number }[]> {
   const bySection = new Map<string, StoredBlock[]>();
   const retired = new Map<string, StoredBlock>();
   for (const b of blocks) {
     if (b.sectionVectorId !== null) bySection.set(b.sectionVectorId, [...(bySection.get(b.sectionVectorId) ?? []), b]);
     if (b.retired) retired.set(b.vectorId, b);
   }
-  const seen = new Set<string>();
-  const hits: { uuid: string; similarity: number }[] = [];
+  const carries = (b: StoredBlock) => tag === undefined || b.tags.includes(tag);
+  const found: { uuid: string; similarity: number }[] = [];
+  const expanded: { block: StoredBlock; document: string }[] = [];
+  let chars = 0;
+  let open = true;
   for (const { id, similarity } of matches) {
     const members = bySection.get(id);
-    const row = members ? pickMember(q, members, tag) : retired.get(id);
-    if (row === undefined || (tag !== undefined && !row.tags.includes(tag)) || seen.has(row.uuid)) continue;
-    seen.add(row.uuid);
-    hits.push({ uuid: row.uuid, similarity });
+    if (members === undefined) {
+      const row = retired.get(id);
+      if (row !== undefined && carries(row)) found.push({ uuid: row.uuid, similarity });
+      continue;
+    }
+    const tagged = members.filter(carries);
+    if (tagged.length === 0) continue;
+    const documents = tagged.map((block) => ({ block, document: documentText(block) }));
+    const size = documents.reduce((n, d) => n + d.document.length, 0);
+    open &&= expanded.length + documents.length <= MEMBER_EMBEDS_PER_SEARCH && chars + size <= MEMBER_EMBED_CHARS;
+    if (open) {
+      expanded.push(...documents);
+      chars += size;
+      continue;
+    }
+    const pick = pickMember(q, tagged, tag);
+    if (pick !== undefined) found.push({ uuid: pick.uuid, similarity });
   }
-  return hits;
+  if (expanded.length > 0) {
+    let vectors: number[][];
+    try {
+      vectors = await bindings.embedder.embed(expanded.map((e) => e.document));
+    } catch (error) {
+      throw new BindingError("section member ranking", error);
+    }
+    expanded.forEach((e, i) => {
+      const similarity = cosine(queryVector, vectors[i]);
+      if (similarity > 0) found.push({ uuid: e.block.uuid, similarity });
+    });
+  }
+  found.sort((a, b) => b.similarity - a.similarity);
+  const seen = new Set<string>();
+  return found.filter((h) => !seen.has(h.uuid) && seen.add(h.uuid));
 }
 
 /** A memory-mode hit's factors as reported: relevance at 5 dp, the factors at 3 dp, and the raw signal. */
