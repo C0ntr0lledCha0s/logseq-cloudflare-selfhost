@@ -40,6 +40,18 @@ Files: `connector/migrations/0009_agent_mentions.sql`, `src/mentions/fire.ts` (n
    - `get_mention` gains `state`, `fired-at` and `session-url` (1 more D1 row read).
 3. Implement, gate, commit `feat(connector): fire a Claude Code routine once per mention`.
 
+## Stage 3b: the agent tag trigger (revised 2026-12-18)
+
+The trigger became the agent tag (spec §1.1). Files: migration 0009 (unreleased, edited in place), `src/graphs.ts`, `src/mentions/fire.ts`, `src/tools/mentions.ts`, `src/tools/spec.mjs`, `src/wizard/routes.ts` and `views.ts`, `tools-manifest.json`, README §11.8 and §11.13, and their tests.
+
+1. Tests first:
+   - `get_mention`: a comment tagged `#Claude` is kind `comment` with `after` setting `claude-status` answered; a non-comment block tagged `#claude` (case ignored) is kind `tagged`, replying under itself; a tagged Comment outside a thread is `tagged` with a note; an answered block has a note; with the tag set to `ask`, a `#ask` comment asks and a `#Claude` one is refused; an untagged block, an untagged comment and a task assigned to someone else are each refused as not a mention, naming the block, after one read; `agent-tag` in every answer; a task's `after` is Status Done.
+   - `GraphStore`: `mentionTag` defaults to `Claude`, updates alone, comes back from `resolve`'s one row; the CHECK refuses a blank, NULL or 65-character name.
+   - `deliverMentions` and the wizard's fire form accept `tagged`; the refusal names the three kinds.
+   - Wizard: the box shows the tag field (default `Claude`), saves a trimmed name with the switch, keeps it when only the switch is posted, and refuses an empty name, `#Claude`, a name with a space, `[[Claude]]`, a comma or 65 characters, naming the field.
+2. See them fail, implement, gate, commit.
+3. Docs: spec and plan, README §11.8 and §11.13 (create the tag with `claude-status` once, the routine prompt, the hand test's new checks), `connector_help`, the description and first line, the manifest.
+
 ## Docs
 
 README: §11.8 (`get_mention`), a new §11.13 *Claude mentions* (secrets, routine and its prompt, the switch, the stage 1 hand test, what stage 4 adds), and the secrets list in §11.4. `connector_help` gets the reply paragraph. The Logseq skill note goes in the final report for the PR body.
