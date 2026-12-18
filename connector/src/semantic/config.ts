@@ -9,6 +9,8 @@ export const PAGE_SIZE = 50;
 export const PAGES_PER_RUN = 2;
 /** How long a run holds a graph. Shorter than the one-minute cron, so a finished run never blocks the next. */
 export const LEASE_MS = 50_000;
+/** Pending pages `sectionCounts` counts exactly; past it the count reads one more (shown as "more than 100"), so the read stops at 101 rows. */
+export const PENDING_PAGES_SHOWN = 100;
 /** Vectors of disconnected graphs deleted per run. */
 export const ORPHAN_BATCH = 500;
 /** Nearest neighbours fetched per query (Vectorize allows 100 without values or metadata). */

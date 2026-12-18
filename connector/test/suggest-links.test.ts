@@ -1159,6 +1159,7 @@ describe("suggest_links tool", () => {
       expiresAt: null,
       token: "logseq_pat_workToken123",
     });
+    await env.DB.exec("DELETE FROM semantic_sections; DELETE FROM semantic_retired_vectors; DELETE FROM semantic_dirty;");
     await env.DB.exec("DELETE FROM semantic_blocks");
     await env.DB.exec("DELETE FROM semantic_state");
     semanticOn = false;

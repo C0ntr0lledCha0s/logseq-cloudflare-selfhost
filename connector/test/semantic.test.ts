@@ -124,7 +124,7 @@ async function expectExactCounts(): Promise<void> {
 }
 
 beforeEach(async () => {
-  await env.DB.exec("DELETE FROM graphs; DELETE FROM semantic_blocks; DELETE FROM semantic_state;");
+  await env.DB.exec("DELETE FROM graphs; DELETE FROM semantic_sections; DELETE FROM semantic_retired_vectors; DELETE FROM semantic_dirty; DELETE FROM semantic_blocks; DELETE FROM semantic_state;");
   work = new FakeGraph(WORK_ID, WORK_TOKEN);
   home = new FakeGraph(HOME_ID, HOME_TOKEN);
   embedder = new FakeEmbedder();
