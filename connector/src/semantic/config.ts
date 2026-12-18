@@ -9,10 +9,33 @@ export const PAGE_SIZE = 50;
 export const PAGES_PER_RUN = 2;
 /** How long a run holds a graph. Shorter than the one-minute cron, so a finished run never blocks the next. */
 export const LEASE_MS = 50_000;
+/** Dirty pages one run's section step takes per graph: bounds its D1 reads (each page's rows and sections). */
+export const SECTION_PAGES_PER_RUN = 10;
+/** Chunks one run's section step embeds, in one Workers AI call; a page that would cross it waits for the next run, whole. */
+export const SECTION_EMBEDS_PER_RUN = 50;
+/**
+ * Chunks embedded per UTC day across all graphs (at most about 2,760 neurons of the 10k daily allowance).
+ * Search-time member embeddings (MEMBER_EMBEDS_PER_SEARCH) are not counted here: up to about 9 neurons a
+ * search, about 460 at 50 searches a day (spec 2026-12-03 section 5.3).
+ */
+export const DAILY_EMBED_CHUNKS = 4_000;
+/** Pages with more indexed blocks than this are refused rather than sectioned (shared with the section builder). */
+export { SECTION_PAGE_ROWS } from "./sections";
+/** Pending pages `sectionCounts` counts exactly; past it the count reads one more (shown as "more than 100"), so the read stops at 101 rows. */
+export const PENDING_PAGES_SHOWN = 100;
 /** Vectors of disconnected graphs deleted per run. */
 export const ORPHAN_BATCH = 500;
 /** Nearest neighbours fetched per query (Vectorize allows 100 without values or metadata). */
 export const SEMANTIC_TOP_K = 50;
+/**
+ * Members one search re-ranks: the blocks of its nearest sections, whole sections in vector order, are
+ * embedded in one call (each as its block document) and ranked by their own similarity, up to this many
+ * blocks and MEMBER_EMBED_CHARS characters (about 5,000 tokens, under 10 neurons). Sections past it keep
+ * one hit, `pickMember`'s, at the section's similarity. Every search pays this call, and the daily budget
+ * (DAILY_EMBED_CHUNKS) does not count it.
+ */
+export const MEMBER_EMBEDS_PER_SEARCH = 50;
+export const MEMBER_EMBED_CHARS = 20_000;
 /** suggest_links' `related: true`: pages returned, characters of the draft embedded, and vectors queried. */
 export const RELATED_LIMIT = 5;
 export const RELATED_TEXT_CHARS = 2_000;

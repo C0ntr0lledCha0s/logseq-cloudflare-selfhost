@@ -1159,6 +1159,7 @@ describe("suggest_links tool", () => {
       expiresAt: null,
       token: "logseq_pat_workToken123",
     });
+    await env.DB.exec("DELETE FROM semantic_sections; DELETE FROM semantic_retired_vectors; DELETE FROM semantic_dirty;");
     await env.DB.exec("DELETE FROM semantic_blocks");
     await env.DB.exec("DELETE FROM semantic_state");
     semanticOn = false;
@@ -1585,19 +1586,39 @@ describe("suggest_links tool", () => {
     const JOURNAL = "00000000-0000-4000-8000-0000000000aa";
     let hit = 0;
 
-    /** One indexed block on `page`, stored in D1 and in the fake index at similarity `cos` to any draft. */
-    async function indexed(page: string, cos: number, title = "x"): Promise<string> {
+    /**
+     * One indexed block on `page`, alone in its own section (each call a new section ordinal), stored by
+     * the real store in D1 and in the fake index at similarity `cos` to any draft. With `retired`, it is
+     * instead a block vector from before migration 0009, still recorded in semantic_retired_vectors.
+     */
+    async function indexed(page: string, cos: number, title = "x", retired = false): Promise<string> {
       hit += 1;
-      const vectorId = `v-${hit}`;
       const uuid = `00000000-0000-4000-9000-${hit.toString(16).padStart(12, "0")}`;
       const store = new SemanticStore(env.DB);
       // The indexer leases a graph, creating its state row, before it writes any block.
       if (!(await store.state(WORK_ID))) await store.lease(WORK_ID, 0, 0);
+      const blockId = `b-${hit}`;
       await store.commit({
-        upserts: [{ vectorId, uuid, pageId: page, pageTitle: title, breadcrumb: [], text: "t", tags: [], document: "t", hash: "h", private: false }],
+        upserts: [{ vectorId: blockId, uuid, pageId: page, pageTitle: title, breadcrumb: [], text: "t", tags: [], document: "t", hash: "h", private: false }],
         deleteVectorIds: [],
         state: initialState(WORK_ID),
       });
+      let vectorId = blockId;
+      if (retired) {
+        await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) VALUES (?, ?)").bind(blockId, WORK_ID).run();
+      } else {
+        vectorId = `s-${hit}`;
+        await store.commitSections({
+          graphId: WORK_ID,
+          pageUuid: page,
+          upserts: [{ vectorId, ordinal: hit, hash: "h", members: 1, words: 1 }],
+          deleteSectionIds: [],
+          members: [{ sectionVectorId: vectorId, uuids: [uuid] }],
+          deleteRetiredIds: [],
+          day: "2026-12-18",
+          embedded: 1,
+        });
+      }
       await vectors.upsert([{ id: vectorId, values: unitAt(cos), namespace: WORK_ID }]);
       return vectorId;
     }
@@ -1609,7 +1630,7 @@ describe("suggest_links tool", () => {
       semanticOn = true;
     });
 
-    it("costs exactly 1 embedding, 1 Vectorize query (topK 20, no values or metadata) and 1 blocksFor read", async () => {
+    it("costs exactly 1 embedding, 1 Vectorize query (topK 20, no values or metadata) and 1 sections read when no id is retired", async () => {
       await indexed(HOS, 0.9);
       await warm();
       const { body } = await suggestOk({ text: "A note about hiring.", related: true });
@@ -1617,7 +1638,7 @@ describe("suggest_links tool", () => {
       expect(vectors.queries).toBe(1);
       expect(vectors.options).toEqual([{ topK: RELATED_TOP_K, namespace: WORK_ID }]);
       expect(semanticReads()).toHaveLength(1);
-      expect(semanticReads()[0]).toContain("FROM semantic_blocks");
+      expect(semanticReads()[0]).toMatch(/^SELECT vector_id, page_uuid FROM semantic_sections/);
       expect(relatedOf(body)).toEqual([["Head of Sales", 0.9]]);
       expect(body.related[0]).toEqual({ page: { uuid: HOS, title: "Head of Sales" }, similarity: 0.9, reason: "related by meaning" });
     });
@@ -1662,6 +1683,101 @@ describe("suggest_links tool", () => {
         ["Head of Sales", 0.9],
         ["Māori Health", 0.7],
       ]);
+    });
+
+    // Plan 2026-12-18 stage 3: the same fixture as block vectors from before the switch (retired ids,
+    // as migration 0009 leaves them) and as sections gives the list recorded on the starting tree.
+    it.each([["block vectors from before the switch (retired)", true], ["sections", false]])(
+      "returns the same pages from %s as before the switch",
+      async (_label, retired) => {
+        for (const [page, cos] of [
+          [WI, 0.99], [JOURNAL, 0.98], [SECRET, 0.97], [HOS, 0.6], [HOS, 0.95], [MH, 0.94], [IST, 0.93], [OPS, 0.92], [OPS_INTEL, 0.91], [OI_PAGE, 0.5], [WF, 0.4],
+        ] as const) {
+          await indexed(page, cos, "x", retired);
+        }
+        await warm();
+        const { body } = await suggestOk({ text: "Notes on Workflow Intelligence.", related: true });
+        // Recorded on the starting tree (448fde2), where every vector was a block's.
+        expect(relatedOf(body)).toEqual([
+          ["Head of Sales", 0.95],
+          ["Māori Health", 0.94],
+          ["İstanbul Office", 0.93],
+          ["Operational Intelligence", 0.92],
+          ["Ops Intel", 0.91],
+        ]);
+      },
+    );
+
+    // A stale id is one whose rows were deleted after Vectorize answered: the feed step deletes a section's
+    // row with its members' (plan 2026-12-18 stage 4: related reads the section row, so a section is stale
+    // once that row is gone, whether or not member rows are left), and a retired id leaves its table.
+    it("drops a stale id: a section whose row is gone (with or without its member rows), and a block id no longer retired", async () => {
+      const section = await indexed(HOS, 0.9);
+      const block = await indexed(MH, 0.8, "x", true);
+      await indexed(IST, 0.7);
+      const orphan = await indexed(OPS, 0.85);
+      await env.DB.prepare("DELETE FROM semantic_blocks WHERE section_vector_id = ?").bind(section).run();
+      await env.DB.prepare("DELETE FROM semantic_sections WHERE vector_id IN (?, ?)").bind(section, orphan).run();
+      await env.DB.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id = ?").bind(block).run();
+      await warm();
+      const { body } = await suggestOk({ text: "A note about hiring.", related: true });
+      expect(relatedOf(body)).toEqual([["İstanbul Office", 0.7]]);
+    });
+
+    // Plan 2026-12-18 stage 4 (review focus 18): related reads semantic_sections by primary key, and
+    // blocksFor only for the ids it did not find there (retired block vectors, during the rebuild).
+    it.each([
+      ["the retired id nearer", 0.9, 0.8],
+      ["the section id nearer", 0.8, 0.9],
+    ])("a retired id and a section id on the same page give one page at the best similarity (%s)", async (_label, retiredCos, sectionCos) => {
+      await indexed(HOS, retiredCos, "x", true);
+      await indexed(HOS, sectionCos);
+      await indexed(MH, 0.7);
+      await warm();
+      const { body } = await suggestOk({ text: "A note about hiring.", related: true });
+      expect(relatedOf(body)).toEqual([
+        ["Head of Sales", Math.max(retiredCos, sectionCos)],
+        ["Māori Health", 0.7],
+      ]);
+      // The sections read, then blocksFor for the one id it did not find.
+      // The table each read selects from (blocksFor's subqueries name the sections and retired tables too).
+      const table = (sql: string) => (/^SELECT vector_id, page_uuid FROM semantic_sections\b/.test(sql) ? "sections" : /FROM semantic_blocks WHERE/.test(sql) ? "blocks" : sql);
+      expect(semanticReads().map(table)).toEqual(["sections", "blocks"]);
+    });
+
+    it("reads at most RELATED_TOP_K section rows, by primary key, however many sections are stored, and no block row when none is retired", async () => {
+      const pages = [HOS, MH, IST, OPS, OPS_INTEL, OI_PAGE, WF];
+      for (let i = 0; i < 200; i++) await indexed(pages[i % pages.length], 0.2 + (i % 50) / 100);
+      await warm();
+      const measured: { sql: string; read: number }[] = [];
+      const prepare = env.DB.prepare.bind(env.DB);
+      const spy = vi.spyOn(env.DB, "prepare").mockImplementation((sql: string) => {
+        const stmt = prepare(sql);
+        const bind = stmt.bind.bind(stmt);
+        stmt.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          const all = bound.all.bind(bound);
+          bound.all = (async () => {
+            const r = await all();
+            measured.push({ sql, read: r.meta.rows_read });
+            return r;
+          }) as typeof bound.all;
+          return bound;
+        };
+        return stmt;
+      });
+      try {
+        const { body } = await suggestOk({ text: "A note about hiring.", related: true });
+        expect(body.related).toHaveLength(RELATED_LIMIT);
+      } finally {
+        spy.mockRestore();
+      }
+      const semantic = measured.filter((m) => m.sql.includes("semantic_"));
+      expect(semantic).toHaveLength(1);
+      expect(semantic[0].sql).toContain("FROM semantic_sections");
+      // Measured: per id asked, its json_each value, the primary-key index entry and the section row (3 x 20),
+      // against 200 stored sections.
+      expect(semantic[0].read).toBe(3 * RELATED_TOP_K);
     });
 
     it("leaves out pages already linked, excluded, the page being written and ambiguous, so the next ones fill in", async () => {

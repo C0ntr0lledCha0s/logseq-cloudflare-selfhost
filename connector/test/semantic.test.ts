@@ -7,21 +7,28 @@ import { createConnector } from "../src/index";
 import { mcpHandler } from "../src/mcp";
 import { ConfigError } from "../src/config";
 import {
+  DAILY_EMBED_CHUNKS,
   DEFAULT_HALF_LIFE_DAYS,
   DIMENSIONS,
+  MEMBER_EMBEDS_PER_SEARCH,
+  MEMBER_EMBED_CHARS,
+  ORPHAN_BATCH,
   PAGES_PER_RUN,
   REFERENCE_COUNT_CAP,
   SIGNALS_LIMIT,
   KEYWORD_TERMS,
   KEYWORD_TERM_MATCHES,
   PAGE_SIZE,
+  PENDING_PAGES_SHOWN,
   RANKED_QUERY_WORDS,
+  SECTION_PAGE_ROWS,
+  SHORT_BLOCK_WEIGHT,
   type SemanticBindings,
   semanticBindings,
   workersAiEmbedder,
 } from "../src/semantic/config";
 import { documentText, parseFeedPage, toDocument, vectorId } from "../src/semantic/document";
-import { runIndexer } from "../src/semantic/indexer";
+import { DAILY_BUDGET_ERROR, runIndexer } from "../src/semantic/indexer";
 import {
   type MemoryOptions,
   type RankingSignal,
@@ -32,10 +39,13 @@ import {
   memoryFactors,
   mergeKeywordLists,
   phraseFirst,
+  pickMember,
   wordCount,
 } from "../src/semantic/ranking";
 import { reciprocalRankFusion } from "../src/semantic/rrf";
-import { SemanticStore } from "../src/semantic/store";
+import { DOCUMENT_CHARS } from "../src/semantic/sections";
+import { ORPHANED_ERROR, SemanticStore, type StoredBlock } from "../src/semantic/store";
+import { REFUSED_PAGE_FIX } from "../src/tools/semantic-search";
 import { type OpenApiSpec, SEMANTIC_TOOLS, graphOperations } from "../src/tools/spec.mjs";
 import {
   CraftedEmbedder,
@@ -47,6 +57,7 @@ import {
   fakeEmbed,
   fakeSync,
   nextUuid,
+  sectionTexts,
   unitAt,
 } from "./semantic-fakes";
 
@@ -124,7 +135,7 @@ async function expectExactCounts(): Promise<void> {
 }
 
 beforeEach(async () => {
-  await env.DB.exec("DELETE FROM graphs; DELETE FROM semantic_blocks; DELETE FROM semantic_state;");
+  await env.DB.exec("DELETE FROM graphs; DELETE FROM semantic_sections; DELETE FROM semantic_retired_vectors; DELETE FROM semantic_dirty; DELETE FROM semantic_blocks; DELETE FROM semantic_state;");
   work = new FakeGraph(WORK_ID, WORK_TOKEN);
   home = new FakeGraph(HOME_ID, HOME_TOKEN);
   embedder = new FakeEmbedder();
@@ -141,6 +152,37 @@ afterEach(() => {
 
 function logged(): string[] {
   return consoleSpies.flatMap((s) => s.mock.calls).map((args) => args.map(String).join(" "));
+}
+
+/**
+ * A block alone on a new page titled `pageTitle` (with `pageId`'s tags and signals), so it is a section
+ * of its own, and `crafted` answers that section's text with a vector at exactly `cos` to the query's
+ * axis 0 (a given vector as it is; null: orthogonal, never found by meaning), and the block's document, which
+ * search embeds to re-rank a section's members, with the same vector. The index embeds sections, so blocks sharing a page
+ * would share one vector.
+ */
+function craftedBlock(
+  crafted: CraftedEmbedder,
+  pageTitle: string,
+  pageId: string,
+  text: string,
+  cos: number | number[] | null,
+  opts: { signals?: FakeSignals; tags?: string[] } = {},
+): string {
+  const page = work.pages.get(pageId);
+  const own = work.addPage(pageTitle, [...(page?.tags ?? [])]);
+  if (page?.signals) work.setSignals(own, page.signals);
+  const [section] = sectionTexts(pageTitle, [{ uuid: "x", breadcrumb: [], text }]);
+  const vector = cos === null ? axis(2) : Array.isArray(cos) ? cos : unitAt(cos);
+  crafted.vectors.set(section, vector);
+  // Search re-ranks a section's members by their block documents: the same vector, as the block is alone.
+  crafted.vectors.set(documentText({ pageTitle, breadcrumb: [], text }), vector);
+  return work.addBlock(own, text, opts);
+}
+
+/** The page a fake block is on now. */
+function pageOf(uuid: string): string {
+  return work.blocks.get(uuid)!.pageId;
 }
 
 describe("documents", () => {
@@ -342,24 +384,37 @@ describe("indexer", () => {
     return Array.from({ length: blocks }, (_, i) => work.addBlock(page, `Note ${i}: deployed service ${i}`));
   }
 
+  /** The section texts of seedWork's page holding these of its blocks. */
+  function workSections(ids: string[], edits: Record<string, string> = {}): string[] {
+    return sectionTexts(
+      "Engineering log",
+      ids.map((uuid) => ({ uuid, breadcrumb: [], text: edits[uuid] ?? work.blocks.get(uuid)!.text })),
+    );
+  }
+
   it("builds the index in bounded runs, then reports ready", async () => {
-    seedWork(120);
+    const ids = seedWork(120);
+    const chunks = workSections(ids);
     const first = await run();
-    expect(first.graphs).toEqual([{ alias: "work", status: "building", pages: PAGES_PER_RUN, embedded: 100, deleted: 0 }]);
-    expect(embedder.calls.map((c) => c.length)).toEqual([PAGE_SIZE, PAGE_SIZE]);
+    // The feed step embeds nothing; sections wait for the full listing.
+    expect(first.graphs).toEqual([{ alias: "work", status: "building", pages: PAGES_PER_RUN, embedded: 0, deleted: 0, sections: 0, refused: 0 }]);
+    expect(embedder.calls).toEqual([]);
     expect(work.feedRequests).toHaveLength(PAGES_PER_RUN);
     expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
 
     await expireLeases();
     const second = await run();
-    expect(second.graphs[0]).toMatchObject({ status: "ready", embedded: 20, pages: 1 });
-    expect(index.vectors.size).toBe(120);
+    expect(second.graphs[0]).toMatchObject({ status: "ready", embedded: chunks.length, pages: 1, sections: 1 });
+    expect(embedder.calls).toEqual([chunks]);
+    expect(index.vectors.size).toBe(chunks.length);
     const state = await semanticStore().state(WORK_ID);
     expect(state).toMatchObject({ status: "ready", t: work.t, epoch: work.epoch, cursor: null, pendingT: null, error: null });
     for (const v of index.vectors.values()) expect(v.namespace).toBe(WORK_ID);
     await expectExactCounts();
     expect(await semanticStore().counts(WORK_ID)).toEqual({ graph: 120, total: 120 });
-    expect(logged().some((l) => /^semantic index graph=work status=ready pages=1 embedded=20 deleted=0 ms=\d+$/.test(l))).toBe(true);
+    expect(
+      logged().some((l) => new RegExp(`^semantic index graph=work status=ready pages=1 embedded=${chunks.length} deleted=0 sections=1 refused=0 ms=\\d+$`).test(l)),
+    ).toBe(true);
   });
 
   it("stays within the Free plan's 50 subrequests per run", async () => {
@@ -380,8 +435,9 @@ describe("indexer", () => {
     batch.mockRestore();
   });
 
-  it("re-embeds only blocks whose text changed, and nothing when nothing did", async () => {
-    const [a, b] = seedWork(3);
+  it("re-embeds only sections whose text changed, and nothing when nothing did", async () => {
+    const ids = seedWork(3);
+    const [a, b] = ids;
     await runUntilReady();
     embedder.calls = [];
     const before = await rows();
@@ -394,14 +450,14 @@ describe("indexer", () => {
     work.edit(a, "Note 0: rolled back service 0");
     work.tagBlock(b, "ops");
     await run();
-    expect(embedder.embeddedTexts).toEqual(["Engineering log > Note 0: rolled back service 0"]);
+    expect(embedder.embeddedTexts).toEqual(workSections(ids, { [a]: "Note 0: rolled back service 0" }));
     const after = await rows();
     expect(after.find((r) => r.block_uuid === b)?.tags).toBe('["ops"]');
     expect(after.find((r) => r.block_uuid === b)?.hash).toBe(before.find((r) => r.block_uuid === b)?.hash);
     expect(after.find((r) => r.block_uuid === a)?.hash).not.toBe(before.find((r) => r.block_uuid === a)?.hash);
   });
 
-  it("re-embeds a renamed page's blocks and a moved breadcrumb", async () => {
+  it("re-embeds a renamed page's section and a changed parent's", async () => {
     const page = work.addPage("Inbox");
     const parent = work.addBlock(page, "Groceries");
     const child = work.addBlock(page, "Milk", { parent });
@@ -409,12 +465,12 @@ describe("indexer", () => {
     embedder.calls = [];
     work.renamePage(page, "Shopping");
     await run();
-    expect(embedder.embeddedTexts.sort()).toEqual(["Shopping > Groceries", "Shopping > Groceries > Milk"]);
+    expect(embedder.embeddedTexts).toEqual(["Shopping\n## Groceries\n- Milk"]);
     await expireLeases();
     embedder.calls = [];
     work.edit(parent, "Supermarket");
     await run();
-    expect(embedder.embeddedTexts.sort()).toEqual(["Shopping > Supermarket", "Shopping > Supermarket > Milk"]);
+    expect(embedder.embeddedTexts).toEqual(["Shopping\n## Supermarket\n- Milk"]);
     expect(child).toBeTruthy();
   });
 
@@ -427,7 +483,7 @@ describe("indexer", () => {
     const plan = work.addBlock(journal, "Plan the offsite");
     const detail = work.addBlock(journal, "Book the venue", { parent: plan });
     await runUntilReady();
-    expect(embedder.embeddedTexts.sort()).toEqual(["Journal > Plan the offsite", "Journal > Plan the offsite > Book the venue"]);
+    expect(embedder.embeddedTexts).toEqual(["Journal\n## Plan the offsite\n- Book the venue"]);
     expect((await rows()).map((r) => r.block_uuid).sort()).toEqual([plan, detail].sort());
 
     work.tagBlock(plan, "private");
@@ -442,7 +498,7 @@ describe("indexer", () => {
     work.remove(a);
     await run();
     expect((await rows()).map((r) => r.block_uuid)).toEqual([b, c]);
-    expect(index.vectors.size).toBe(2);
+    expect(index.vectors.size).toBe(1); // the page's one section, rebuilt without a
 
     await expireLeases();
     work.remove(b, { silently: true }); // gone in a re-uploaded snapshot: no change recorded
@@ -453,7 +509,7 @@ describe("indexer", () => {
     expect(work.feedRequests.at(-1)?.searchParams.get("since")).toBeNull(); // full listing
     expect((await rows()).map((r) => r.block_uuid)).toEqual([c]);
     expect(index.vectors.size).toBe(1);
-    expect(embedder.calls).toEqual([]); // c's text is unchanged
+    expect(embedder.embeddedTexts).toEqual(workSections([c])); // b left the page's one section
     await expectExactCounts();
     expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", epoch: "epoch-2", t: work.t });
   });
@@ -466,36 +522,41 @@ describe("indexer", () => {
     work.reset();
     await runUntilReady();
     expect((await rows()).map((r) => r.block_uuid)).toEqual(ids.filter((id) => !gone.includes(id)));
-    expect(index.vectors.size).toBe(127);
+    expect(index.vectors.size).toBe(workSections(ids.filter((id) => !gone.includes(id))).length);
     await expectExactCounts();
-    expect(await semanticStore().total()).toBe(127);
+    expect((await semanticStore().counts(WORK_ID)).graph).toBe(127);
   });
 
   it("stops at the vector cap and says so", async () => {
-    seedWork(60);
-    await run(40);
+    const ids = seedWork(60);
+    const chunks = workSections(ids).length;
+    expect(chunks).toBeGreaterThan(1);
+    await run(1);
     const state = await semanticStore().state(WORK_ID);
     expect(state?.status).toBe("full");
-    expect(state?.error).toMatch(/index is full: 0 of 40 vectors stored and this page adds 50/);
+    expect(state?.error).toBe(
+      `index is full: 0 of 1 vectors stored and this page adds ${chunks}; raise connector.semanticSearch.maxVectors (README 11.11)`,
+    );
     expect(index.vectors.size).toBe(0);
     await expireLeases();
     await run(1000);
-    expect(index.vectors.size).toBe(60);
+    expect(index.vectors.size).toBe(chunks);
+    expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
     await expectExactCounts();
   });
 
-  it("checks the cap against every graph's blocks without counting the blocks", async () => {
+  it("checks the cap against every graph's vectors without counting them", async () => {
     seedWork(30);
     const page = home.addPage("Garden");
     for (let i = 0; i < 30; i++) home.addBlock(page, `Plant ${i}`);
     await graphs().add({
       alias: "home", graphId: HOME_ID, graphName: "Home", mode: "write", permission: "both", expiresAt: null, token: HOME_TOKEN,
     });
-    await run(50);
-    // Whichever graph runs second finds the first one's 30 blocks in the total.
+    await run(1);
+    // Each graph's page is one section; whichever graph runs second finds the first one's in the total.
     const states = await semanticStore().states();
     expect(states.map((s) => s.status).sort()).toEqual(["full", "ready"]);
-    expect(states.find((s) => s.status === "full")?.error).toMatch(/index is full: 30 of 50 vectors stored and this page adds 30/);
+    expect(states.find((s) => s.status === "full")?.error).toMatch(/^index is full: 1 of 1 vectors stored and this page adds 1;/);
     await expectExactCounts();
   });
 
@@ -607,15 +668,17 @@ describe("indexer", () => {
     it("keeps the pages already committed when a later page of the same graph is not answered, and resumes", async () => {
       seedWork(120);
       const report = await run(undefined, rejectingEnv((r, nth) => (nth === 2 ? reset : undefined)));
-      expect(report.graphs).toEqual([{ alias: "work", status: "error", pages: 2, embedded: PAGE_SIZE, deleted: 0 }]);
+      expect(report.graphs).toEqual([{ alias: "work", status: "error", pages: 2, embedded: 0, deleted: 0, sections: 0, refused: 0 }]);
       const state = await semanticStore().state(WORK_ID);
       expect(state).toMatchObject({ status: "error", error: "the sync server gave no answer: The Durable Object was reset" });
       expect(state?.cursor).not.toBeNull(); // page 1's cursor was committed and is kept
-      expect(index.vectors.size).toBe(PAGE_SIZE);
+      expect((await rows()).length).toBe(PAGE_SIZE);
+      expect(index.vectors.size).toBe(0);
 
       await expireLeases();
       await runUntilReady();
-      expect(index.vectors.size).toBe(120);
+      expect((await rows()).length).toBe(120);
+      expect(index.vectors.size).toBe((await env.DB.prepare("SELECT count(*) AS n FROM semantic_sections").first<{ n: number }>())?.n);
       expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
     });
 
@@ -669,7 +732,7 @@ describe("indexer", () => {
     await runUntilReady();
     await graphs().remove("work");
     const report = await run();
-    expect(report.orphansDeleted).toBe(3);
+    expect(report.orphansDeleted).toBe(1); // the page's one section
     expect(index.vectors.size).toBe(0);
     expect(await rows()).toEqual([]);
     await expectExactCounts();
@@ -685,7 +748,7 @@ describe("indexer", () => {
       /semantic search is not configured/,
     );
     await connector.scheduled!(controller, semanticEnv(), createExecutionContext());
-    expect(index.vectors.size).toBe(3);
+    expect(index.vectors.size).toBe(1); // the page's one section
   });
 });
 
@@ -714,12 +777,20 @@ async function callTool(e: Env, name: string, args: Record<string, unknown>) {
   return { isError: result.isError === true, text: result.content.map((c: { text: string }) => c.text).join("\n") };
 }
 
-/** semantic_index_status's text for seedTwo on the fakes, captured before the stage 2 refactor. */
+/**
+ * semantic_index_status's text for seedTwo on the fakes, captured before the stage 2 refactor. `vectors`
+ * is Vectorize's own count: 1 since the index stores sections, seedTwo's two blocks being one
+ * (plan 2026-12-18 stage 3; it was 2 under per-block vectors). Stage 4 added indexed-sections,
+ * pending-pages, refused-pages and index.stored-vectors; every earlier key keeps its value and order.
+ */
 const SEMANTIC_INDEX_STATUS_PIN = {
   notStarted: `{
   "graph": "work",
   "status": "not started",
   "indexed-blocks": 0,
+  "indexed-sections": 0,
+  "pending-pages": 0,
+  "refused-pages": 0,
   "listing-in-progress": null,
   "indexed-at": null,
   "error": null,
@@ -729,6 +800,7 @@ const SEMANTIC_INDEX_STATUS_PIN = {
     "expected-dimensions": 384,
     "vectors": 0,
     "stored-blocks": 0,
+    "stored-vectors": 0,
     "max-vectors": 5000
   }
 }`,
@@ -736,6 +808,9 @@ const SEMANTIC_INDEX_STATUS_PIN = {
   "graph": "work",
   "status": "ready",
   "indexed-blocks": 2,
+  "indexed-sections": 1,
+  "pending-pages": 0,
+  "refused-pages": 0,
   "listing-in-progress": null,
   "indexed-at": "<indexed-at>",
   "error": null,
@@ -743,8 +818,9 @@ const SEMANTIC_INDEX_STATUS_PIN = {
     "model": "@cf/baai/bge-small-en-v1.5",
     "dimensions": 384,
     "expected-dimensions": 384,
-    "vectors": 2,
+    "vectors": 1,
     "stored-blocks": 2,
+    "stored-vectors": 1,
     "max-vectors": 5000
   }
 }`,
@@ -780,9 +856,12 @@ describe("tools", () => {
     expect(byUuid.get(page)).toMatchObject({ resource: "pages", text: "Car", "found-by": ["keyword"] });
     expect(byUuid.get(other)).toMatchObject({ page: "Recipes", text: "Car-free Sunday lunch" });
     expect((byUuid.get(other) as { "found-by": string[] })["found-by"]).toContain("keyword");
+    // The WOF and tyres blocks are one section (the Car page's); search re-ranks its members, so each
+    // is a hit of its own, found by meaning.
+    expect(byUuid.get(tyres)).toMatchObject({ page: "Car", breadcrumb: [], text: "Rotate the tyres at the mechanic" });
+    expect((byUuid.get(tyres) as { "found-by": string[] })["found-by"]).toContain("semantic");
     expect(byUuid.get(wof)).toMatchObject({ page: "Car", breadcrumb: [], text: "Book the WOF before March" });
     expect((byUuid.get(wof) as { "found-by": string[] })["found-by"]).toContain("semantic");
-    expect((byUuid.get(tyres) as { "found-by": string[] })["found-by"]).toContain("semantic");
     for (let i = 1; i < body.results.length; i++) expect(body.results[i - 1].score).toBeGreaterThanOrEqual(body.results[i].score);
     expect(home.searchRequests).toHaveLength(0);
     expect(work.searchRequests[0].searchParams.get("types")).toBe("blocks,pages");
@@ -845,7 +924,7 @@ describe("tools", () => {
       "indexed-blocks": 2,
       "listing-in-progress": null,
       error: null,
-      index: { model: "@cf/baai/bge-small-en-v1.5", dimensions: 384, "expected-dimensions": 384, vectors: 2, "stored-blocks": 2, "max-vectors": 5000 },
+      index: { model: "@cf/baai/bge-small-en-v1.5", dimensions: 384, "expected-dimensions": 384, vectors: 1, "stored-blocks": 2, "max-vectors": 5000 },
     });
     expect(typeof status["indexed-at"]).toBe("string");
   });
@@ -886,8 +965,7 @@ describe("similarity and ranks", () => {
   });
 
   function block(pageTitle: string, pageId: string, text: string, cos: number | null): string {
-    crafted.vectors.set(documentText({ pageTitle, breadcrumb: [], text }), cos === null ? axis(2) : unitAt(cos));
-    return work.addBlock(pageId, text);
+    return craftedBlock(crafted, pageTitle, pageId, text, cos);
   }
 
   interface Body {
@@ -927,7 +1005,7 @@ describe("similarity and ranks", () => {
     expect(hit(body, meaning)).toMatchObject({ similarity: 0.7, "semantic-rank": 1, "keyword-rank": null, "found-by": ["semantic"] });
   });
 
-  it("an indexed keyword hit outside the semantic top 50 has null similarity, from one Vectorize query", async () => {
+  it("an indexed keyword hit outside the semantic top 50 has null similarity, from one Vectorize query and no embedding of its block", async () => {
     const filler = work.addPage("Filler");
     for (let i = 0; i < 51; i++) block("Filler", filler, `filler line ${i}`, 0.9);
     const target = block("Accounts", work.addPage("Accounts"), "Northwind invoice", 0.1);
@@ -939,7 +1017,10 @@ describe("similarity and ranks", () => {
     const body = await search();
     expect(hit(body, target)).toMatchObject({ similarity: null, "semantic-rank": null, "keyword-rank": 1, "found-by": ["keyword"] });
     expect(index.queries).toBe(1);
-    expect(crafted.calls).toEqual([[Q]]);
+    // The query, then the 50 nearest sections' blocks (re-ranked); the target's block is not among them.
+    expect(crafted.calls.map((c) => c.length)).toEqual([1, 50]);
+    expect(crafted.calls[0]).toEqual([Q]);
+    expect(crafted.calls[1]).not.toContain("Accounts > Northwind invoice");
     expect(work.searchRequests).toHaveLength(1);
   });
 
@@ -1051,6 +1132,46 @@ describe("similarity and ranks", () => {
       }
     });
 
+    it("a 1-word label with a child is weighed by its own words, so it drops below the child that answers (members are scored by their own similarity)", async () => {
+      const page = work.addPage("Warehouse");
+      const label = work.addBlock(page, "Dashboards");
+      const child = work.addBlock(page, "Stock on hand", { parent: label });
+      const [section] = sectionTexts("Warehouse", [
+        { uuid: label, breadcrumb: [], text: "Dashboards" },
+        { uuid: child, breadcrumb: ["Dashboards"], text: "Stock on hand" },
+      ]);
+      crafted.vectors.set(section, unitAt(0.6));
+      crafted.vectors.set(documentText({ pageTitle: "Warehouse", breadcrumb: [], text: "Dashboards" }), unitAt(0.58));
+      crafted.vectors.set(documentText({ pageTitle: "Warehouse", breadcrumb: ["Dashboards"], text: "Stock on hand" }), unitAt(0.46));
+      const decoy = block("Other", work.addPage("Other"), "Forklift service due Friday", 0.5);
+      await runUntilReady();
+      const body = await search({ q: query(MULTI) });
+      // 0.58 x 0.75 = 0.435: below the decoy's 0.5 and the child's 0.46, though its section has five words.
+      expect(order(body)).toEqual([decoy, child, label]);
+      expect(hit(body, label)).toMatchObject({ similarity: 0.58, "semantic-rank": 3 });
+    });
+
+    it("a hit that stands for its section (past the member re-rank, at the section's similarity) is weighed by the section's words", async () => {
+      const page = work.addPage("Warehouse");
+      const label = work.addBlock(page, "Dashboards");
+      // More members than one search re-ranks, so the section is one hit: the shallowest member, its label.
+      const children = Array.from({ length: MEMBER_EMBEDS_PER_SEARCH + 1 }, (_, i) =>
+        work.addBlock(page, `zz note ${i}`, { parent: label }),
+      );
+      const rows = [
+        { uuid: label, breadcrumb: [], text: "Dashboards" },
+        ...children.map((uuid, i) => ({ uuid, breadcrumb: ["Dashboards"], text: `zz note ${i}` })),
+      ];
+      const sections = sectionTexts("Warehouse", rows);
+      expect(sections).toHaveLength(1);
+      crafted.vectors.set(sections[0], unitAt(0.58));
+      const decoy = block("Other", work.addPage("Other"), "Forklift service due Friday", 0.5);
+      await runUntilReady();
+      const body = await search({ q: query(MULTI) });
+      expect(order(body)).toEqual([label, decoy]);
+      expect(hit(body, label)).toMatchObject({ similarity: 0.58, "section-blocks": children.length + 1 });
+    });
+
     it("does not demote for a query of 2 content words, stopwords and short words aside", async () => {
       const page = work.addPage("Warehouse");
       const short = block("Warehouse", page, "Stock dashboards", 0.58);
@@ -1063,20 +1184,16 @@ describe("similarity and ranks", () => {
       }
     });
 
-    it("does not demote a 3-word block, whose text alone is counted (not the page title or breadcrumb)", async () => {
+    it("does not demote a 3-word block, whose text alone is counted (not the page title)", async () => {
       const page = work.addPage("Warehouse");
       const three = block("Warehouse", page, "Stock on hand", 0.58);
       const decoy = block("Warehouse", page, "Forklift service due Friday", 0.5);
       const four = block("Warehouse", page, "Pallets in aisle four", 0.46);
-      // A 2-word child: its document ("Northwind warehouse > Stock on hand > Reorder now") is long, its text is not.
-      const parentTitle = "Northwind warehouse";
-      const other = work.addPage(parentTitle);
-      const parent = work.addBlock(other, "Stock on hand counts");
-      crafted.vectors.set(documentText({ pageTitle: parentTitle, breadcrumb: [], text: "Stock on hand counts" }), axis(3));
-      crafted.vectors.set(documentText({ pageTitle: parentTitle, breadcrumb: ["Stock on hand counts"], text: "Reorder now" }), unitAt(0.55));
-      const child = work.addBlock(other, "Reorder now", { parent });
+      // A 2-word block alone under a long page title: its section's text is long, its own text is not.
+      const other = work.addPage("Northwind warehouse stock on hand counts");
+      const short = block("Northwind warehouse stock on hand counts", other, "Reorder now", 0.55);
       await runUntilReady();
-      expect(order(await search({ q: query(MULTI) }))).toEqual([three, decoy, four, child]);
+      expect(order(await search({ q: query(MULTI) }))).toEqual([three, decoy, four, short]);
     });
 
     it("ties after demotion keep vector order", async () => {
@@ -1650,8 +1767,7 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
   });
 
   function block(pageTitle: string, pageId: string, text: string, cos: number | null, signals?: FakeSignals): string {
-    crafted.vectors.set(documentText({ pageTitle, breadcrumb: [], text }), cos === null ? axis(2) : unitAt(cos));
-    return work.addBlock(pageId, text, { signals });
+    return craftedBlock(crafted, pageTitle, pageId, text, cos, { signals });
   }
 
   interface MemoryHit {
@@ -1702,9 +1818,9 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
     // The exact output relevance mode gave before memory ranking existed.
     expect(JSON.parse(plain.text)).toEqual({
       results: [
-        { uuid: fresh, resource: "blocks", page: "Stock", "page-id": stock, breadcrumb: [], text: "Pallet count for aisle four", score: 0.01639, "found-by": ["semantic"], similarity: 0.9, "semantic-rank": 1, "keyword-rank": null },
+        { uuid: fresh, resource: "blocks", page: "Stock", "page-id": pageOf(fresh), breadcrumb: [], text: "Pallet count for aisle four", score: 0.01639, "found-by": ["semantic"], similarity: 0.9, "semantic-rank": 1, "keyword-rank": null },
         { uuid: page, resource: "pages", text: "Northwind warehouse", score: 0.01639, "found-by": ["keyword"], similarity: null, "semantic-rank": null, "keyword-rank": 1 },
-        { uuid: stale, resource: "blocks", page: "Stock", "page-id": stock, breadcrumb: [], text: "Forklift service due", score: 0.01613, "found-by": ["semantic"], similarity: 0.8, "semantic-rank": 2, "keyword-rank": null },
+        { uuid: stale, resource: "blocks", page: "Stock", "page-id": pageOf(stale), breadcrumb: [], text: "Forklift service due", score: 0.01613, "found-by": ["semantic"], similarity: 0.8, "semantic-rank": 2, "keyword-rank": null },
       ],
       index: { status: "ready", blocks: 2 },
     });
@@ -1729,15 +1845,11 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
       return v;
     };
     const notes = work.addPage("Notes");
-    const doc = (text: string) => documentText({ pageTitle: "Notes", breadcrumb: [], text });
     // "Northwind alpha plan" is found by both legs; the page and "Northwind invoice" by title only.
-    crafted.vectors.set(doc("Northwind alpha plan"), vec(0.7, 0.6));
-    crafted.vectors.set(doc("Quarterly stock count"), vec(0.9, 0.3));
-    crafted.vectors.set(doc("Northwind invoice"), axis(2));
-    const both = work.addBlock(notes, "Northwind alpha plan");
-    const meaning = work.addBlock(notes, "Quarterly stock count");
+    const both = craftedBlock(crafted, "Notes", notes, "Northwind alpha plan", vec(0.7, 0.6));
+    const meaning = craftedBlock(crafted, "Notes", notes, "Quarterly stock count", vec(0.9, 0.3));
     const titled = work.addPage("Northwind contacts");
-    const invoice = work.addBlock(notes, "Northwind invoice");
+    const invoice = craftedBlock(crafted, "Notes", notes, "Northwind invoice", null);
     await runUntilReady();
     const body = await search({ q: LOWER, rank: "memory" });
     expect(work.signalsRequests).toHaveLength(1);
@@ -1990,7 +2102,7 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
     expect(work.signalsRequests).toHaveLength(2);
   });
 
-  it("costs one embedding, one Vectorize query, the same searches and D1 statements, and one signals request", async () => {
+  it("costs two embedding calls (the query, then the hit sections' blocks), one Vectorize query, the same searches and D1 statements, and one signals request", async () => {
     const page = work.addPage("Stock");
     block("Stock", page, "Pallet count for aisle four", 0.9, { ageDays: 10 });
     work.addPage("Northwind warehouse");
@@ -2024,7 +2136,7 @@ describe("memory mode (design 2026-11-08 sections 3.3 to 3.6)", () => {
     const memory = await measure({
       rank: "memory", half_life_days: 30, demote_tags: ["x"], demote_property: { property: "user.property/x", values: ["y"] },
     });
-    expect(relevance).toMatchObject({ embeddings: 1, queries: 1, signals: 0 });
+    expect(relevance).toMatchObject({ embeddings: 2, queries: 1, signals: 0 });
     expect(relevance.searches).toHaveLength(1);
     expect(memory).toEqual({ ...relevance, signals: 1 });
     expect(relevance.statements.filter((sql) => sql.includes("semantic_"))).toHaveLength(3);
@@ -2045,8 +2157,7 @@ describe("updated_after (design 2026-11-08 sections 3.3 and 3.6)", () => {
   });
 
   function block(pageTitle: string, pageId: string, text: string, cos: number | null, signals?: FakeSignals, tags?: string[]): string {
-    crafted.vectors.set(documentText({ pageTitle, breadcrumb: [], text }), cos === null ? axis(2) : unitAt(cos));
-    return work.addBlock(pageId, text, { signals, tags });
+    return craftedBlock(crafted, pageTitle, pageId, text, cos, { signals, tags });
   }
 
   interface Hit {
@@ -2193,7 +2304,7 @@ describe("updated_after (design 2026-11-08 sections 3.3 and 3.6)", () => {
     expect(request.searchParams.get("ids")?.split(",")).toEqual([fresh, stale, title]);
     expect(body).not.toHaveProperty("rank");
     expect(body.results).toEqual([
-      { uuid: fresh, resource: "blocks", page: "Stock", "page-id": stock, breadcrumb: [], text: "Pallet count for aisle four", score: 0.01639, "found-by": ["semantic"], similarity: 0.9, "semantic-rank": 1, "keyword-rank": null },
+      { uuid: fresh, resource: "blocks", page: "Stock", "page-id": pageOf(fresh), breadcrumb: [], text: "Pallet count for aisle four", score: 0.01639, "found-by": ["semantic"], similarity: 0.9, "semantic-rank": 1, "keyword-rank": null },
       { uuid: title, resource: "pages", text: "Northwind warehouse", score: 0.01639, "found-by": ["keyword"], similarity: null, "semantic-rank": null, "keyword-rank": 1 },
     ]);
 
@@ -2275,5 +2386,1625 @@ describe("updated_after (design 2026-11-08 sections 3.3 and 3.6)", () => {
     const tool = (await rpc(semanticEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "semantic_search");
     expect(tool.inputSchema.properties.updated_after).toMatchObject({ type: "string" });
     expect(tool.inputSchema.required).not.toContain("updated_after");
+  });
+});
+
+// Section embeddings (spec 2026-12-03 sections 3.3 to 3.6, plan 2026-12-18 stage 3). The feed step
+// stores rows and marks pages dirty; the section step embeds each dirty page's sections. Real D1 with
+// every migration, the real indexer through runIndexer, the real tools through mcpHandler.
+describe("section embeddings (plan 2026-12-18 stage 3)", () => {
+  const DAY_MS = 86_400_000;
+
+  interface SectionRowDb {
+    vector_id: string;
+    page_uuid: string;
+    ordinal: number;
+    hash: string;
+    members: number;
+    words: number;
+  }
+
+  async function sectionRows(graphId = WORK_ID): Promise<SectionRowDb[]> {
+    const { results } = await env.DB.prepare(
+      "SELECT vector_id, page_uuid, ordinal, hash, members, words FROM semantic_sections WHERE graph_id = ? ORDER BY page_uuid, ordinal",
+    )
+      .bind(graphId)
+      .all<SectionRowDb>();
+    return results;
+  }
+
+  async function dirtyRows(graphId = WORK_ID): Promise<{ page_uuid: string; refused: string | null }[]> {
+    const { results } = await env.DB.prepare("SELECT page_uuid, refused FROM semantic_dirty WHERE graph_id = ? ORDER BY page_uuid")
+      .bind(graphId)
+      .all<{ page_uuid: string; refused: string | null }>();
+    return results;
+  }
+
+  async function retiredRows(graphId = WORK_ID): Promise<string[]> {
+    const { results } = await env.DB.prepare("SELECT vector_id FROM semantic_retired_vectors WHERE graph_id = ? ORDER BY vector_id")
+      .bind(graphId)
+      .all<{ vector_id: string }>();
+    return results.map((r) => r.vector_id);
+  }
+
+  async function sectionOf(blockUuid: string, graphId = WORK_ID): Promise<string | null> {
+    const row = await env.DB.prepare("SELECT section_vector_id FROM semantic_blocks WHERE graph_id = ? AND block_uuid = ?")
+      .bind(graphId, blockUuid)
+      .first<{ section_vector_id: string | null }>();
+    return row?.section_vector_id ?? null;
+  }
+
+  /** Each state row's `vectors` equals its sections plus retired rows, and `blocks` its block rows. */
+  async function expectExactVectors(): Promise<void> {
+    await expectExactCounts();
+    const { results } = await env.DB.prepare(
+      `SELECT graph_id, vectors,
+         (SELECT count(*) FROM semantic_sections x WHERE x.graph_id = s.graph_id)
+         + (SELECT count(*) FROM semantic_retired_vectors r WHERE r.graph_id = s.graph_id) AS actual
+       FROM semantic_state s`,
+    ).all<{ graph_id: string; vectors: number; actual: number }>();
+    for (const r of results) expect(r.vectors, r.graph_id).toBe(r.actual);
+  }
+
+  /** A run with the given clock and cap, through the real indexer. */
+  function runAt(at: number, maxVectors = 10_000, store = semanticStore()) {
+    return runIndexer({ env: testEnv(), graphs: graphs(), store, bindings: bindings(maxVectors), now: () => at });
+  }
+
+  async function drain(graphId = WORK_ID, maxRuns = 40): Promise<number> {
+    return runUntilReady(graphId, maxRuns);
+  }
+
+  /**
+   * The real D1 binding, except that a statement whose SQL matches `fail` throws (alone or in a
+   * batch), and every statement's meta is recorded in order.
+   */
+  function meteredDb(fail: RegExp | null = null) {
+    const measured: { sql: string; rowsRead: number; rowsWritten: number }[] = [];
+    const sqlOf = new WeakMap<object, string>();
+    const record = (sql: string, r: D1Result) => (measured.push({ sql, rowsRead: r.meta.rows_read, rowsWritten: r.meta.rows_written }), r);
+    const check = (sql: string) => {
+      if (fail?.test(sql)) throw new Error(`D1 failed: ${sql.slice(0, 40)}`);
+    };
+    const wrap = (stmt: D1PreparedStatement, sql: string): D1PreparedStatement => {
+      const wrapped = {
+        inner: stmt,
+        bind: (...v: unknown[]) => wrap(stmt.bind(...v), sql),
+        run: async () => (check(sql), record(sql, await stmt.run())),
+        all: async () => (check(sql), record(sql, await stmt.all())),
+        first: async (column?: string) => {
+          check(sql);
+          const row = (record(sql, await stmt.all()).results[0] ?? null) as Record<string, unknown> | null;
+          return column === undefined || row === null ? row : row[column];
+        },
+      };
+      sqlOf.set(wrapped, sql);
+      return wrapped as unknown as D1PreparedStatement;
+    };
+    const db = {
+      prepare: (sql: string) => wrap(env.DB.prepare(sql), sql),
+      exec: (sql: string) => env.DB.exec(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        const sqls = statements.map((s) => sqlOf.get(s) ?? "");
+        for (const sql of sqls) check(sql);
+        const results = await env.DB.batch(statements.map((s) => (s as unknown as { inner: D1PreparedStatement }).inner));
+        results.forEach((r, i) => record(sqls[i], r));
+        return results;
+      },
+    } as unknown as D1Database;
+    return { db, measured };
+  }
+
+  /** A long top-level block: one chunk of its own (two never fit together in 1,500 characters). */
+  const longText = (i: number) => `zz chunk ${i} ${"lorem ".repeat(220)}`.trim();
+
+  /**
+   * Block rows as the per-block indexer left them before migration 0009 (stored by the real store),
+   * their vectors in the fake index under block ids, then migration 0009's copy and reset for that graph.
+   */
+  async function seed0008Era(graphId: string, pages: { title: string; texts: string[]; tags?: string[] }[]): Promise<{ uuid: string; vectorId: string; pageId: string }[]> {
+    const store = semanticStore();
+    await store.lease(graphId, 0, 0);
+    const fake = graphId === WORK_ID ? work : home;
+    const out: { uuid: string; vectorId: string; pageId: string }[] = [];
+    const docs = [];
+    for (const p of pages) {
+      const pageId = fake.addPage(p.title);
+      for (const text of p.texts) {
+        const tags = p.tags ?? [];
+        const uuid = fake.addBlock(pageId, text, { tags });
+        const doc = await toDocument(graphId, { uuid, pageId, pageTitle: p.title, breadcrumb: [], text, tags });
+        docs.push(doc);
+        out.push({ uuid, vectorId: doc.vectorId, pageId });
+        await index.upsert([{ id: doc.vectorId, values: fakeEmbed(doc.document), namespace: graphId }]);
+      }
+    }
+    const state = (await store.state(graphId))!;
+    await store.commit({ upserts: docs, deleteVectorIds: [], state: { ...state, status: "ready", t: 1, epoch: "epoch-1" } });
+    // Migration 0009's copy and reset, for this graph only (the triggers count the copy now that they exist).
+    await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) SELECT vector_id, graph_id FROM semantic_blocks WHERE graph_id = ?")
+      .bind(graphId)
+      .run();
+    await env.DB.prepare(
+      "UPDATE semantic_state SET epoch = NULL, t = NULL, pending_t = NULL, cursor = NULL, last_uuid = NULL, status = 'building', error = NULL WHERE graph_id = ?",
+    )
+      .bind(graphId)
+      .run();
+    return out;
+  }
+
+  describe("incremental indexing", () => {
+    it("one edited child dirties only its page; the next run embeds only that page's changed chunk, within spec 5.2's rows", async () => {
+      const alpha = work.addPage("zz Alpha");
+      const meetings = work.addBlock(alpha, "zz Meetings");
+      work.addBlock(alpha, "zz decision on pricing", { parent: meetings });
+      const budget = work.addBlock(alpha, "zz budget review", { parent: meetings });
+      const beta = work.addPage("zz Beta");
+      work.addBlock(beta, "zz other note");
+      await drain();
+      expect(embedder.embeddedTexts.sort()).toEqual(
+        [
+          ...sectionTexts("zz Alpha", [
+            { uuid: meetings, breadcrumb: [], text: "zz Meetings" },
+            { uuid: "a", breadcrumb: ["zz Meetings"], text: "zz decision on pricing" },
+            { uuid: budget, breadcrumb: ["zz Meetings"], text: "zz budget review" },
+          ]),
+          "zz Beta\n## zz other note",
+        ].sort(),
+      );
+      expect((await sectionRows()).map((s) => s.page_uuid)).toEqual([alpha, beta].sort());
+      await expectExactVectors();
+
+      // Freeze the section step (its embedding fails) to see what the feed step marked.
+      await expireLeases();
+      embedder.calls = [];
+      work.edit(budget, "zz budget approved");
+      embedder.failWith = new Error("frozen");
+      const frozen = meteredDb();
+      await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(frozen.db), bindings: bindings() });
+      expect(await dirtyRows()).toEqual([{ page_uuid: alpha, refused: null }]);
+
+      await expireLeases();
+      embedder.failWith = null;
+      const { db, measured } = meteredDb();
+      await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(db), bindings: bindings() });
+      expect(embedder.calls).toEqual([
+        sectionTexts("zz Alpha", [
+          { uuid: meetings, breadcrumb: [], text: "zz Meetings" },
+          { uuid: "a", breadcrumb: ["zz Meetings"], text: "zz decision on pricing" },
+          { uuid: budget, breadcrumb: ["zz Meetings"], text: "zz budget approved" },
+        ]),
+      ]);
+      expect(await dirtyRows()).toEqual([]);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+      const start = measured.findIndex((m) => /FROM semantic_dirty WHERE graph_id = \? AND refused IS NULL ORDER BY/.test(m.sql));
+      expect(start).toBeGreaterThan(-1);
+      const shape = (ms: typeof measured) => ms.map((m) => `${m.rowsRead}/${m.rowsWritten} ${m.sql.replace(/\s+/g, " ").slice(0, 60)}`).join("\n");
+      const sum = (ms: typeof measured, k: "rowsRead" | "rowsWritten") => ms.reduce((n, m) => n + m[k], 0);
+      const feedEnd = frozen.measured.findIndex((m) => /FROM semantic_dirty WHERE graph_id = \? AND refused IS NULL ORDER BY/.test(m.sql));
+      const feed = frozen.measured.slice(0, feedEnd);
+      const step = measured.slice(start);
+      // Spec 5.2, feed (one edited row on one page): the orphan check 14 (one state row: the state
+      // delete 1, the unmark 3, the mark 2, and 2 for each of the four marked-graph statements), the
+      // states 1 and the lease 3/1, the lookup of the 1 listed row 3, its retired probe 2, and the
+      // batch: the row upsert 1/2, 1 dirty insert for its page 1/2, the state 2/1.
+      expect([sum(feed, "rowsRead"), sum(feed, "rowsWritten")], shape(feed)).toEqual([27, 6]);
+      // Spec 5.2, busy (1 dirty page of 3 rows, 1 section): dirty select 1, the page's rows 3 + 1, its
+      // section row 1 + 1, the two sums 1 each (one state row), the section upsert 1, the members'
+      // update 10 (3 json_each values, 3 index probes, 3 rows, 1; none rewritten: the chunk's id is
+      // unchanged), the dirty delete 1, the embeds update 1, the EXISTS 0 and the state save 2.
+      expect([sum(step, "rowsRead"), sum(step, "rowsWritten")], shape(step)).toEqual([24, 4]);
+
+      // An idle run's section step: one read of the dirty table, nothing written.
+      await expireLeases();
+      const idle = meteredDb();
+      embedder.calls = [];
+      await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(idle.db), bindings: bindings() });
+      const idleStart = idle.measured.findIndex((m) => /FROM semantic_dirty WHERE graph_id = \? AND refused IS NULL ORDER BY/.test(m.sql));
+      expect(idleStart).toBeGreaterThan(-1);
+      const idleStep = idle.measured.slice(idleStart);
+      console.info(`stage 3 idle section step: ${idleStep.map((m) => `${m.rowsRead}/${m.rowsWritten}`).join(" ")}`);
+      expect(idleStep).toHaveLength(1);
+      expect(idleStep[0].rowsRead).toBeLessThanOrEqual(1);
+      expect(idleStep[0].rowsWritten).toBe(0);
+      expect(embedder.calls).toEqual([]);
+    });
+
+    it("embeds nothing while the full listing runs (t null); then at most 10 pages a run", async () => {
+      const pages = Array.from({ length: 12 }, (_, p) => work.addPage(`zz Page ${String(p).padStart(2, "0")}`));
+      for (const [p, page] of pages.entries()) for (let i = 0; i < 10; i++) work.addBlock(page, `zz note ${p}-${i}`);
+      // 120 blocks: run 1 lists 100 of them and must embed nothing.
+      await run();
+      expect((await semanticStore().state(WORK_ID))?.t).toBeNull();
+      expect(embedder.calls).toEqual([]);
+      expect(index.vectors.size).toBe(0);
+      expect((await dirtyRows()).length).toBeGreaterThan(0);
+      // Run 2 ends the listing; the section step takes 10 of the 12 dirty pages in one call.
+      await expireLeases();
+      await run();
+      expect(embedder.calls).toHaveLength(1);
+      expect(embedder.calls[0]).toHaveLength(10);
+      expect(await dirtyRows()).toEqual(pages.slice(10).map((page_uuid) => ({ page_uuid, refused: null })));
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
+      await expireLeases();
+      await run();
+      expect(embedder.calls).toHaveLength(2);
+      expect(embedder.calls[1]).toHaveLength(2);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+      expect(index.vectors.size).toBe(12);
+      await expectExactVectors();
+    });
+
+    it("embeds at most 50 chunks a run: the page that would cross 50 waits whole for the next run", async () => {
+      const sizes = [20, 25, 15];
+      const pages = sizes.map((n, p) => {
+        const page = work.addPage(`zz Big ${p}`);
+        for (let i = 0; i < n; i++) work.addBlock(page, longText(i));
+        return page;
+      });
+      await run();
+      expect((await semanticStore().state(WORK_ID))?.t).not.toBeNull();
+      expect(embedder.calls.map((c) => c.length)).toEqual([45]);
+      expect(await dirtyRows()).toEqual([{ page_uuid: pages[2], refused: null }]);
+      expect((await sectionRows()).filter((s) => s.page_uuid === pages[2])).toEqual([]);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
+      await expireLeases();
+      await run();
+      expect(embedder.calls.map((c) => c.length)).toEqual([45, 15]);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+      expect(index.vectors.size).toBe(60);
+    });
+
+    it("a page with more changed chunks than one call takes is taken alone, in calls of at most 50", async () => {
+      const page = work.addPage("zz Huge");
+      for (let i = 0; i < 55; i++) work.addBlock(page, longText(i));
+      const next = work.addPage("zz Next");
+      work.addBlock(next, "zz next note");
+      await run();
+      await expireLeases();
+      await run();
+      expect(embedder.calls.map((c) => c.length)).toEqual([50, 5, 1]);
+      expect((await sectionRows()).filter((s) => s.page_uuid === page)).toHaveLength(55);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+    });
+
+    it("a 410 restart over unchanged rows dirties nothing and embeds nothing", async () => {
+      const page = work.addPage("zz Alpha");
+      work.addBlock(page, "zz one");
+      work.addBlock(page, "zz two");
+      await drain();
+      await expireLeases();
+      embedder.calls = [];
+      work.reset();
+      await run();
+      expect(work.feedRequests.at(-1)?.searchParams.get("since")).toBeNull();
+      expect(embedder.calls).toEqual([]);
+      expect(await dirtyRows()).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", epoch: "epoch-2" });
+      expect(index.vectors.size).toBe(1);
+    });
+  });
+
+  describe("private, hidden and recycled content (eager delete, Vectorize before D1)", () => {
+    function journal() {
+      const page = work.addPage("zz Journal");
+      const plan = work.addBlock(page, "zz plan the offsite");
+      const venue = work.addBlock(page, "zz book the venue", { parent: plan });
+      const therapy = work.addBlock(page, "zz therapy notes");
+      const deep = work.addBlock(page, "zz deep secret", { parent: therapy });
+      return { page, plan, venue, therapy, deep };
+    }
+
+    it.each([
+      ["a child tagged #PrIvAtE (mixed case)", (j: ReturnType<typeof journal>) => work.tagBlock(j.therapy, "PrIvAtE")],
+      ["a block hidden, with its child under the hidden parent", (j: ReturnType<typeof journal>) => work.hide(j.therapy)],
+      ["a recycled block", (j: ReturnType<typeof journal>) => work.recycle(j.therapy)],
+    ])("%s: the section vector is deleted before the D1 commit, and the rebuilt section lacks its text", async (_label, change) => {
+      const j = journal();
+      await drain();
+      const [before] = await sectionRows();
+      expect(index.vectors.has(before.vector_id)).toBe(true);
+      expect(embedder.embeddedTexts.join("\n")).toContain("zz therapy notes");
+
+      await expireLeases();
+      change(j);
+      const cursorBefore = await semanticStore().state(WORK_ID);
+      const failing = meteredDb(/DELETE FROM semantic_blocks WHERE vector_id IN/);
+      await expect(runAt(Date.now(), 10_000, new SemanticStore(failing.db))).rejects.toThrow(/D1 failed/);
+      // Vectorize ran first: the section is gone from the index although D1 kept everything.
+      expect(index.vectors.has(before.vector_id)).toBe(false);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ t: cursorBefore?.t, status: cursorBefore?.status });
+      expect((await sectionRows()).map((s) => s.vector_id)).toEqual([before.vector_id]);
+
+      await expireLeases();
+      embedder.calls = [];
+      await drain();
+      expect(embedder.embeddedTexts).toEqual(
+        sectionTexts("zz Journal", [
+          { uuid: j.plan, breadcrumb: [], text: "zz plan the offsite" },
+          { uuid: j.venue, breadcrumb: ["zz plan the offsite"], text: "zz book the venue" },
+        ]),
+      );
+      for (const text of embedder.embeddedTexts) {
+        expect(text).not.toContain("therapy");
+        expect(text).not.toContain("deep secret");
+      }
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "offsite venue" })).text);
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).toContain(j.venue);
+      await expectExactVectors();
+    });
+
+    it("a block still holding its retired block vector (before its page is rebuilt): that vector is deleted before the D1 commit", async () => {
+      const [secret, open] = await seed0008Era(WORK_ID, [{ title: "zz Era", texts: ["zz era secret", "zz era open"] }]);
+      expect(index.vectors.has(secret.vectorId)).toBe(true);
+      work.tagBlock(secret.uuid, "private");
+      const failing = meteredDb(/DELETE FROM semantic_blocks WHERE vector_id IN/);
+      await expect(runAt(Date.now(), 10_000, new SemanticStore(failing.db))).rejects.toThrow(/D1 failed/);
+      expect(index.vectors.has(secret.vectorId)).toBe(false);
+      expect(index.vectors.has(open.vectorId)).toBe(true);
+      await expireLeases();
+      await drain();
+      expect(await retiredRows()).toEqual([]);
+      expect(embedder.embeddedTexts).toEqual(["zz Era\n## zz era open"]);
+      await expectExactVectors();
+    });
+
+    it("a recycled page: its section is deleted before the D1 commit and nothing is rebuilt for it", async () => {
+      const j = journal();
+      const other = work.addPage("zz Other");
+      work.addBlock(other, "zz unrelated");
+      await drain();
+      const journalSection = (await sectionRows()).find((s) => s.page_uuid === j.page)!;
+      await expireLeases();
+      work.recycle(j.page);
+      const failing = meteredDb(/DELETE FROM semantic_blocks WHERE vector_id IN/);
+      await expect(runAt(Date.now(), 10_000, new SemanticStore(failing.db))).rejects.toThrow(/D1 failed/);
+      expect(index.vectors.has(journalSection.vector_id)).toBe(false);
+      await expireLeases();
+      embedder.calls = [];
+      await drain();
+      expect(embedder.calls).toEqual([]);
+      expect((await sectionRows()).map((s) => s.page_uuid)).toEqual([other]);
+      expect((await rows()).length).toBe(1);
+      await expectExactVectors();
+    });
+  });
+
+  describe("moves and tags", () => {
+    it("a moved block dirties its old and new page; its old section id is cleared by the feed step, before the pages are rebuilt", async () => {
+      const a = work.addPage("zz Alpha");
+      const a1 = work.addBlock(a, "zz alpha one");
+      const a2 = work.addBlock(a, "zz alpha two");
+      const b = work.addPage("zz Beta");
+      const b1 = work.addBlock(b, "zz beta one");
+      await drain();
+      const oldSection = await sectionOf(a2);
+      expect(oldSection).not.toBeNull();
+      await expireLeases();
+      work.move(a2, { pageId: b });
+      embedder.failWith = new Error("frozen");
+      await run();
+      expect(await dirtyRows()).toEqual([a, b].sort().map((page_uuid) => ({ page_uuid, refused: null })));
+      expect(await sectionOf(a2)).toBeNull();
+      expect(await sectionOf(a1)).toBe(oldSection);
+
+      await expireLeases();
+      embedder.failWith = null;
+      embedder.calls = [];
+      await drain();
+      expect(embedder.embeddedTexts.sort()).toEqual(
+        [
+          ...sectionTexts("zz Alpha", [{ uuid: a1, breadcrumb: [], text: "zz alpha one" }]),
+          ...sectionTexts("zz Beta", [
+            { uuid: b1, breadcrumb: [], text: "zz beta one" },
+            { uuid: a2, breadcrumb: [], text: "zz alpha two" },
+          ]),
+        ].sort(),
+      );
+      const bSections = (await sectionRows()).filter((s) => s.page_uuid === b).map((s) => s.vector_id);
+      expect(bSections).toContain(await sectionOf(a2));
+    });
+
+    it("a change of tags only rewrites the row and dirties nothing", async () => {
+      const a = work.addPage("zz Alpha");
+      const a1 = work.addBlock(a, "zz alpha one");
+      await drain();
+      await expireLeases();
+      embedder.calls = [];
+      work.tagBlock(a1, "ops");
+      // Crash the section step's read, so what the feed step marked stays to be seen.
+      const failing = meteredDb(/FROM semantic_sections WHERE graph_id = \? AND page_uuid/);
+      await runAt(Date.now(), 10_000, new SemanticStore(failing.db)).catch(() => undefined);
+      expect(await dirtyRows()).toEqual([]);
+      expect((await rows()).find((r) => r.block_uuid === a1)?.tags).toBe('["ops"]');
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+    });
+
+    it("a page whose only top-level block is private has no rows, no dirty row and no section", async () => {
+      const secret = work.addPage("zz Secret");
+      const top = work.addBlock(secret, "zz therapy", { tags: ["Private"] });
+      work.addBlock(secret, "zz session one", { parent: top });
+      const open = work.addPage("zz Open");
+      work.addBlock(open, "zz open note");
+      embedder.failWith = new Error("frozen");
+      await run();
+      expect(await dirtyRows()).toEqual([{ page_uuid: open, refused: null }]);
+      await expireLeases();
+      embedder.failWith = null;
+      await drain();
+      expect((await sectionRows()).map((s) => s.page_uuid)).toEqual([open]);
+      expect(embedder.embeddedTexts.join("\n")).not.toContain("therapy");
+    });
+  });
+
+  describe("limits", () => {
+    it("sections a 3,000-row page, refuses 3,001 with the exact reason without blocking ready, and re-sections it once it shrinks", async () => {
+      const ok = work.addPage("zz Ok");
+      const big = work.addPage("zz Big");
+      for (let i = 0; i < 3000; i++) work.addBlock(ok, `zz ${i}`);
+      const bigBlocks = Array.from({ length: 3001 }, (_, i) => work.addBlock(big, `zz ${i}`));
+      const started = Date.now();
+      await drain(WORK_ID, 80);
+      console.info(`stage 3 3,000/3,001-row pages drained in ${Date.now() - started} ms`);
+      expect(await dirtyRows()).toEqual([{ page_uuid: big, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }]);
+      expect((await sectionRows()).filter((s) => s.page_uuid === ok).length).toBeGreaterThan(0);
+      expect((await sectionRows()).filter((s) => s.page_uuid === big)).toEqual([]);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+
+      await expireLeases();
+      work.remove(bigBlocks[0]);
+      work.remove(bigBlocks[1]);
+      await drain();
+      expect(await dirtyRows()).toEqual([]);
+      expect((await sectionRows()).filter((s) => s.page_uuid === big).length).toBeGreaterThan(0);
+      await expectExactVectors();
+    });
+
+    it("stops at the daily budget with the visible error and status building; yesterday's count is ignored; clears the next day", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = (at: number) => new Date(at).toISOString().slice(0, 10);
+      const first = work.addPage("zz First");
+      for (let i = 0; i < 20; i++) work.addBlock(first, longText(i));
+      await semanticStore().lease(WORK_ID, 0, 0);
+      // Yesterday's chunks do not count against today.
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, embeds_today = 3990 WHERE graph_id = ?")
+        .bind(day(today - DAY_MS), WORK_ID)
+        .run();
+      await runAt(today);
+      expect(embedder.calls.map((c) => c.length)).toEqual([20]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await semanticStore().embedsToday(day(today))).toBe(20);
+
+      // Today's 3,990 plus a page of 20 chunks is over 4,000.
+      await env.DB.prepare("UPDATE semantic_state SET embeds_today = 3990 WHERE graph_id = ?").bind(WORK_ID).run();
+      const second = work.addPage("zz Second");
+      for (let i = 0; i < 20; i++) work.addBlock(second, longText(100 + i));
+      await expireLeases();
+      embedder.calls = [];
+      await runAt(today);
+      expect(embedder.calls).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({
+        status: "building",
+        error: "daily embedding budget reached; continues after 00:00 UTC",
+      });
+      expect(await dirtyRows()).toEqual([{ page_uuid: second, refused: null }]);
+      // Every run it blocks keeps the error.
+      await expireLeases();
+      await runAt(today + 60_000);
+      expect((await semanticStore().state(WORK_ID))?.error).toBe("daily embedding budget reached; continues after 00:00 UTC");
+
+      await expireLeases();
+      await runAt(today + DAY_MS);
+      expect(embedder.calls.map((c) => c.length)).toEqual([20]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+    });
+
+    it("a spent budget does not stop a step that embeds nothing: a page emptied, and a page that only lost its last chunk", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = new Date(today).toISOString().slice(0, 10);
+      const emptied = work.addPage("zz Emptied");
+      const only = work.addBlock(emptied, longText(0));
+      const shrunk = work.addPage("zz Shrunk");
+      work.addBlock(shrunk, longText(1));
+      const last = work.addBlock(shrunk, longText(2));
+      for (let i = 0; i < 5 && (await semanticStore().state(WORK_ID))?.status !== "ready"; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      expect((await sectionRows()).map((x) => [x.page_uuid, x.ordinal]).sort()).toEqual([[emptied, 0], [shrunk, 0], [shrunk, 1]].sort());
+      const kept = (await sectionRows()).find((x) => x.page_uuid === shrunk && x.ordinal === 0)!;
+      // Over the cap (two graphs' steps can each pass the check before the other commits).
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, embeds_today = ? WHERE graph_id = ?")
+        .bind(day, DAILY_EMBED_CHUNKS + 1, WORK_ID)
+        .run();
+      work.remove(only);
+      work.remove(last);
+      embedder.calls = [];
+      await expireLeases();
+      await runAt(today);
+      expect(embedder.calls).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await dirtyRows()).toEqual([]);
+      expect(await sectionRows()).toEqual([kept]);
+      expect([...index.vectors.keys()]).toEqual([kept.vector_id]);
+      expect(await semanticStore().embedsToday(day)).toBe(DAILY_EMBED_CHUNKS + 1);
+      await expectExactVectors();
+    });
+
+    it("a graph held full, or by the budget, is not rewritten by each run's feed page while nothing changes", async () => {
+      const page = work.addPage("zz Work");
+      for (let i = 0; i < 3; i++) work.addBlock(page, longText(i));
+      await run(1);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("full");
+      for (let i = 0; i < 2; i++) {
+        await expireLeases();
+        const { db, measured } = meteredDb();
+        await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(db), bindings: bindings(1) });
+        expect(measured.filter((m) => /^\s*UPDATE semantic_state SET epoch = \?/.test(m.sql))).toEqual([]);
+        expect((await semanticStore().state(WORK_ID))?.status).toBe("full");
+      }
+    });
+
+    it("caps on sum(vectors) across graphs, sections and retired ids alike; a step that deletes more retired ids than it adds is never capped", async () => {
+      await graphs().add({
+        alias: "home", graphId: HOME_ID, graphName: "Home", mode: "read", permission: "read", expiresAt: null, token: HOME_TOKEN,
+      });
+      // home: 2 retired block vectors from before 0009, then built into 1 section; plus 3 retired of another page left.
+      const homeRows = await seed0008Era(HOME_ID, [{ title: "zz Home", texts: ["zz h1", "zz h2", "zz h3"] }]);
+      expect(await retiredRows(HOME_ID)).toHaveLength(3);
+      // work: a page of 5 chunks.
+      const page = work.addPage("zz Work");
+      for (let i = 0; i < 5; i++) work.addBlock(page, longText(i));
+      // home goes first (it sorts first) and only shrinks (3 retired become 1 section); then work's 5
+      // new sections on top of home's 1 are over 5.
+      const report = await run(5);
+      expect(report.graphs.map((g) => [g.alias, g.status])).toEqual([["home", "ready"], ["work", "full"]]);
+      expect(await retiredRows(HOME_ID)).toEqual([]);
+      expect((await sectionRows(HOME_ID))).toHaveLength(1);
+      const state = await semanticStore().state(WORK_ID);
+      expect(state?.error).toBe("index is full: 1 of 5 vectors stored and this page adds 5; raise connector.semanticSearch.maxVectors (README 11.11)");
+      expect(index.vectors.has(homeRows[0].vectorId)).toBe(false);
+      await expectExactVectors();
+      // With 3 retired of work's own on a page that becomes 1 section, a cap already exceeded still lets it through.
+      await expireLeases();
+      await env.DB.exec("DELETE FROM semantic_state WHERE graph_id = '" + WORK_ID + "'");
+      await env.DB.exec("DELETE FROM semantic_blocks WHERE graph_id = '" + WORK_ID + "'");
+      await env.DB.exec("DELETE FROM semantic_dirty WHERE graph_id = '" + WORK_ID + "'");
+      work.blocks.clear();
+      work.pages.clear();
+      await seed0008Era(WORK_ID, [{ title: "zz Shrinks", texts: ["zz w1", "zz w2", "zz w3"] }]);
+      expect(await semanticStore().vectorTotal()).toBe(1 + 3);
+      await expireLeases();
+      const shrink = await run(1);
+      expect(shrink.graphs.find((g) => g.alias === "work")?.status).toBe("ready");
+      expect(await semanticStore().vectorTotal()).toBe(2);
+      await expectExactVectors();
+    });
+  });
+
+  // Review round 1 (lane review of b272911): the budget's carry-over, a refusal inside a capped step,
+  // a moved block's section id, membership changes that leave a chunk's text alone, and refusals
+  // that an edit can't lift.
+  describe("review round 1", () => {
+    /** The state, for status and error. */
+    const stateOf = async () => (await semanticStore().state(WORK_ID)) ?? { status: null, error: null, t: null, cursor: null };
+
+    it("a feed page that commits while the daily budget holds the graph keeps the budget's error when the next page is rate-limited", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const day = new Date(today).toISOString().slice(0, 10);
+      const first = work.addPage("zz First");
+      work.addBlock(first, "zz first note");
+      for (let i = 0; i < 5 && (await stateOf()).status !== "ready"; i++) {
+        await expireLeases();
+        await runAt(today);
+      }
+      expect((await stateOf()).status).toBe("ready");
+      // The day's chunks are spent; the next page that needs an embedding sets the budget's error.
+      await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, embeds_today = ? WHERE graph_id = ?")
+        .bind(day, DAILY_EMBED_CHUNKS, WORK_ID)
+        .run();
+      const second = work.addPage("zz Second");
+      work.addBlock(second, "zz second note");
+      await expireLeases();
+      await runAt(today);
+      expect(await stateOf()).toMatchObject({ status: "building", error: DAILY_BUDGET_ERROR });
+
+      // More than one feed page of changes: the first commits, the second answers 429, so the section
+      // step (which would set the error again) does not run.
+      const third = work.addPage("zz Third");
+      for (let i = 0; i < PAGE_SIZE + 10; i++) work.addBlock(third, `zz third ${i}`);
+      const sync = fakeSync([work, home]);
+      let feeds = 0;
+      const flaky = {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(new Request(input, init).url);
+          if (url.pathname.endsWith("/block-changes") && ++feeds === 2) return Response.json({ error: "slow down" }, { status: 429 });
+          return sync.fetch(input, init);
+        },
+      } as unknown as Fetcher;
+      await expireLeases();
+      const report = await runIndexer({ env: testEnv({ SYNC: flaky }), graphs: graphs(), store: semanticStore(), bindings: bindings(), now: () => today });
+      expect(feeds).toBe(2);
+      expect(report.graphs.find((g) => g.alias === "work")?.status).toBe("rate-limited");
+      expect(await dirtyRows()).toEqual([second, third].sort().map((page_uuid) => ({ page_uuid, refused: null })));
+      expect(await stateOf()).toMatchObject({ status: "building", error: DAILY_BUDGET_ERROR });
+    });
+
+    it("a refused page's deleted section leaves the step's running total, so a later page in the same step fits the cap", async () => {
+      const grown = work.addPage("zz Grown");
+      work.addBlock(grown, "zz grown note");
+      const later = work.addPage("zz Later");
+      work.addBlock(later, longText(0));
+      await drain();
+      expect(await semanticStore().vectorTotal()).toBe(2);
+      // Freeze the section step while the feed gives Later two more chunks and takes Grown past the
+      // limit (Later's blocks first, so every frozen step holds an embedding and commits nothing).
+      embedder.failWith = new Error("frozen");
+      work.addBlock(later, longText(1));
+      work.addBlock(later, longText(2));
+      for (let i = 0; i < SECTION_PAGE_ROWS; i++) work.addBlock(grown, `zz ${i}`);
+      for (let i = 0; i < 60; i++) {
+        await expireLeases();
+        await run();
+        const s = await stateOf();
+        if (s.t === work.t && s.cursor === null) break;
+      }
+      expect((await stateOf()).t).toBe(work.t);
+      expect(await semanticStore().vectorTotal()).toBe(2);
+      embedder.failWith = null;
+      embedder.calls = [];
+      await expireLeases();
+      // One step: Grown (it sorts first) is refused and its 1 section deleted; Later then adds 2 to the
+      // 1 left, which is the cap of 3.
+      const report = await run(3);
+      expect(report.graphs.find((g) => g.alias === "work")).toMatchObject({ status: "ready", refused: 1, sections: 1 });
+      expect(await dirtyRows()).toEqual([{ page_uuid: grown, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }]);
+      expect((await sectionRows()).map((x) => x.page_uuid)).toEqual([later, later, later]);
+      expect(await semanticStore().vectorTotal()).toBe(3);
+      expect((await stateOf()).error).toBeNull();
+      await expectExactVectors();
+    });
+
+    it("a block moved to a page that is not rebuilt (refused) loses its old page's section id, so deleting it later deletes no section of the page it left", async () => {
+      const homePage = work.addPage("zz Home");
+      const keep = work.addBlock(homePage, "zz keep quantum");
+      const moving = work.addBlock(homePage, "zz moving note");
+      const control = work.addPage("zz Control");
+      work.addBlock(control, "zz control note");
+      const big = work.addPage("zz Big");
+      for (let i = 0; i < SECTION_PAGE_ROWS; i++) work.addBlock(big, `zz ${i}`);
+      await drain(WORK_ID, 80);
+      expect(await sectionOf(moving)).toBe(await sectionOf(keep));
+
+      await expireLeases();
+      work.move(moving, { pageId: big });
+      await drain();
+      expect(await sectionOf(moving)).toBeNull();
+      const homeSection = await sectionOf(keep);
+      expect(homeSection).not.toBeNull();
+      expect(await dirtyRows()).toEqual([{ page_uuid: big, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }]);
+
+      await expireLeases();
+      work.remove(moving);
+      await drain();
+      expect(await sectionOf(keep)).toBe(homeSection);
+      expect(index.vectors.has(homeSection!)).toBe(true);
+      expect((await sectionRows()).filter((x) => x.page_uuid === homePage).map((x) => x.vector_id)).toEqual([homeSection]);
+      await expectExactVectors();
+    });
+
+    it("a top-level block with the same text as one already on the page joins its section without an embedding: added, moved in, moved out, and swapped", async () => {
+      const log = work.addPage("zz Log");
+      const first = work.addBlock(log, "zz Notes");
+      const child = work.addBlock(log, "zz alpha beta gamma", { parent: first });
+      const elsewhere = work.addPage("zz Elsewhere");
+      work.addBlock(elsewhere, "zz elsewhere note");
+      const visitor = work.addBlock(elsewhere, "zz Notes");
+      await drain();
+      const section = (await sectionOf(first))!;
+      expect(section).not.toBeNull();
+      expect(await sectionOf(child)).toBe(section);
+      const membersOf = async () => (await sectionRows()).find((x) => x.vector_id === section)!;
+      expect(await membersOf()).toMatchObject({ members: 2, words: 6 });
+
+      // Added: the chunk's text is unchanged ("## zz Notes" once), so nothing is embedded for Log.
+      await expireLeases();
+      embedder.calls = [];
+      const second = work.addBlock(log, "zz Notes", { tags: ["project"] });
+      await drain();
+      expect(embedder.calls).toEqual([]);
+      expect(await sectionOf(second)).toBe(section);
+      expect(await membersOf()).toMatchObject({ members: 3, words: 8 });
+      expect((await semanticStore().blocksFor(WORK_ID, [section], [])).map((b) => b.uuid).sort()).toEqual([first, child, second].sort());
+
+      // Moved in from another page: only the page it left is embedded.
+      await expireLeases();
+      embedder.calls = [];
+      work.move(visitor, { pageId: log });
+      await drain();
+      expect(embedder.embeddedTexts).not.toContain(sectionTexts("zz Log", [{ uuid: first, breadcrumb: [], text: "zz Notes" }])[0]);
+      expect(embedder.calls.flat().every((t) => t.startsWith("zz Elsewhere"))).toBe(true);
+      expect(await sectionOf(visitor)).toBe(section);
+      expect(await membersOf()).toMatchObject({ members: 4, words: 10 });
+
+      // Moved out again: the members count follows. The feed step deleted the section the leaver was
+      // in (review round 3: it could turn private before Log is rebuilt), so Log's one chunk is embedded
+      // again under the same id, with the same text.
+      await expireLeases();
+      embedder.calls = [];
+      work.move(second, { pageId: elsewhere });
+      await drain();
+      expect(embedder.calls.flat().filter((t) => !t.startsWith("zz Elsewhere"))).toHaveLength(1);
+      expect(embedder.calls.flat().every((t) => t.startsWith("zz Elsewhere") || t.startsWith("zz Log"))).toBe(true);
+      expect(await membersOf()).toMatchObject({ members: 3, words: 8 });
+      expect(await sectionOf(second)).not.toBe(section);
+
+      // Swapped in one feed page (one leaves as another joins): the count is unchanged, the joiner's
+      // section id is written.
+      await expireLeases();
+      embedder.calls = [];
+      work.move(visitor, { pageId: elsewhere });
+      work.move(second, { pageId: log });
+      await drain();
+      expect(embedder.calls.flat().filter((t) => !t.startsWith("zz Elsewhere"))).toHaveLength(1);
+      expect(await sectionOf(second)).toBe(section);
+      expect(await sectionOf(visitor)).not.toBe(section);
+      expect(await membersOf()).toMatchObject({ members: 3, words: 8 });
+      await expectExactVectors();
+    });
+
+    it(`a page far over the limit is refused after reading at most ${SECTION_PAGE_ROWS + 1} of its rows`, async () => {
+      const big = work.addPage("zz Huge");
+      for (let i = 0; i < SECTION_PAGE_ROWS + 200; i++) work.addBlock(big, `zz ${i}`);
+      const pageReads: number[] = [];
+      for (let i = 0; i < 80 && (await semanticStore().state(WORK_ID))?.status !== "ready"; i++) {
+        const { db, measured } = meteredDb();
+        await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(db), bindings: bindings() });
+        await expireLeases();
+        pageReads.push(...measured.filter((m) => /FROM semantic_blocks WHERE graph_id = \? AND page_uuid = \?/.test(m.sql)).map((m) => m.rowsRead));
+      }
+      expect(pageReads).toHaveLength(1);
+      // The rows up to the limit plus one, and the statement's own row: not the page's 3,200.
+      expect(pageReads[0]).toBeLessThanOrEqual(SECTION_PAGE_ROWS + 2);
+      expect(await dirtyRows()).toEqual([{ page_uuid: big, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }]);
+    });
+
+    it("an edit or an added block on a refused page keeps it refused without re-reading its rows; a block leaving it (moved away, made private) re-reads it", async () => {
+      const big = work.addPage("zz Big");
+      const blocks = Array.from({ length: SECTION_PAGE_ROWS + 1 }, (_, i) => work.addBlock(big, `zz ${i}`));
+      await drain(WORK_ID, 80);
+      const refusedRow = [{ page_uuid: big, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }];
+      expect(await dirtyRows()).toEqual(refusedRow);
+
+      await expireLeases();
+      work.edit(blocks[5], "zz edited");
+      const added = work.addBlock(big, "zz added");
+      const { db, measured } = meteredDb();
+      await runIndexer({ env: testEnv(), graphs: graphs(), store: new SemanticStore(db), bindings: bindings() });
+      expect(measured.filter((m) => /FROM semantic_blocks WHERE graph_id = \? AND page_uuid = \?/.test(m.sql))).toEqual([]);
+      expect(await dirtyRows()).toEqual(refusedRow);
+      expect((await stateOf()).status).toBe("ready");
+      expect((await rows()).some((r) => r.block_uuid === added)).toBe(true);
+
+      // Two blocks moved away: 3,002 rows become 3,000, and the page is sectioned.
+      const other = work.addPage("zz Other");
+      await expireLeases();
+      work.move(blocks[0], { pageId: other });
+      work.move(blocks[1], { pageId: other });
+      await drain(WORK_ID, 80);
+      expect(await dirtyRows()).toEqual([]);
+      expect((await sectionRows()).filter((x) => x.page_uuid === big).length).toBeGreaterThan(0);
+
+      // One added (refused again at 3,001), then one made private: 3,000 again, sectioned. (A removed
+      // block is the limits test's case.)
+      await expireLeases();
+      work.addBlock(big, "zz one more");
+      await drain(WORK_ID, 80);
+      expect(await dirtyRows()).toEqual(refusedRow);
+      await expireLeases();
+      work.tagBlock(blocks[2], "Private");
+      await drain(WORK_ID, 80);
+      expect(await dirtyRows()).toEqual([]);
+      expect((await sectionRows()).filter((x) => x.page_uuid === big).length).toBeGreaterThan(0);
+      await expectExactVectors();
+    });
+  });
+
+  // Review round 3: a page over the cap must not hold back the pages behind it, a moved block's old
+  // section must leave Vectorize before the block can turn private, and a refused page loses every
+  // retired vector, not only those among the rows read.
+  describe("review round 3", () => {
+    it("a growing page that sorts before the pages holding retired vectors at the cap does not stop them: the rebuild drains to ready", async () => {
+      await seed0008Era(
+        WORK_ID,
+        Array.from({ length: 5 }, (_, p) => ({ title: `zz Era ${p}`, texts: [0, 1, 2].map((i) => `zz era ${p} block ${i}`) })),
+      );
+      expect(await retiredRows()).toHaveLength(15);
+      // Created after migration 0009: no retired rows, so its section is pure growth, and it sorts first.
+      const fresh = work.addPage("aa New page", [], "00000000-0000-0000-0000-000000000000");
+      work.addBlock(fresh, "zz new one");
+      work.addBlock(fresh, "zz new two");
+      for (let i = 0; i < 6 && (await semanticStore().state(WORK_ID))?.status !== "ready"; i++) {
+        await expireLeases();
+        await run(15);
+      }
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await retiredRows()).toEqual([]);
+      expect(await dirtyRows()).toEqual([]);
+      expect((await sectionRows()).map((s) => s.page_uuid)).toContain(fresh);
+      await expectExactVectors();
+    });
+
+    it("at the cap in steady state, a page that drops chunks is taken past two growing pages that sort first, which then fit; the error names the first", async () => {
+      const grows = work.addPage("aa Grows", [], "00000000-0000-0000-0000-000000000001");
+      work.addBlock(grows, longText(0));
+      const growsToo = work.addPage("ab Grows too", [], "00000000-0000-0000-0000-000000000002");
+      work.addBlock(growsToo, longText(1));
+      const shrinks = work.addPage("zz Shrinks", [], "ffffffff-0000-4000-8000-000000000001");
+      const packed = [longText(2), longText(3), longText(4), longText(5)].map((t) => work.addBlock(shrinks, t));
+      await drain();
+      expect(await semanticStore().vectorTotal()).toBe(6);
+      await expireLeases();
+      work.addBlock(grows, longText(6));
+      work.addBlock(grows, longText(7));
+      work.addBlock(growsToo, longText(8));
+      // Shortened, its four blocks pack into one chunk: three ordinals dropped and no row deleted (a
+      // deleted row's section would leave in the feed step, before the cap check).
+      packed.forEach((uuid, i) => work.edit(uuid, `zz short ${i}`));
+      await run(6);
+      // Both growing pages wait (6 + 2 and 6 + 1 are over 6); the shrinking one is taken, and the graph
+      // reads full, with the first skipped page's error, while a skipped page is still dirty.
+      expect((await sectionRows()).filter((s) => s.page_uuid === shrinks)).toHaveLength(1);
+      expect(await dirtyRows()).toEqual([grows, growsToo].map((page_uuid) => ({ page_uuid, refused: null })));
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({
+        status: "full",
+        error: "index is full: 6 of 6 vectors stored and this page adds 2; raise connector.semanticSearch.maxVectors (README 11.11)",
+      });
+      await expireLeases();
+      await run(6);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect((await sectionRows()).filter((s) => s.page_uuid === grows)).toHaveLength(3);
+      expect(await semanticStore().vectorTotal()).toBe(6);
+      await expectExactVectors();
+    });
+
+    it.each([
+      ["the daily budget spent", "budget"],
+      ["every embedding failing", "frozen"],
+    ])("a block moved to another page and then tagged Private, its old page not yet rebuilt (%s): the old section leaves Vectorize", async (_label, how) => {
+      const alpha = work.addPage("zz Alpha");
+      const secret = work.addBlock(alpha, "zz secret salary figures");
+      const note = work.addBlock(alpha, "zz keep note");
+      const beta = work.addPage("zz Beta");
+      work.addBlock(beta, "zz beta note");
+      await drain();
+      const oldSection = (await sectionOf(secret))!;
+      expect(await sectionOf(note)).toBe(oldSection);
+      expect(index.vectors.has(oldSection)).toBe(true);
+      if (how === "budget") {
+        const day = new Date().toISOString().slice(0, 10);
+        await env.DB.prepare("UPDATE semantic_state SET embeds_day = ?, embeds_today = ? WHERE graph_id = ?")
+          .bind(day, DAILY_EMBED_CHUNKS, WORK_ID)
+          .run();
+      } else {
+        embedder.failWith = new Error("frozen");
+      }
+      await expireLeases();
+      work.move(secret, { pageId: beta });
+      await run();
+      await expireLeases();
+      work.tagBlock(secret, "Private");
+      await run();
+      expect((await rows()).map((r) => r.block_uuid)).not.toContain(secret);
+      expect(index.vectors.has(oldSection)).toBe(false);
+      expect((await sectionRows()).map((s) => s.vector_id)).not.toContain(oldSection);
+      embedder.failWith = null;
+      await expectExactVectors();
+    });
+
+    it("a refused page with more than 3,001 rows from before migration 0009 loses every retired vector, and no hit comes from it", async () => {
+      const seeded = await seed0008Era(WORK_ID, [
+        { title: "zz Era Huge", texts: Array.from({ length: SECTION_PAGE_ROWS + 20 }, (_, i) => `zz era ${i}`) },
+        { title: "zz Era Small", texts: ["zz control note"] },
+      ]);
+      const huge = seeded[0].pageId;
+      // Created after migration 0009, after the refused page in page order: its one section fits only
+      // when the step counts every retired vector the refusal deletes.
+      const fresh = work.addPage("zz Fresh", [], "ffffffff-0000-4000-8000-000000000002");
+      work.addBlock(fresh, "zz fresh note");
+      const statuses: string[] = [];
+      for (let i = 0; i < 80 && statuses.at(-1) !== "ready"; i++) {
+        await run(20);
+        await expireLeases();
+        statuses.push((await semanticStore().state(WORK_ID))!.status);
+      }
+      expect(statuses).not.toContain("full");
+      expect(statuses.at(-1)).toBe("ready");
+      expect(await dirtyRows()).toEqual([{ page_uuid: huge, refused: "page has more than 3,000 indexed blocks; the limit is 3,000" }]);
+      expect(await retiredRows()).toEqual([]);
+      expect(seeded.filter((s) => index.vectors.has(s.vectorId))).toEqual([]);
+      expect(await semanticStore().vectorTotal()).toBe(2);
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "zz era 3015" })).text);
+      // The keyword leg still finds its text (the sync server's search); meaning finds none of it.
+      const hugeUuids = new Set(seeded.filter((s) => s.pageId === huge).map((s) => s.uuid));
+      const fromHuge = (body.results ?? []).filter((r: { uuid: string }) => hugeUuids.has(r.uuid));
+      expect(fromHuge.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic"))).toEqual([]);
+      await expectExactVectors();
+    });
+  });
+
+  describe("ready only when no unrefused page is dirty, on every path", () => {
+    it("a feed page that ends the listing with pages dirty leaves building (the section step crashing after it)", async () => {
+      const page = work.addPage("zz Alpha");
+      work.addBlock(page, "zz one");
+      const failing = meteredDb(/FROM semantic_sections WHERE graph_id = \? AND page_uuid/);
+      await expect(runAt(Date.now(), 10_000, new SemanticStore(failing.db))).rejects.toThrow(/D1 failed/);
+      const state = await semanticStore().state(WORK_ID);
+      expect(state).toMatchObject({ cursor: null, status: "building" });
+      expect(state?.t).not.toBeNull();
+      expect(await dirtyRows()).toHaveLength(1);
+    });
+
+    it("a feed page with nothing changed leaves building while a page is dirty", async () => {
+      const page = work.addPage("zz Alpha");
+      const one = work.addBlock(page, "zz one");
+      await drain();
+      await expireLeases();
+      work.edit(one, "zz one edited");
+      const failing = () => new SemanticStore(meteredDb(/FROM semantic_sections WHERE graph_id = \? AND page_uuid/).db);
+      await expect(runAt(Date.now(), 10_000, failing())).rejects.toThrow(/D1 failed/);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
+      // A run whose feed page has nothing new still leaves building.
+      await expireLeases();
+      await expect(runAt(Date.now(), 10_000, failing())).rejects.toThrow(/D1 failed/);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
+      await expireLeases();
+      await drain();
+    });
+
+    it("the section step's finish leaves building while more dirty pages wait than it takes, then ready", async () => {
+      for (let p = 0; p < 11; p++) work.addBlock(work.addPage(`zz Page ${String(p).padStart(2, "0")}`), `zz note ${p}`);
+      await run();
+      expect((await dirtyRows()).length).toBe(1);
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("building");
+      await expireLeases();
+      await run();
+      expect((await semanticStore().state(WORK_ID))?.status).toBe("ready");
+    });
+  });
+
+  describe("rebuild from 0008-era data", () => {
+    it("search resolves retired ids mid-drain and section ids after; the retired table empties and every old id is deleted", async () => {
+      const titles = Array.from({ length: 11 }, (_, p) => `zz Era ${String(p).padStart(2, "0")}`);
+      const seeded = await seed0008Era(WORK_ID, titles.map((title, p) => ({ title, texts: [`zz era block ${p} pricing`, `zz era other ${p}`] })));
+      await env.DB.prepare(
+        "UPDATE semantic_state SET epoch = NULL, t = NULL, pending_t = NULL, cursor = NULL, last_uuid = NULL, status = 'building', error = NULL",
+      ).run();
+      const deleted: string[] = [];
+      const originalDelete = index.deleteByIds.bind(index);
+      index.deleteByIds = async (ids: string[]) => (deleted.push(...ids), originalDelete(ids));
+
+      // Before any run: every vector is retired and still answers.
+      const q = "block 10 pricing";
+      let body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      expect(body.results[0]).toMatchObject({ uuid: seeded[20].uuid, "semantic-rank": 1 });
+
+      // One run: the listing ends and 10 of the 11 pages are built; page 10 is still retired.
+      await run();
+      expect(await dirtyRows()).toEqual([{ page_uuid: seeded[20].pageId, refused: null }]);
+      expect(await retiredRows()).toEqual([seeded[20].vectorId, seeded[21].vectorId].sort());
+      body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q, limit: 50 })).text);
+      const uuids = body.results.map((r: { uuid: string }) => r.uuid);
+      expect(uuids[0]).toBe(seeded[20].uuid); // through its retired id
+      expect(new Set(uuids).size).toBe(uuids.length);
+      // Page 0's section, re-ranked (the title search for the phrase finds only block 10): block 0 is a
+      // hit; the other member shares no word with the query (similarity 0), so it is left out.
+      expect(body.results.find((r: { uuid: string }) => r.uuid === seeded[0].uuid)?.similarity).not.toBeNull();
+      expect(uuids).not.toContain(seeded[1].uuid);
+
+      // A split write (possible only if the page step's two writes were split): block 0 is both
+      // retired and in a live section. It is returned once, through the section.
+      await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) VALUES (?, ?)").bind(seeded[0].vectorId, WORK_ID).run();
+      await index.upsert([{ id: seeded[0].vectorId, values: fakeEmbed("zz Era 00 > zz era block 0 pricing era block 10"), namespace: WORK_ID }]);
+      body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q, limit: 50 })).text);
+      const zero = body.results.filter((r: { uuid: string }) => r.uuid === seeded[0].uuid);
+      expect(zero).toHaveLength(1);
+      // Through the section: at its own block document's similarity (the section is re-ranked), not the
+      // retired vector's, which resolves nothing while the block is in a section.
+      const viaRetired = (await index.query(fakeEmbed(q), { topK: 50, namespace: WORK_ID })).matches.find((m) => m.id === seeded[0].vectorId)!;
+      const qv = fakeEmbed(q);
+      const own = fakeEmbed(documentText({ pageTitle: "zz Era 00", breadcrumb: [], text: "zz era block 0 pricing" })).reduce((n, x, i) => n + x * qv[i], 0);
+      expect(viaRetired.score.toFixed(3)).not.toBe(own.toFixed(3));
+      expect(zero[0].similarity).toBe(Number(own.toFixed(3)));
+      await env.DB.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id = ?").bind(seeded[0].vectorId).run();
+      await index.deleteByIds([seeded[0].vectorId]);
+
+      await expireLeases();
+      await drain();
+      expect(await retiredRows()).toEqual([]);
+      for (const s of seeded) {
+        expect(deleted).toContain(s.vectorId);
+        expect(index.vectors.has(s.vectorId)).toBe(false);
+      }
+      const state = await env.DB.prepare("SELECT vectors FROM semantic_state WHERE graph_id = ?").bind(WORK_ID).first<{ vectors: number }>();
+      expect(state?.vectors).toBe((await sectionRows()).length);
+      expect(index.vectors.size).toBe(11);
+      await expectExactVectors();
+    });
+    it("with a tag, a retired block id is a hit only while its block carries the tag, as a section member is", async () => {
+      const [plain, tagged] = await seed0008Era(WORK_ID, [
+        { title: "zz Era Plain", texts: ["zz quarterly pricing review"] },
+        { title: "zz Era Ops", texts: ["zz quarterly pricing runbook"], tags: ["ops"] },
+      ]);
+      const q = "quarterly pricing";
+      const all = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const semantic = (body: { results: { uuid: string; "found-by": string[] }[] }) =>
+        body.results.filter((r) => r["found-by"].includes("semantic")).map((r) => r.uuid).sort();
+      expect(semantic(all)).toEqual([plain.uuid, tagged.uuid].sort());
+      const filtered = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q, tag: "ops" })).text);
+      expect(filtered.results.map((r: { uuid: string }) => r.uuid)).toEqual([tagged.uuid]);
+      expect(semantic(filtered)).toEqual([tagged.uuid]);
+    });
+
+    it("a block found twice by the semantic leg (Vectorize answering an id twice) is one hit, at its best similarity", async () => {
+      const page = work.addPage("zz Atlas");
+      const hiring = work.addBlock(page, "zz Interviewing two backend engineers");
+      const retired = await seed0008Era(WORK_ID, [{ title: "zz Era Hiring", texts: ["zz hiring backend engineers"] }]);
+      await drain();
+      const query = index.query.bind(index);
+      index.query = async (vector: number[], opts: { topK: number; namespace: string }) => {
+        const answer = await query(vector, opts);
+        // Each id answered twice, the copy just below the original, so a kept copy would push every later hit down a rank.
+        return { ...answer, matches: answer.matches.flatMap((m) => [m, { ...m, score: m.score - 1e-9 }]) };
+      };
+      const q = "hiring backend engineers";
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const uuids = body.results.map((r: { uuid: string }) => r.uuid);
+      expect(uuids).toContain(hiring);
+      expect(uuids).toContain(retired[0].uuid);
+      expect(new Set(uuids).size).toBe(uuids.length);
+      index.query = query;
+      const once = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      const view = (b: { results: { uuid: string; similarity: number | null; "semantic-rank": number | null }[] }) =>
+        b.results.map((r) => [r.uuid, r.similarity, r["semantic-rank"]]);
+      expect(view(body)).toEqual(view(once));
+    });
+  });
+
+  it("orphans: a disconnected graph's section and retired ids are deleted from Vectorize, then its rows, dirty rows and state", async () => {
+    const seeded = await seed0008Era(WORK_ID, [{ title: "zz Era", texts: ["zz era one", "zz era two"] }]);
+    await env.DB.prepare("UPDATE semantic_state SET epoch = NULL, t = NULL, cursor = NULL, status = 'building'").run();
+    const page = work.addPage("zz Fresh");
+    const fresh = work.addBlock(page, "zz fresh one");
+    await drain();
+    const sections = (await sectionRows()).map((s) => s.vector_id);
+    expect(sections.length).toBeGreaterThan(0);
+    // Leave a dirty row and a retired row behind, as a graph disconnected mid-rebuild would.
+    await expireLeases();
+    work.edit(fresh, "zz fresh edited");
+    embedder.failWith = new Error("frozen");
+    await run();
+    await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) VALUES (?, ?)").bind(seeded[0].vectorId, WORK_ID).run();
+    await index.upsert([{ id: seeded[0].vectorId, values: fakeEmbed("zz era one"), namespace: WORK_ID }]);
+    expect(await dirtyRows()).toHaveLength(1);
+    embedder.failWith = null;
+
+    await graphs().remove("work");
+    await expireLeases();
+    const report = await run();
+    expect(report.orphansDeleted).toBe(sections.length + 1);
+    expect(index.vectors.size).toBe(0);
+    expect(await rows()).toEqual([]);
+    expect(await dirtyRows()).toEqual([]);
+    expect(await sectionRows()).toEqual([]);
+    expect(await retiredRows()).toEqual([]);
+    await run();
+    expect(await semanticStore().state(WORK_ID)).toBeNull();
+  });
+
+  describe("reconnecting a graph while its orphans are being deleted", () => {
+    const addWork = () =>
+      graphs().add({
+        alias: "work", graphId: WORK_ID, graphName: "Work", mode: "write", permission: "both", expiresAt: null, token: WORK_TOKEN,
+      });
+
+    /** Once ready again: every live block has a row, every vector is a section row, no retired row is left. */
+    async function expectRebuilt(live: string[]): Promise<void> {
+      expect((await rows()).map((r) => r.block_uuid)).toEqual([...live].sort());
+      expect(await retiredRows()).toEqual([]);
+      expect(await dirtyRows()).toEqual([]);
+      const sections = (await sectionRows()).map((s) => s.vector_id).sort();
+      expect([...index.vectors.keys()].sort()).toEqual(sections);
+      await expectExactVectors();
+      const state = await semanticStore().state(WORK_ID);
+      expect(state).toMatchObject({ status: "ready", error: null, t: work.t });
+    }
+
+    it("after a failed Vectorize delete in the orphan run, the graph is listed in full again: every block is back", async () => {
+      const page = work.addPage("zz Reconnect");
+      const ids = [work.addBlock(page, "zz one"), work.addBlock(page, "zz two"), work.addBlock(page, "zz three")];
+      await drain();
+      await graphs().remove("work");
+      const original = index.deleteByIds.bind(index);
+      index.deleteByIds = async () => {
+        index.deleteByIds = original;
+        throw new Error("vectorize down");
+      };
+      await expireLeases();
+      await expect(run()).rejects.toThrow("Vectorize delete failed: vectorize down");
+      await addWork();
+      await expireLeases();
+      await drain();
+      await expectRebuilt(ids);
+    });
+
+    it("within the orphan window (more vectors than one orphan run deletes), no block row is lost and no vector is stranded", async () => {
+      const alpha = work.addPage("zz Alpha");
+      const a = work.addBlock(alpha, "zz alpha one");
+      const beta = work.addPage("zz Beta");
+      const b1 = work.addBlock(beta, "zz beta one");
+      const b2 = work.addBlock(beta, "zz beta two");
+      const gamma = work.addPage("zz Gamma");
+      work.addBlock(gamma, "zz gamma one");
+      await drain();
+      // Retired block vectors past ORPHAN_BATCH, as the rebuild after migration 0009 leaves them.
+      const retired = Array.from({ length: ORPHAN_BATCH + 100 }, (_, i) => `retired-${String(i).padStart(4, "0")}`);
+      for (let i = 0; i < retired.length; i += 50) {
+        const slice = retired.slice(i, i + 50);
+        await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) SELECT value, ? FROM json_each(?)")
+          .bind(WORK_ID, JSON.stringify(slice))
+          .run();
+        await index.upsert(slice.map((id) => ({ id, values: fakeEmbed(id), namespace: WORK_ID })));
+      }
+
+      await graphs().remove("work");
+      await expireLeases();
+      const first = await run();
+      expect(first.orphansDeleted).toBe(ORPHAN_BATCH);
+      // A page deleted while the graph was disconnected: its section must not be left behind.
+      for (const uuid of [...work.blocks.values()].filter((x) => x.pageId === gamma).map((x) => x.uuid)) work.remove(uuid);
+      await addWork();
+      await expireLeases();
+      // Connected again with vectors left: the indexer leaves the marked graph alone while the orphan
+      // step deletes the rest, then lists it in full.
+      const requests = work.feedRequests.length;
+      const second = await run();
+      expect(second.orphansDeleted).toBe(retired.length - ORPHAN_BATCH + 3);
+      expect(second.graphs).toEqual([{ alias: "work", status: "building", pages: 0, embedded: 0, deleted: 0, sections: 0, refused: 0 }]);
+      expect(work.feedRequests).toHaveLength(requests);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "building", error: ORPHANED_ERROR, t: null });
+      await expireLeases();
+      await drain();
+      await expectRebuilt([a, b1, b2]);
+    });
+  });
+
+  describe("mapping a section hit to one block", () => {
+    function member(uuid: string, text: string, breadcrumb: string[] = [], tags: string[] = []): StoredBlock {
+      return {
+        vectorId: `v-${uuid}`, graphId: WORK_ID, uuid, pageId: "p", pageTitle: "zz P", breadcrumb, text, tags, hash: "h",
+        sectionVectorId: "s", retired: false,
+      } as StoredBlock;
+    }
+    const Q = "pricing decision for the starter tier";
+    const pick = (members: StoredBlock[], tag?: string) => {
+      const forward = pickMember(Q, members, tag)?.uuid;
+      // The same members in reversed and rotated order pick the same block.
+      expect(pickMember(Q, [...members].reverse(), tag)?.uuid).toBe(forward);
+      expect(pickMember(Q, [...members.slice(1), members[0]], tag)?.uuid).toBe(forward);
+      return forward;
+    };
+
+    it("pickMember: most query words in its text, even when deeper, and before words in the breadcrumb", () => {
+      expect(pick([member("a", "zz pricing"), member("b", "zz pricing decision starter", ["zz x", "zz y"])])).toBe("b");
+      expect(pick([member("a", "zz pricing decision"), member("b", "zz pricing", ["zz starter tier decision"])])).toBe("a");
+    });
+
+    it("pickMember: equal text words, then more query words in its breadcrumb, even when deeper", () => {
+      expect(pick([member("a", "zz pricing one"), member("b", "zz pricing two", ["zz starter tier"])])).toBe("b");
+    });
+
+    it("pickMember: equal words, the shallowest, even when shorter", () => {
+      expect(pick([member("a", "zz pricing long long long", ["zz x", "zz y"]), member("b", "zz pricing", ["zz x"])])).toBe("b");
+    });
+
+    it("pickMember: equal words and depth, the longest text; then the smallest uuid", () => {
+      expect(pick([member("a", "zz pricing"), member("b", "zz pricing longer")])).toBe("b");
+      expect(pick([member("b", "zz pricing"), member("a", "zz pricing")])).toBe("a");
+    });
+
+    it("pickMember: with a tag only a member carrying it, and none without one", () => {
+      expect(pick([member("a", "zz pricing decision starter"), member("b", "zz other", [], ["ops"])], "ops")).toBe("b");
+      expect(pick([member("a", "zz pricing decision starter"), member("b", "zz other")], "ops")).toBeUndefined();
+      expect(pickMember(Q, [], undefined)).toBeUndefined();
+    });
+
+    // Every kind of id that reaches blocksFor, through the real store on real D1 (spec 3.5).
+    it("blocksFor resolves a section id to its members, a still-retired block id with no section to its row, and a keyword uuid; nothing else", async () => {
+      const [r1, r2] = await seed0008Era(WORK_ID, [{ title: "zz Era", texts: ["zz era one", "zz era two"] }]);
+      const store = semanticStore();
+      const state = (await store.state(WORK_ID))!;
+      const doc = (uuid: string, pageId: string, text: string) => toDocument(WORK_ID, { uuid, pageId, pageTitle: "zz New", breadcrumb: [], text, tags: [] });
+      const n1 = await doc("00000000-0000-4000-a000-000000000001", "zz-page-new", "zz new one");
+      const n2 = await doc("00000000-0000-4000-a000-000000000002", "zz-page-new", "zz new two");
+      const kw = await doc("00000000-0000-4000-a000-000000000003", "zz-page-kw", "zz keyword only");
+      await store.commit({ upserts: [n1, n2, kw], deleteVectorIds: [], state });
+      await store.commitSections({
+        graphId: WORK_ID, pageUuid: "zz-page-new", upserts: [{ vectorId: "zz-section", ordinal: 0, hash: "h", members: 2, words: 6 }],
+        deleteSectionIds: [], members: [{ sectionVectorId: "zz-section", uuids: [n1.uuid, n2.uuid] }], deleteRetiredIds: [], day: "2026-12-18", embedded: 1,
+      });
+      // r2 is retired and also in a section (a split write): its retired id resolves nothing.
+      await store.commitSections({
+        graphId: WORK_ID, pageUuid: r2.pageId, upserts: [{ vectorId: "zz-split", ordinal: 0, hash: "h", members: 1, words: 3 }],
+        deleteSectionIds: [], members: [{ sectionVectorId: "zz-split", uuids: [r2.uuid] }], deleteRetiredIds: [], day: "2026-12-18", embedded: 0,
+      });
+      const ids = (rows: StoredBlock[]) => rows.map((r) => [r.uuid, r.sectionVectorId, r.retired]).sort();
+      expect(ids(await store.blocksFor(WORK_ID, ["zz-section"], []))).toEqual([[n1.uuid, "zz-section", false], [n2.uuid, "zz-section", false]].sort());
+      expect(ids(await store.blocksFor(WORK_ID, [r1.vectorId], []))).toEqual([[r1.uuid, null, true]]);
+      expect(ids(await store.blocksFor(WORK_ID, [], [kw.uuid]))).toEqual([[kw.uuid, null, false]]);
+      // A block id that is not retired (no vector is written under it since 0009), a retired id whose
+      // block is in a section, a stale section id, and another graph's: nothing.
+      expect(await store.blocksFor(WORK_ID, [n1.vectorId, kw.vectorId], [])).toEqual([]);
+      expect(await store.blocksFor(WORK_ID, [r2.vectorId], [])).toEqual([]);
+      expect(await store.blocksFor(WORK_ID, ["zz-stale-section"], [])).toEqual([]);
+      expect(await store.blocksFor(HOME_ID, ["zz-section", r1.vectorId], [kw.uuid])).toEqual([]);
+      // A retired id no longer in semantic_retired_vectors (deleted moments ago) resolves nothing.
+      await env.DB.prepare("DELETE FROM semantic_retired_vectors WHERE vector_id = ?").bind(r1.vectorId).run();
+      expect(await store.blocksFor(WORK_ID, [r1.vectorId], [])).toEqual([]);
+      // All kinds in one call: one statement, each row once.
+      expect(ids(await store.blocksFor(WORK_ID, ["zz-section", r1.vectorId, r2.vectorId, n1.vectorId], [kw.uuid, n1.uuid]))).toEqual(
+        [[n1.uuid, "zz-section", false], [n2.uuid, "zz-section", false], [kw.uuid, null, false]].sort(),
+      );
+    });
+
+    it("semantic_search answers a section hit with its best member; with a tag, a section with no tagged member is dropped while a keyword hit stays", async () => {
+      const alpha = work.addPage("zz Alpha");
+      const meetings = work.addBlock(alpha, "zz Meetings");
+      const decision = work.addBlock(alpha, "zz decision on pricing", { parent: meetings });
+      work.addBlock(alpha, "zz lunch order", { parent: meetings });
+      const ops = work.addPage("zz Ops");
+      const tagged = work.addBlock(ops, "zz pricing runbook", { tags: ["ops"] });
+      await drain();
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "pricing decision" })).text);
+      const first = body.results.find((r: { uuid: string }) => r.uuid === decision);
+      expect(first).toMatchObject({ page: "zz Alpha", breadcrumb: ["zz Meetings"], text: "zz decision on pricing", "semantic-rank": 1 });
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).not.toContain(meetings);
+
+      const filtered = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "pricing runbook", tag: "ops" })).text);
+      expect(filtered.results.map((r: { uuid: string }) => r.uuid)).toEqual([tagged]);
+      expect(filtered.results[0]["found-by"].sort()).toEqual(["keyword", "semantic"]);
+      const noKeyword = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "pricing decision", tag: "ops" })).text);
+      expect(noKeyword.results.map((r: { uuid: string }) => r.uuid)).toEqual([tagged]);
+    });
+
+    it("semantic_search ranks a section's members by their own similarity, as a block index would; a member sharing nothing with the query is left out", async () => {
+      const atlas = work.addPage("zz Atlas");
+      const outage = work.addBlock(atlas, "zz Postmortem: the outage on Tuesday was a bad config deploy");
+      const hiring = work.addBlock(atlas, "zz Interviewing two backend engineers");
+      const recruit = work.addBlock(atlas, "zz Recruit a contractor");
+      await drain();
+      expect(new Set([await sectionOf(outage), await sectionOf(hiring), await sectionOf(recruit)]).size).toBe(1);
+      embedder.calls = [];
+      const q = "Are we hiring?";
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q })).text);
+      // Each member is a hit at the cosine of its own block document, nearest first.
+      const cos = (text: string) => {
+        const a = fakeEmbed(q);
+        const b = fakeEmbed(documentText({ pageTitle: "zz Atlas", breadcrumb: [], text }));
+        return a.reduce((sum, x, i) => sum + x * b[i], 0);
+      };
+      const expected = [
+        { uuid: hiring, similarity: cos("zz Interviewing two backend engineers") },
+        { uuid: recruit, similarity: cos("zz Recruit a contractor") },
+      ].sort((x, y) => y.similarity - x.similarity);
+      expect(expected.every((e) => e.similarity > 0)).toBe(true);
+      expect(body.results.map((r: { uuid: string; similarity: number; "semantic-rank": number }) => [r.uuid, r.similarity, r["semantic-rank"]])).toEqual(
+        expected.map((e, i) => [e.uuid, Number(e.similarity.toFixed(3)), i + 1]),
+      );
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).not.toContain(outage);
+      // One embedding of the query, then one call for the section's block documents.
+      expect(embedder.calls.map((c) => [...c].sort())).toEqual([
+        [q],
+        ["zz Atlas > zz Interviewing two backend engineers", "zz Atlas > zz Postmortem: the outage on Tuesday was a bad config deploy", "zz Atlas > zz Recruit a contractor"],
+      ]);
+    });
+
+    it("semantic_search re-ranks at most MEMBER_EMBEDS_PER_SEARCH blocks and MEMBER_EMBED_CHARS characters, whole sections in vector order; a section past either keeps one hit, its pick, at the section's similarity", async () => {
+      // Sections of three blocks: the 17th would take the re-rank to 51 blocks.
+      const groups = Math.floor(MEMBER_EMBEDS_PER_SEARCH / 3) + 1;
+      const fit = (groups - 1) * 3;
+      for (let i = 0; i < groups; i++) {
+        const page = work.addPage(`zz Recruiting ${i}`);
+        work.addBlock(page, `zz recruit note ${i} first`);
+        work.addBlock(page, `zz recruit note ${i} second longer`);
+        work.addBlock(page, `zz recruit note ${i} third`);
+      }
+      await drain();
+      expect(await sectionRows()).toHaveLength(groups);
+      embedder.calls = [];
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?", limit: 50 })).text);
+      const semantic = body.results.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic"));
+      // 16 sections re-ranked (48 blocks), the 17th one hit: its longest member, by pickMember.
+      expect(semantic).toHaveLength(fit + 1);
+      expect(embedder.calls.map((c) => c.length)).toEqual([1, fit]);
+      const embedded = new Set(embedder.calls[1]);
+      const past = semantic.filter((r: { page: string; text: string }) => !embedded.has(`${r.page} > ${r.text}`));
+      expect(past).toHaveLength(1);
+      expect(past[0].text).toMatch(/^zz recruit note \d+ second longer$/);
+      // Stage 4: a pick past the limit stands for its section too, so it carries section-blocks, as every re-ranked member does.
+      expect(past[0]["section-blocks"]).toBe(3);
+      expect(semantic.every((r: { "section-blocks"?: number }) => r["section-blocks"] === 3)).toBe(true);
+    });
+
+    it("semantic_search stops the re-rank at MEMBER_EMBED_CHARS characters before the block limit, at the first section that does not fit; the sections past it keep a hit each", async () => {
+      // Long blocks near the query (one 1,500-character document each), then a short block further away.
+      const pages = Math.ceil(MEMBER_EMBED_CHARS / DOCUMENT_CHARS) + 1;
+      for (let i = 0; i < pages; i++) work.addBlock(work.addPage(`zz Long ${i}`), `zz hiring ${i} ${"recruit ".repeat(250)}`.trim());
+      const short = work.addBlock(work.addPage("zz Short"), `zz hiring ${"lorem ".repeat(20)}`.trim());
+      await drain();
+      embedder.calls = [];
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?", limit: 50 })).text);
+      const sent = embedder.calls.slice(1).flat();
+      expect(embedder.calls).toHaveLength(2);
+      expect(sent.reduce((n, t) => n + t.length, 0)).toBeLessThanOrEqual(MEMBER_EMBED_CHARS);
+      expect(sent).toHaveLength(Math.floor(MEMBER_EMBED_CHARS / DOCUMENT_CHARS));
+      expect(sent.every((t) => t.startsWith("zz Long "))).toBe(true);
+      // The short block would fit the characters left, but it comes after a section that did not.
+      const semantic = body.results.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic"));
+      expect(semantic).toHaveLength(pages + 1);
+      expect(semantic.at(-1).uuid).toBe(short);
+    });
+
+    it("semantic_search fails the call, naming the member ranking, when the member embedding fails", async () => {
+      const atlas = work.addPage("zz Atlas");
+      work.addBlock(atlas, "zz Postmortem: the outage on Tuesday was a bad config deploy");
+      work.addBlock(atlas, "zz Interviewing two backend engineers");
+      await drain();
+      const embed = embedder.embed.bind(embedder);
+      let calls = 0;
+      embedder.embed = async (texts: string[]) => {
+        calls += 1;
+        if (calls === 2) throw new Error("model down");
+        return embed(texts);
+      };
+      const failed = await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "Are we hiring?" });
+      expect(failed).toEqual({ isError: true, text: "section member ranking failed: model down" });
+    });
+
+    it.each([
+      ["rank memory", { rank: "memory" }],
+      ["updated_after", { updated_after: "2020-01-01" }],
+    ])("a stale section id (its rows deleted after the Vectorize answer) never reaches the signals request (%s)", async (_label, extra) => {
+      const page = work.addPage("zz P");
+      work.addBlock(page, "zz quarterly budget review");
+      const kept = work.addBlock(work.addPage("zz Q"), "zz budget kept");
+      await drain();
+      const sections = await sectionRows();
+      expect([...index.vectors.keys()].sort()).toEqual(sections.map((s) => s.vector_id).sort());
+      await env.DB.prepare("DELETE FROM semantic_blocks WHERE page_uuid = ?").bind(page).run();
+      work.signalsRequests = [];
+      const result = await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "money budget", ...extra });
+      expect(result.isError, result.text).toBe(false);
+      const sent = work.signalsRequests.flatMap((u) => u.searchParams.get("ids")!.split(","));
+      expect(sent).toEqual([kept]);
+    });
+
+    it("memory mode ranks a section hit with the picked block's signals", async () => {
+      const page = work.addPage("zz Alpha");
+      const fresh = work.addBlock(page, "zz unrelated words", { signals: { ageDays: 0, referenceCount: 31 } });
+      const picked = work.addBlock(page, "zz warehouse pallets", { signals: { ageDays: 180, referenceCount: 3 } });
+      await drain();
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "warehouse pallets", rank: "memory" })).text);
+      const hit = body.results.find((r: { uuid: string }) => r.uuid === picked);
+      expect(hit).toMatchObject({ "reference-count": 3, importance: 1.2, recency: 0.5 });
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).not.toContain(fresh);
+    });
+  });
+
+  describe("section fields, short weighting and status (plan 2026-12-18 stage 4)", () => {
+    const MULTI = "inventory level reporting";
+
+    /** Crafted vectors: the query is axis 0; a section's text and each member's document get the vector given. */
+    function craftedPage(crafted: CraftedEmbedder, title: string, texts: string[], sectionCos: number, memberCos: (number | null)[]): string[] {
+      const page = work.addPage(title);
+      const uuids = texts.map((text) => work.addBlock(page, text));
+      const sections = sectionTexts(title, uuids.map((uuid, i) => ({ uuid, breadcrumb: [], text: texts[i] })));
+      expect(sections).toHaveLength(1);
+      crafted.vectors.set(sections[0], unitAt(sectionCos));
+      texts.forEach((text, i) => {
+        const cos = memberCos[i];
+        crafted.vectors.set(documentText({ pageTitle: title, breadcrumb: [], text }), cos === null ? axis(2) : unitAt(cos));
+      });
+      return uuids;
+    }
+
+    it("section-blocks is the hit's section's block count, present only above 1: three, two and one block in one result; never on a title-only hit", async () => {
+      const crafted = new CraftedEmbedder();
+      embedder = crafted;
+      crafted.vectors.set(MULTI, axis(0));
+      const [three] = craftedPage(crafted, "zz Three", ["zz pallet audit notes", "zz second item", "zz third item"], 0.6, [0.6, null, null]);
+      const [two] = craftedPage(crafted, "zz Two", ["zz forklift checklist items", "zz other item"], 0.55, [0.55, null]);
+      const one = craftedBlock(crafted, "zz One", "none", "zz reorder point summary", 0.5);
+      await drain();
+      expect((await sectionRows()).map((s) => s.members).sort()).toEqual([1, 2, 3]);
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: MULTI })).text);
+      const byUuid = new Map(body.results.map((r: { uuid: string }) => [r.uuid, r]));
+      expect(byUuid.get(three)).toMatchObject({ "section-blocks": 3, similarity: 0.6 });
+      expect(byUuid.get(two)).toMatchObject({ "section-blocks": 2, similarity: 0.55 });
+      expect(byUuid.get(one)).toMatchObject({ similarity: 0.5 });
+      expect(byUuid.get(one)).not.toHaveProperty("section-blocks");
+      // The field sits after text, so the rest of the hit's shape is unchanged.
+      expect(Object.keys(byUuid.get(three) as object)).toEqual([
+        "uuid", "resource", "page", "page-id", "breadcrumb", "text", "section-blocks", "score", "found-by", "similarity", "semantic-rank", "keyword-rank",
+      ]);
+      // A title-only hit on a member of the three-block section matched no section: no section-blocks.
+      crafted.vectors.set("zz pallet audit", axis(0));
+      const titleOnly = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "zz pallet audit", min_similarity: 1 })).text);
+      const kw = titleOnly.results.find((r: { uuid: string }) => r.uuid === three);
+      expect(kw).toMatchObject({ "found-by": ["keyword"], similarity: null });
+      expect(kw).not.toHaveProperty("section-blocks");
+    });
+
+    it("short weighting counts a re-ranked member's own words: a short block is demoted alone or packed in a longer section; raw similarities unchanged", async () => {
+      const crafted = new CraftedEmbedder();
+      embedder = crafted;
+      crafted.vectors.set(MULTI, axis(0));
+      expect(contentWords(MULTI)).toHaveLength(RANKED_QUERY_WORDS);
+      const alone = craftedBlock(crafted, "zz Alpha", "none", "Stock dashboards", 0.58);
+      // Three two-word blocks, one section of 6 words; only the first shares anything with the query.
+      const [packed] = craftedPage(crafted, "zz Beta", ["Stock levels", "Pallet counts", "Reorder points"], 0.6, [0.55, null, null]);
+      const long = craftedBlock(crafted, "zz Gamma", "none", "Stock on hand", 0.46);
+      await drain();
+      expect((await sectionRows()).map((s) => [s.members, s.words]).sort()).toEqual([[1, 2], [1, 3], [3, 6]]);
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: MULTI })).text);
+      // Each is a hit at its own similarity, so each is weighed by its own two words, though the packed
+      // block's section has 6: 0.58 x SHORT_BLOCK_WEIGHT = 0.435 and 0.55 x SHORT_BLOCK_WEIGHT = 0.4125 fall below 0.46.
+      expect(0.58 * SHORT_BLOCK_WEIGHT).toBeLessThan(0.46);
+      expect(0.55 * SHORT_BLOCK_WEIGHT).toBeLessThan(0.58 * SHORT_BLOCK_WEIGHT);
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).toEqual([long, alone, packed]);
+      expect(body.results.map((r: { similarity: number; "semantic-rank": number }) => [r.similarity, r["semantic-rank"]])).toEqual([
+        [0.46, 1], [0.58, 2], [0.55, 3],
+      ]);
+    });
+
+    it("a retired block hit keeps the per-block rule: its own two words demote it, during the rebuild", async () => {
+      const crafted = new CraftedEmbedder();
+      embedder = crafted;
+      crafted.vectors.set(MULTI, axis(0));
+      const [short, long] = await seed0008Era(WORK_ID, [
+        { title: "zz Era Short", texts: ["Stock dashboards"] },
+        { title: "zz Era Long", texts: ["Stock on hand"] },
+      ]);
+      await index.upsert([
+        { id: short.vectorId, values: unitAt(0.58), namespace: WORK_ID },
+        { id: long.vectorId, values: unitAt(0.46), namespace: WORK_ID },
+      ]);
+      const body = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: MULTI })).text);
+      expect(body.results.map((r: { uuid: string; similarity: number; "semantic-rank": number }) => [r.uuid, r.similarity, r["semantic-rank"]])).toEqual([
+        [long.uuid, 0.46, 1],
+        [short.uuid, 0.58, 2],
+      ]);
+      for (const r of body.results) expect(r).not.toHaveProperty("section-blocks");
+      // A two-content-word question demotes nothing, retired or not.
+      crafted.vectors.set("stock reporting", axis(0));
+      const plain = JSON.parse((await callTool(semanticEnv(), "semantic_search", { graph: "work", q: "stock reporting" })).text);
+      expect(plain.results.filter((r: { "found-by": string[] }) => r["found-by"].includes("semantic")).map((r: { uuid: string }) => r.uuid)).toEqual([short.uuid, long.uuid]);
+    });
+
+    it("sectionsFor answers each id that is a section of the graph with its page, by primary key; a retired id, a stale id and another graph's section are absent", async () => {
+      const [retired] = await seed0008Era(WORK_ID, [{ title: "zz Era", texts: ["zz era one"] }]);
+      await expireLeases();
+      const page = work.addPage("zz Built");
+      work.addBlock(page, "zz built one");
+      await drain();
+      const sections = await sectionRows();
+      const built = sections.find((x) => x.page_uuid === page)!;
+      const era = sections.find((x) => x.page_uuid === retired.pageId)!;
+      const store = semanticStore();
+      expect(await store.sectionsFor(WORK_ID, [built.vector_id, era.vector_id, retired.vectorId, "zz-stale"])).toEqual(
+        new Map([[built.vector_id, page], [era.vector_id, retired.pageId]]),
+      );
+      expect(await store.sectionsFor(HOME_ID, [built.vector_id])).toEqual(new Map());
+      expect(await store.sectionsFor(WORK_ID, [])).toEqual(new Map());
+    });
+
+    async function status(graph = "work", e: Env = semanticEnv("5000")) {
+      const result = await callTool(e, "semantic_index_status", { graph });
+      expect(result.isError, result.text).toBe(false);
+      return JSON.parse(result.text);
+    }
+
+    it(`semantic_index_status: pending-pages counts pages waiting, ${PENDING_PAGES_SHOWN} then "more than ${PENDING_PAGES_SHOWN}", and status stays building until it is 0`, async () => {
+      // One block per page: the first run lists 100 blocks (2 feed pages of 50) and marks 100 pages; the listing is not finished.
+      for (let p = 0; p < 150; p++) work.addBlock(work.addPage(`zz Pending ${String(p).padStart(3, "0")}`), `zz pending note ${p}`);
+      expect(PAGES_PER_RUN * PAGE_SIZE).toBe(PENDING_PAGES_SHOWN);
+      await run();
+      expect(await dirtyRows()).toHaveLength(PENDING_PAGES_SHOWN);
+      let s = await status();
+      expect(s).toMatchObject({ status: "building", "pending-pages": PENDING_PAGES_SHOWN, "refused-pages": 0, "indexed-sections": 0 });
+      // The second run ends the listing (150 pages dirty) and its section step builds 10.
+      await expireLeases();
+      await run();
+      expect(await dirtyRows()).toHaveLength(140);
+      s = await status();
+      expect(s).toMatchObject({ status: "building", "pending-pages": `more than ${PENDING_PAGES_SHOWN}`, "refused-pages": 0, "indexed-sections": 10 });
+      // Draining: exactly 100 waiting reads 100, and ready only at 0.
+      for (let i = 0; i < 4; i++) {
+        await expireLeases();
+        await run();
+      }
+      expect(await dirtyRows()).toHaveLength(PENDING_PAGES_SHOWN);
+      s = await status();
+      expect(s).toMatchObject({ status: "building", "pending-pages": PENDING_PAGES_SHOWN, "indexed-sections": 50 });
+      await expireLeases();
+      await drain();
+      s = await status();
+      expect(s).toMatchObject({ status: "ready", "pending-pages": 0, "refused-pages": 0, "indexed-sections": 150, "indexed-blocks": 150 });
+      expect(s.index).toMatchObject({ "stored-vectors": 150, "stored-blocks": 150 });
+    });
+
+    it(`semantic_index_status: a page over ${SECTION_PAGE_ROWS.toLocaleString("en-NZ")} rows is under refused-pages, not pending, and does not hold the graph in building`, async () => {
+      const ok = work.addBlock(work.addPage("zz Ok"), "zz fine");
+      const big = work.addPage("zz Big");
+      for (let i = 0; i <= SECTION_PAGE_ROWS; i++) work.addBlock(big, `zz ${i}`);
+      await drain(WORK_ID, 80);
+      expect(await dirtyRows()).toEqual([{ page_uuid: big, refused: `page has more than ${SECTION_PAGE_ROWS.toLocaleString("en-NZ")} indexed blocks; the limit is ${SECTION_PAGE_ROWS.toLocaleString("en-NZ")}` }]);
+      expect(ok).toBeTruthy();
+      const s = await status();
+      expect(s).toMatchObject({ status: "ready", "pending-pages": 0, "refused-pages": 1, "indexed-sections": 1, "indexed-blocks": SECTION_PAGE_ROWS + 2 });
+      // The refused page is named, with its reason and what to do (spec 3.4).
+      expect(s["refused-page"]).toEqual({
+        "page-id": big,
+        reason: `page has more than ${SECTION_PAGE_ROWS.toLocaleString("en-NZ")} indexed blocks; the limit is ${SECTION_PAGE_ROWS.toLocaleString("en-NZ")}. ${REFUSED_PAGE_FIX}`,
+      });
+      expect(Object.keys(s).indexOf("refused-page")).toBe(Object.keys(s).indexOf("refused-pages") + 1);
+    });
+
+    it("semantic_index_status: indexed-sections is the graph's vectors, retired block vectors included mid-rebuild; index.stored-vectors is sum(vectors) across graphs; costs state rows and one LIMIT 101 read", async () => {
+      // Work: three pages built into sections. Then home connects with two 0008-era blocks, still retired (no run since).
+      for (let p = 0; p < 3; p++) work.addBlock(work.addPage(`zz Work ${p}`), `zz work note ${p}`);
+      await drain();
+      await graphs().add({
+        alias: "home", graphId: HOME_ID, graphName: "Home", mode: "read", permission: "read", expiresAt: null, token: HOME_TOKEN,
+      });
+      await seed0008Era(HOME_ID, [{ title: "zz Era Home", texts: ["zz home one", "zz home two"] }]);
+      const vectorsOf = async (g: string) =>
+        (await env.DB.prepare("SELECT vectors FROM semantic_state WHERE graph_id = ?").bind(g).first<{ vectors: number }>())!.vectors;
+      expect(await vectorsOf(WORK_ID)).toBe(3);
+      expect(await vectorsOf(HOME_ID)).toBe(2);
+      const work_ = await status();
+      expect(work_).toMatchObject({ "indexed-sections": 3, "indexed-blocks": 3 });
+      expect(work_.index).toMatchObject({ "stored-vectors": 5, "stored-blocks": 5, vectors: index.vectors.size });
+      const home_ = await status("home");
+      expect(home_).toMatchObject({ "indexed-sections": 2, "indexed-blocks": 2, status: "building", "pending-pages": 0 });
+      expect(home_.index["stored-vectors"]).toBe(5);
+      await expectExactVectors();
+
+      // 150 dirty pages and a refused one on work: the status call reads state rows by primary key or
+      // as sums, and the dirty rows only through the pending read's LIMIT 101 and the refused count.
+      const store = semanticStore();
+      const state = (await store.state(WORK_ID))!;
+      await store.commit({ upserts: [], deleteVectorIds: [], dirty: Array.from({ length: 150 }, (_, i) => `zz-p-${String(i).padStart(3, "0")}`), state });
+      await store.refusePage(WORK_ID, "zz-p-000", "zz reason", []);
+      const { db, measured } = meteredDb();
+      const result = await callTool({ ...semanticEnv("5000"), DB: db } as Env, "semantic_index_status", { graph: "work" });
+      expect(result.isError, result.text).toBe(false);
+      expect(JSON.parse(result.text)).toMatchObject({ "pending-pages": `more than ${PENDING_PAGES_SHOWN}`, "refused-pages": 1 });
+      const semantic = measured.filter((m) => m.sql.includes("semantic_"));
+      const states = (await env.DB.prepare("SELECT count(*) AS n FROM semantic_state").first<{ n: number }>())!.n;
+      expect(states).toBe(2);
+      // Measured: the state row (1); the block counts (1 + each state row); sectionCounts: the state row,
+      // the pending read stopping at PENDING_PAGES_SHOWN + 1 rows (plus the one refused row it steps over)
+      // and the refused count through semantic_dirty_refused (1 row, not the 150 pending); sum(vectors)
+      // (each state row). No other table is read and nothing is written.
+      expect(semantic.map((m) => [m.sql.replace(/\s+/g, " ").trim().slice(0, 40), m.rowsRead, m.rowsWritten])).toEqual([
+        ["SELECT * FROM semantic_state WHERE graph", 1, 0],
+        ["SELECT coalesce((SELECT blocks FROM sema", 1 + states, 0],
+        // + 1: the refused page's uuid and reason, through semantic_dirty_refused (its one row).
+        ["SELECT coalesce((SELECT vectors FROM sem", 1 + (PENDING_PAGES_SHOWN + 1) + 1 + 1 + 1, 0],
+        ["SELECT coalesce(sum(vectors), 0) AS n FR", states, 0],
+      ]);
+      for (const m of semantic) expect(m.sql).not.toMatch(/FROM semantic_(blocks|sections|retired_vectors)/);
+    });
   });
 });
