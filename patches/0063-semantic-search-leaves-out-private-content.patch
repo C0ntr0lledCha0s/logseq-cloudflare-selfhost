@@ -1,0 +1,155 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/datalog.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/datalog.cljs
+index 31a36dc..1c0f562 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/datalog.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/datalog.cljs
+@@ -557,6 +557,14 @@
+            (recur (conj! seen id) (into (pop queue) (children id))))
+          (persistent! seen))))))
+ 
++(defn private-pred
++  "A memoised `private?` for one request that answers as (contains? (private-ids db) e) does, without
++  building the set: named-queries/private-fn, its reads uncounted. For a handler that asks about a
++  few entities, such as searchGraph's matches, where walking up from each costs less than the set."
++  [db]
++  (named-queries/private-fn {:db db :query "private" :work (volatile! {})
++                             :bounds {:reads js/Number.MAX_SAFE_INTEGER}}))
++
+ (def ^:private join-limit
+   "The join cap while run-query's d/q runs, else nil: join-tuples counts only then."
+   (volatile! nil))
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index 3bbff0a..9d575b6 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -2127,8 +2127,12 @@
+                    :else "2")]
+     [(str rank title) (str (:block/uuid entity))]))
+ 
+-(defn- search-results [db needle enabled]
+-  (let [title-matches (keep (fn [datom]
++(defn- search-results
++  "Entities whose title holds `needle`, of the `enabled` types. Hidden entities are left out, and so
++  is Private and Recycle-bin content (datalog/private-pred, the rule datalogQuery applies)."
++  [db needle enabled]
++  (let [private? (datalog/private-pred db)
++        title-matches (keep (fn [datom]
+                               (try
+                                 (when (string/includes? (string/lower-case (:v datom)) needle)
+                                   (:e datom))
+@@ -2140,7 +2144,8 @@
+          (remove entity-util/hidden?)
+          (filter (fn [entity]
+                    (and (contains? enabled (search-type entity))
+-                        (string/includes? (string/lower-case (or (:block/title entity) "")) needle)))))))
++                        (string/includes? (string/lower-case (or (:block/title entity) "")) needle))))
++         (remove #(private? (:db/id %))))))
+ 
+ ;; Claude edit stamps (patch 0034). A write whose request carries x-logseq-edit-stamp: claude (the
+ ;; connector sends it when the graph's "Mark Claude's edits" setting is on) is flagged :stamp? in
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+index a5e8258..d9efca3 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+@@ -260,7 +260,7 @@
+    "listAssets" ["List assets" "Returns a cursor-paginated list of asset blocks with optional creation and update time filters."]
+    "createAsset" ["Upload an asset" (str "Streams a file to R2 and creates its Asset-class block on page-id or else on today's journal. " upload-cap-note " " today-note " The response names the page with page-id and page-title. Requires a client-computed SHA-256 checksum. On E2EE graphs, title must be encrypted and the body must be the canonical Transit [iv ciphertext] package of AES-GCM-encrypted file bytes; size and checksum describe the plaintext file.")]
+    "getAsset" ["Get an asset download link" "Returns asset metadata and a five-minute signed URL for the asset block's R2 object. The URL does not require an Authorization header. On plain graphs, use it to display image content. On E2EE graphs the object contains encrypted file bytes and must be decrypted with the graph AES key before display."]
+-   "searchGraph" ["Search graph resources" "Searches pages, blocks, tags, properties, and assets by title and returns cursor-paginated results. An exact title match ranks first, then pages, tags, properties and assets, then blocks."]
++   "searchGraph" ["Search graph resources" "Searches pages, blocks, tags, properties, and assets by title and returns cursor-paginated results. An exact title match ranks first, then pages, tags, properties and assets, then blocks. Private content is left out, as datalogQuery leaves it out: anything tagged with a class titled Private (any case) or a class extending one, every block on such a page or under such a block, and anything in the Recycle bin."]
+    "listBlockChanges" ["List changed blocks for a search index" "Feeds an external search index. Without since, lists every content block in UUID order. With since (the t of an earlier response) and that response's epoch, lists the blocks whose indexed text may have changed since then (their own text, an ancestor's or page's title, a referenced title, their tags, or their position) and, under removed, the UUIDs that are no longer content blocks. Each block carries its page title, its ancestors' text as a breadcrumb, its own text with references shown as titles, and the tags on it, its ancestors and its page. Answers 410 when the changes since that point are unavailable (the graph was re-uploaded or reset, or too much changed): list again without since. Unavailable for E2EE graphs."]
+    "listChangesSince" ["List what changed since a time"
+                        (str "Lists what changed in the graph in a window, grouped by page, for a digest or review. since (required) and until (default now) each take epoch ms, an ISO date such as 2026-11-16 (local midnight in the Worker's TIMEZONE, UTC when it is unset) or an ISO datetime such as 2026-11-16T09:00 (local time in TIMEZONE), 2026-11-16T09:00:00Z or 2026-11-16T09:00+13:00; the window runs from after since up to and including until, and the response gives both as epoch ms with time-zone. A date or time that doesn't exist is refused; a local time that clocks skip as they go forward is moved on by the gap, and one that occurs twice as they go back is the first. Changes are read from each block's and page's updated-at. Each page has page (uuid, title, kind: page, journal, tag or property), latest-updated-at, page-changed (the page's own stamp moved: a title edit, a block moved into or out of it, a property set on the page), complete created and updated counts of its changed blocks (created: created after since) and at most blocks-per-page blocks (1 to 50, default 10), newest first, each with uuid, change (created or updated), updated-at and snippet (its first line, links shown as titles). A property value's change is reported as the block or page holding it. Pages come newest first, limit per call (1 to 200, default 50); next-cursor pages through them and is null on the last page. The cursor keeps since and until: pass the same since, and the same until or none (another since or until is refused). To chain runs, store this call's until and pass it as the next since, but overlap the windows. An edit's updated-at is set by the device that made it, so an edit made offline, or on a device whose clock runs behind, can reach the server after a run with a stamp at or before that run's until, and the next window then never sees it; pass a since earlier than the last until by a margin (a day covers most offline edits) and skip blocks already reported with the same uuid and updated-at. recycled counts the blocks and pages moved to the Recycle bin in the window. Private content, the Recycle bin, and hidden and built-in entities are left out; a user's block on a built-in page such as Contents is listed, and a block on a hidden page such as Quick add is left out. A window of more than " (format-count max-changes) " changes is refused with 422: pass a later since or an until. What it can't see: An edit synced after a run with an earlier stamp, unless the windows overlap (above). Permanent deletes leave nothing to read (get_activity_log lists the connector's own deletes). A move shows as page-changed on both pages, not as a change to the moved block. A write that moves neither stamp is not seen: of the connector's write tools, set_page_favorite (the favourites list is a hidden page). Each refusal names its parameter. Unavailable for E2EE graphs.")]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_search_private_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_search_private_test.cljs
+new file mode 100644
+index 0000000..1482090
+--- /dev/null
++++ b/deps/db-sync/test/logseq/db_sync/semantic_search_private_test.cljs
+@@ -0,0 +1,88 @@
++(ns logseq.db-sync.semantic-search-private-test
++  "searchGraph leaves out Private and Recycle-bin content (LC-141), as datalogQuery does: whatever is
++  tagged with a class titled private (any case) or a class extending one, every block on such a page
++  and every block under such a block, and whatever is in the Recycle bin. The rule is the datalog
++  handler's (datalog/private? answers as (contains? (datalog/private-ids db) e) does), so search and
++  queries can't drift apart. semantic_search's keyword leg is this endpoint, so it follows.
++
++  The graph is written through the real handler. Tags: private (lower case, to show any case
++  counts), zz Secret (extends it). Every searchable title holds zz needle."
++  (:require [cljs.test :refer [async deftest is testing]]
++            [clojure.string :as string]
++            [datascript.core :as d]
++            [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.worker.handler.sync :as sync-handler]
++            [logseq.db.sqlite.export :as sqlite-export]
++            [promesa.core :as p]))
++
++(defn- request!
++  "One semantic API request through the real handler; returns {:status :body}."
++  [self method path body]
++  (p/let [url (str "http://localhost" path (if (string/includes? path "?") "&" "?") "graph-id=graph-1")
++          response (sync-handler/handle-http
++                    self
++                    (js/Request. url (clj->js (cond-> {:method method
++                                                       :headers {"content-type" "application/json"}}
++                                                (some? body) (assoc :body (js/JSON.stringify (clj->js body)))))))
++          text (.text response)]
++    {:status (.-status response)
++     :body (when (seq text)
++             (try (js->clj (js/JSON.parse text) :keywordize-keys true)
++                  (catch :default _ text)))}))
++
++(defn- ok! [response status]
++  (p/let [response response]
++    (assert (= status (:status response)) (pr-str response))
++    response))
++
++(defn- uuid-of [response] (uuid (get-in response [:body :uuid])))
++
++(defn- seed-graph []
++  (p/let [conn (sqlite-export/create-conn)
++          self #js {:conn conn :sql (test-sql/make-sql) :schema-ready true}
++          tag! (fn [body] (ok! (request! self "POST" "/semantic/tags" body) 201))
++          page! (fn [title] (p/let [r (ok! (request! self "POST" "/semantic/pages" {:title title}) 201)] (uuid-of r)))
++          set-tags! (fn [id titles]
++                      (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/" (js/encodeURIComponent "block/tags"))
++                                     {:value titles})
++                           200))
++          insert! (fn [target blocks]
++                    (p/let [r (ok! (request! self "POST" "/semantic/block-trees" {:target-id (str target) :blocks blocks}) 201)]
++                      (get-in r [:body :blocks])))
++          _ (tag! {:title "private"})
++          _ (tag! {:title "zz Secret" :extends ["private"]})
++          plain (page! "zz Plain")
++          private-page (page! "zz needle private page")
++          secret-page (page! "zz needle secret page")
++          binned-page (page! "zz Binned")
++          _ (set-tags! private-page ["private"])
++          _ (set-tags! secret-page ["zz Secret"])
++          [visible private-block] (insert! plain [{:title "zz needle visible block"}
++                                                  {:title "zz needle private block"
++                                                   :children [{:title "zz needle under a private block"
++                                                               :children [{:title "zz needle two levels under"}]}]}])
++          _ (set-tags! (:uuid private-block) ["private"])
++          _ (insert! private-page [{:title "zz needle on a private page"}])
++          _ (insert! secret-page [{:title "zz needle on a secret page"}])
++          _ (insert! binned-page [{:title "zz needle on a binned page"}])
++          _ (ok! (request! self "DELETE" (str "/semantic/pages/" binned-page) nil) 200)]
++    {:conn conn :self self :visible (uuid (:uuid visible))}))
++
++(defn- titles [response] (set (map :title (get-in response [:body :results]))))
++
++(deftest search-leaves-out-private-and-recycled-content
++  (async done
++    (-> (p/let [{:keys [self visible]} (seed-graph)
++                all (ok! (request! self "GET" "/semantic/search?q=zz%20needle&limit=200" nil) 200)
++                blocks (ok! (request! self "GET" "/semantic/search?q=zz%20needle&types=blocks&limit=200" nil) 200)
++                pages (ok! (request! self "GET" "/semantic/search?q=zz%20needle&types=pages&limit=200" nil) 200)
++                one (ok! (request! self "GET" "/semantic/search?q=two%20levels%20under" nil) 200)]
++          (testing "only the visible block comes back, from every type filter"
++            (is (= #{"zz needle visible block"} (titles all)))
++            (is (= #{"zz needle visible block"} (titles blocks)))
++            (is (= #{} (titles pages)))
++            (is (= [(str visible)] (map :uuid (get-in all [:body :results])))))
++          (testing "a block two levels under a Private block is left out"
++            (is (= #{} (titles one)))))
++        (p/catch (fn [e] (is false (str e))))
++        (p/finally done))))
