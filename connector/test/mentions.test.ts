@@ -8,7 +8,7 @@ import committedManifest from "../tools-manifest.json";
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
 import { CONNECTOR_HELP } from "../src/tools/handwritten";
-import { MENTION_HELP, REPLY_MARKER } from "../src/tools/mentions";
+import { MENTION_DESCRIPTION, MENTION_HELP, REPLY_MARKER } from "../src/tools/mentions";
 import { FIRST_LINES, HANDWRITTEN_TOOLS, SEMANTIC_TOOLS, annotationsFor } from "../src/tools/spec.mjs";
 
 const ORIGIN = "https://mcp.example.com";
@@ -320,6 +320,16 @@ describe("get_mention in the contract", () => {
     expect(MENTION_HELP).toContain("claude-status");
     expect(MENTION_HELP).toContain(REPLY_MARKER);
     expect(MENTION_HELP).toContain("logseq.class/Comment");
+  });
+
+  it("says plainly that it doesn't filter Private content yet (LC-145), in the description and connector_help", async () => {
+    // getBlocks hides only hidden entities, so a mention on a Private page and its thread reach the routine.
+    const tool = (await rpc(testEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "get_mention");
+    for (const [where, text] of [["description", tool.description as string], ["connector_help", MENTION_HELP]]) {
+      expect(text, where).toContain("get_mention does not filter Private content yet (LC-145)");
+      expect(text, where).not.toMatch(/Private is not returned|Private never comes back/);
+    }
+    expect(tool.description).toContain(MENTION_DESCRIPTION);
   });
 
   it("its description starts with the first line and asks for a UUID block-id", async () => {
