@@ -67,7 +67,7 @@ Round 2 (the client re-sends the call with `inputResponses` and `requestState`):
 
 1. The SDK's `requestState.verify` hook checks the MAC, expiry and binding (a bad state answers -32602 before the handler runs).
 2. The state's tool, alias and digest of the arguments must match this call, or the call is refused ("the approval was for a different call").
-3. Decline, cancel, a missing answer or `apply: false`: write nothing, log a refused row (`preview declined` or `preview cancelled`), and answer in plain text that nothing was deleted.
+3. Decline, cancel, a missing answer or `apply: false`: write nothing, log a refused row (`preview declined` or `preview cancelled`), and answer in plain text that nothing was deleted. Accept goes on only when `apply` is `true` or absent (the schema's default); any other value (`"false"`, `0`, `null`) is refused the same way, naming the value, since the form cannot give it.
 4. Accept: run the real call through `audited()`. Inside it, before the write, re-run the dry run and compare fingerprints; on a mismatch throw a refusal (logged as refused on the same row) saying the graph changed since the preview, nothing was written, and to preview again. Otherwise send the real delete and answer as today.
 
 Never apply what the state says: the write always uses this call's arguments, and the state only proves they were previewed.

@@ -253,15 +253,19 @@ export async function runPreviewed(
     await refuse(preview, tool, alias, args, "not deleted: the approval was for a different call (its tool, graph or arguments differ); nothing was written. Call again to preview this one");
   }
   const answer = inputResponse(ctx.mcpReq.inputResponses, CONFIRM_KEY);
-  const content = answer.kind === "elicit" ? answer.content : undefined;
+  // Fail closed: only accept with `apply` true or absent (the schema's default) deletes. A value the
+  // form can't give ("false", 0, null) is refused, not read as truthy or falsy.
+  const apply = answer.kind === "elicit" ? record(answer.content)?.apply : undefined;
   const why =
     answer.kind !== "elicit"
       ? "closed with no answer"
       : answer.action === "cancel"
         ? "cancelled"
-        : answer.action === "decline" || content?.apply === false
+        : answer.action !== "accept" || apply === false
           ? "declined"
-          : null;
+          : apply !== undefined && apply !== true
+            ? `answered with a value the form cannot give (apply was ${JSON.stringify(apply)}, not true or false)`
+            : null;
   if (why !== null) {
     const message = `Not deleted: the preview was ${why}; nothing was written`;
     const id = await auditRefusal(preview.audit, tool, alias, args, message);

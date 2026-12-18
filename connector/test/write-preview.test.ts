@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } fr
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
 import type { RequestScope } from "../src/tools/common";
-import { PREVIEW_TOOLS, WRITE_PREVIEW_HELP, WRITE_PREVIEW_HINT, declaresFormElicitation, writePreviewMode } from "../src/tools/write-preview";
+import { PREVIEW_TOOLS, PREVIEW_TTL_SECONDS, WRITE_PREVIEW_HELP, WRITE_PREVIEW_HINT, declaresFormElicitation, writePreviewMode } from "../src/tools/write-preview";
 import { CONNECTOR_HELP } from "../src/tools/handwritten";
 import deletePageDryRun from "./fixtures/readable/delete-page-dry-run.json";
 import deletePage from "./fixtures/readable/delete-page.json";
@@ -312,6 +312,7 @@ describe("write preview: Apply / Cancel", () => {
     ["decline", { action: "decline" }, /declined/],
     ["cancel", { action: "cancel" }, /cancelled/],
     ["accept with apply unticked", { action: "accept", content: { apply: false } }, /declined/],
+    ["an action other than accept, decline or cancel", { action: "approve", content: { apply: true } }, /no answer/],
     ["no answer", undefined, /no answer/],
   ])("%s writes nothing, says so and is logged as refused", async (_label, answer, why) => {
     syncHandler = server(() => PAGE_DRY, deletePage.response);
@@ -329,6 +330,93 @@ describe("write preview: Apply / Cancel", () => {
     expect(rows[1]).toMatchObject({ tool: "delete_page", status: "refused", dry_run: 0, reason: "tidy up" });
     expect(rows[1].error).toMatch(why);
   });
+
+  // The form's schema is one boolean that defaults to true, so only `true` or no value means Apply.
+  // Any other value (a string, a number, null) is not an answer the form can give: it deletes nothing.
+  it.each([
+    ["the string \"false\"", "false"],
+    ["the string \"true\"", "true"],
+    ["the number 0", 0],
+    ["the number 1", 1],
+    ["null", null],
+  ])("accept with apply set to %s is refused, naming the value, and deletes nothing", async (_label, apply) => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const before = await lastAuditId();
+    const { second } = await previewThenAnswer({ action: "accept", content: { apply } });
+    expect(second.status).toBe(200);
+    const text = textOf(second.result);
+    expect(text).toMatch(/^Not deleted: /);
+    expect(text).toContain(`apply was ${JSON.stringify(apply)}, not true or false`);
+    expect(text).toMatch(/nothing was written/);
+    expect(writes()).toEqual(["dry-run"]);
+    const rows = await auditRows(before);
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ tool: "delete_page", status: "refused", dry_run: 0 });
+    expect(rows[1].error).toContain(`apply was ${JSON.stringify(apply)}`);
+  });
+
+  it("accept with content but no apply counts as Apply (the schema's default)", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    const { second } = await previewThenAnswer({ action: "accept", content: {} });
+    expect(second.result.isError).toBeFalsy();
+    expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
+  });
+
+  describe("the approval's expiry", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    /** Round 1 at the real clock, round 2 `seconds` later. */
+    async function applyAfter(seconds: number) {
+      syncHandler = server(() => PAGE_DRY, deletePage.response);
+      const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + seconds * 1000);
+      return modernCall("delete_page", PAGE_ARGS, FORM, {
+        requestState: first.result.requestState,
+        inputResponses: { confirm: { action: "accept", content: { apply: true } } },
+      });
+    }
+
+    it("an approval answered within 5 minutes deletes", async () => {
+      const second = await applyAfter(PREVIEW_TTL_SECONDS - 10);
+      expect(second.error).toBeUndefined();
+      expect(second.result.isError).toBeFalsy();
+      expect(writes()).toEqual(["dry-run", "dry-run", "apply"]);
+    });
+
+    it("an approval older than 5 minutes is rejected before the handler runs, and nothing is deleted", async () => {
+      expect(PREVIEW_TTL_SECONDS).toBe(300);
+      const second = await applyAfter(PREVIEW_TTL_SECONDS + 2);
+      expect(second.error?.code).toBe(-32602);
+      expect(writes()).toEqual(["dry-run"]);
+    });
+  });
+
+  it.each([
+    ["OAuth", "a service token", { kind: "oauth" }, { kind: "service", name: "routine", graphIds: new Set([WORK_ID]), access: "write" }],
+    ["a service token", "OAuth", { kind: "service", name: "routine", graphIds: new Set([WORK_ID]), access: "write" }, { kind: "oauth" }],
+    [
+      "one service token",
+      "another service token",
+      { kind: "service", name: "routine", graphIds: new Set([WORK_ID]), access: "write" },
+      { kind: "service", name: "nightly", graphIds: new Set([WORK_ID]), access: "write" },
+    ],
+  ] as [string, string, RequestScope, RequestScope][])(
+    "an approval issued under %s is rejected under %s, and nothing is deleted",
+    async (_a, _b, issued, used) => {
+      syncHandler = server(() => PAGE_DRY, deletePage.response);
+      scope = issued;
+      const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+      expect(first.result.resultType).toBe("input_required");
+      scope = used;
+      const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+        requestState: first.result.requestState,
+        inputResponses: { confirm: { action: "accept", content: { apply: true } } },
+      });
+      expect(second.error?.code).toBe(-32602);
+      expect(writes()).toEqual(["dry-run"]);
+    },
+  );
 
   it("a graph that changed between preview and Apply is refused, naming why, and nothing is deleted", async () => {
     let references = 1;
