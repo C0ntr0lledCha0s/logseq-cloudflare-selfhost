@@ -135,7 +135,7 @@ describe("GraphStore", () => {
     await s.add(BASE);
     const [rec] = await s.list();
     expect(Object.keys(rec).sort()).toEqual(
-      ["alias", "editStamps", "expiresAt", "graphId", "graphName", "lastUsedAt", "mode", "permission"].sort(),
+      ["alias", "editStamps", "expiresAt", "graphId", "graphName", "lastUsedAt", "mentionTag", "mentions", "mode", "permission"].sort(),
     );
     expect(JSON.stringify(await s.list())).not.toContain("logseq_pat");
     expect(Object.keys((await s.get("work"))!)).not.toContain("token");
@@ -172,7 +172,7 @@ describe("GraphStore", () => {
   it("resolve returns the graph id, mode and decrypted token from one row, or null for an unknown alias", async () => {
     const s = store();
     await s.add({ ...BASE, mode: "read" });
-    expect(await s.resolve("work")).toEqual({ graphId: BASE.graphId, mode: "read", pat: TOKEN, editStamps: true });
+    expect(await s.resolve("work")).toEqual({ graphId: BASE.graphId, mode: "read", pat: TOKEN, editStamps: true, mentionTag: "Claude" });
     expect(await s.resolve("missing")).toBeNull();
     await s.remove("work");
     expect(await s.resolve("work")).toBeNull();
@@ -228,6 +228,10 @@ describe("edit stamps setting", () => {
       .bind(...COLUMNS_0001.split(", ").map((c) => old![c] ?? null))
       .run();
     for (const query of migration("0005_")) await env.DB.prepare(query).run();
+    // Later migrations' graphs columns, so the rest of the file runs on today's table (0009: mentions,
+    // which defaults to 0 for the row that existed before it).
+    for (const query of migration("0009_").filter((q) => q.startsWith("ALTER TABLE graphs"))) await env.DB.prepare(query).run();
+    expect(await env.DB.prepare("SELECT mentions FROM graphs WHERE alias = 'work'").first("mentions")).toBe(0);
     // A row inserted without the column, as add() writes it.
     await store().add({ ...BASE, alias: "home", graphId: "22222222-2222-2222-2222-222222222222" });
     const { results } = await env.DB.prepare("SELECT alias, edit_stamps FROM graphs ORDER BY alias").all();
@@ -249,7 +253,7 @@ describe("edit stamps setting", () => {
     for (const [alias, editStamps] of [["work", true], ["home", false]] as const) {
       const { db, measured } = metered();
       const resolved = await new GraphStore(db, env.GRAPH_TOKEN_KEY).resolve(alias);
-      expect(resolved, alias).toEqual({ graphId: alias === "work" ? BASE.graphId : "22222222-2222-2222-2222-222222222222", mode: "write", pat: TOKEN, editStamps });
+      expect(resolved, alias).toEqual({ graphId: alias === "work" ? BASE.graphId : "22222222-2222-2222-2222-222222222222", mode: "write", pat: TOKEN, editStamps, mentionTag: "Claude" });
       expect(measured, alias).toHaveLength(1);
       expect(measured[0], alias).toMatchObject({ rowsRead: 1, rowsWritten: 0 });
     }
@@ -262,7 +266,7 @@ describe("edit stamps setting", () => {
     await s.update("work", { editStamps: false });
     expect((await s.get("work"))!.editStamps).toBe(false);
     expect(await s.list()).toEqual([
-      { alias: "work", graphId: BASE.graphId, graphName: BASE.graphName, mode: "write", permission: "both", expiresAt: null, lastUsedAt: null, editStamps: false },
+      { alias: "work", graphId: BASE.graphId, graphName: BASE.graphName, mode: "write", permission: "both", expiresAt: null, lastUsedAt: null, editStamps: false, mentions: false, mentionTag: "Claude" },
     ]);
     expect((await s.resolve("work"))!.editStamps).toBe(false);
     // A patch without editStamps keeps it; a patch with only editStamps keeps the rest.
@@ -271,6 +275,32 @@ describe("edit stamps setting", () => {
     await s.update("work", { editStamps: true });
     expect(await s.get("work")).toMatchObject({ mode: "read", permission: "both", editStamps: true });
     expect((await s.resolve("work"))!.editStamps).toBe(true);
+  });
+  it("mentions (migration 0009) is off by default; update sets it alone and keeps the rest, and resolve reads no more", async () => {
+    const s = store();
+    await s.add(BASE);
+    expect(await s.get("work")).toMatchObject({ mentions: false, editStamps: true });
+    await s.update("work", { mentions: true });
+    expect(await s.get("work")).toMatchObject({ mentions: true, editStamps: true, mode: "write" });
+    await s.update("work", { editStamps: false });
+    expect(await s.get("work")).toMatchObject({ mentions: true, editStamps: false });
+    await s.update("work", { mentions: false });
+    expect((await s.list())[0]).toMatchObject({ mentions: false, editStamps: false });
+    await expect(env.DB.exec("UPDATE graphs SET mentions = 2 WHERE alias = 'work'")).rejects.toThrow();
+  });
+
+  it("mentionTag (migration 0009) is Claude by default; update sets it alone, resolve returns it from its one row, and the CHECK refuses a blank or long name", async () => {
+    const s = store();
+    await s.add(BASE);
+    expect(await s.get("work")).toMatchObject({ mentionTag: "Claude", mentions: false });
+    await s.update("work", { mentionTag: "ask" });
+    expect(await s.get("work")).toMatchObject({ mentionTag: "ask", mentions: false, editStamps: true });
+    expect(await s.resolve("work")).toMatchObject({ mentionTag: "ask" });
+    await s.update("work", { mentions: true });
+    expect(await s.get("work")).toMatchObject({ mentionTag: "ask", mentions: true });
+    for (const bad of ["''", "NULL", `'${"x".repeat(65)}'`]) {
+      await expect(env.DB.exec(`UPDATE graphs SET mention_tag = ${bad} WHERE alias = 'work'`), bad).rejects.toThrow();
+    }
   });
 });
 

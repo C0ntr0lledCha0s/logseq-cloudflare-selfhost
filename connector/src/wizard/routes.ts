@@ -20,6 +20,7 @@ import {
 } from "../auth/service-tokens";
 import { readForm } from "../form";
 import { type GraphMode, type GraphPermission, GraphStore, normalizeAlias, normalizeToken } from "../graphs";
+import { MentionsError, deliverMentions, recentMentions, routineConfig } from "../mentions/fire";
 import { InspectError, SyncError, type TokenGraph, inspectToken } from "../sync";
 import {
   type GraphFormValues,
@@ -30,6 +31,8 @@ import {
   encryptedGraphPage,
   forbiddenPage,
   graphListPage,
+  type MentionsView,
+  mentionsFiredPage,
   messagePage,
   newGraphPage,
   newTokenPage,
@@ -65,7 +68,7 @@ interface FormCtx extends Ctx {
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const ALIAS_ACTION = /^\/graphs\/([a-z0-9][a-z0-9-]{0,39})\/(edit|token|disconnect)$/;
+const ALIAS_ACTION = /^\/graphs\/([a-z0-9][a-z0-9-]{0,39})\/(edit|token|disconnect|mentions|fire)$/;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const TOKEN_REVOKE = new RegExp(`^/tokens/(${UUID})/revoke$`);
 const TOKEN_EDIT = new RegExp(`^/tokens/(${UUID})/edit$`);
@@ -199,9 +202,16 @@ async function withForm(request: Request, env: Env, handler: (ctx: FormCtx) => P
   return handler({ ...ctx, form });
 }
 
-/** GET /graphs */
-async function listGraphs({ store, csrf }: Ctx): Promise<Response> {
-  return graphListPage(await store.list(), csrf, Date.now());
+/** GET /graphs. A graph with Claude mentions on also lists its latest records (at most 10 rows read). */
+async function listGraphs({ env, store, csrf }: Ctx): Promise<Response> {
+  const graphs = await store.list();
+  const config = routineConfig(env);
+  const configError = "error" in config ? config.error : null;
+  const mentions = new Map<string, MentionsView>();
+  for (const graph of graphs) {
+    mentions.set(graph.alias, { configError, recent: graph.mentions ? await recentMentions(env.DB, graph.graphId) : [] });
+  }
+  return graphListPage(graphs, csrf, Date.now(), mentions);
 }
 
 /** POST /graphs/new: check the token, refuse E2EE and already-connected graphs, then ask to confirm. */
@@ -638,7 +648,45 @@ async function revokeToken({ env }: FormCtx, id: string): Promise<Response> {
   return new Response(null, { status: 303, headers: { Location: "/tokens", "Cache-Control": "no-store" } });
 }
 
-const ACTIONS = { edit: editGraph, token: replaceToken, disconnect: disconnectGraph } as const;
+/** One word #name can type and autocomplete: no spaces, #, [, ] or commas (migration 0009 allows 1–64 characters). */
+const MENTION_TAG = /^[^\s#[\],]{1,64}$/u;
+
+/**
+ * POST /graphs/:alias/mentions: the Claude mentions switch (an unticked box is not posted, so it
+ * saves off) and the agent tag's name. A form without the tag field keeps the current tag.
+ */
+async function setMentions({ store, form }: FormCtx, alias: string): Promise<Response> {
+  if (!(await store.get(alias))) return notFound();
+  const posted = form.get("mention-tag");
+  const mentionTag = typeof posted === "string" ? posted.trim() : undefined;
+  if (mentionTag !== undefined && !MENTION_TAG.test(mentionTag)) {
+    return messagePage(400, "Not saved", "Agent tag: use one word of 1–64 characters, without spaces, #, [, ] or commas, so #name types it.");
+  }
+  await store.update(alias, { mentions: text(form, "mentions") === "1", ...(mentionTag !== undefined ? { mentionTag } : {}) });
+  return toList();
+}
+
+/** POST /graphs/:alias/fire: the owner's feed for Claude mentions (spec §3.3), the same path stage 4 takes. */
+async function fireMentions({ env, store, form }: FormCtx, alias: string): Promise<Response> {
+  const graph = await store.get(alias);
+  if (!graph) return notFound();
+  const kind = text(form, "kind");
+  const ids = text(form, "blocks")
+    .split(/[\s,]+/)
+    .filter((id) => id !== "");
+  try {
+    const result = await deliverMentions(env, graph.graphId, ids.map((blockId) => ({ blockId, kind })), {
+      now: Date.now(),
+      fetch: (input, init) => fetch(input, init),
+    });
+    return mentionsFiredPage(alias, result);
+  } catch (error) {
+    if (error instanceof MentionsError) return messagePage(400, "Not fired", error.message);
+    throw error;
+  }
+}
+
+const ACTIONS = { edit: editGraph, token: replaceToken, disconnect: disconnectGraph, mentions: setMentions, fire: fireMentions } as const;
 
 /** Routes the wizard owns, or undefined when the path is not one of them. */
 export function wizardRoute(request: Request, env: Env): Promise<Response> | undefined {

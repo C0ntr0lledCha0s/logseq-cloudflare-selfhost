@@ -1,6 +1,7 @@
 import { MAX_EXPIRY_DAYS, type ServiceTokenAccess, type ServiceTokenRow, type TokenScope } from "../auth/service-tokens";
 import { EXPIRY_WARN_DAYS, type GraphRecord, daysUntilExpiry } from "../graphs";
 import { escapeHtml, htmlPage } from "../html";
+import { RECENT_LIMIT, type MentionRecord } from "../mentions/fire";
 
 // Server-rendered pages for the "Connect a graph" wizard. Every dynamic value is escaped, and no
 // page ever takes a token as input: token fields are always rendered empty.
@@ -101,7 +102,65 @@ function lastUsedText(lastUsedAt: string | null): string {
   return `${escapeHtml(lastUsedAt.slice(0, 10))} ${escapeHtml(lastUsedAt.slice(11, 16))} UTC`;
 }
 
-function graphSection(graph: GraphRecord, csrf: string, now: number): string {
+/** What the Claude mentions box shows for one graph: what is missing to fire, and the latest records. */
+export interface MentionsView {
+  /** Why the routine can't be fired (a variable to set), or null when its secrets are in place. */
+  configError: string | null;
+  /** The latest records, newest first; empty while the switch is off (nothing is read). */
+  recent: MentionRecord[];
+}
+
+/** A session link only for a claude.ai URL; anything else is shown as text. */
+function sessionLink(url: string | null): string {
+  if (url === null) return "";
+  return url.startsWith("https://claude.ai/") ? `<a href="${escapeHtml(url)}">session</a>` : escapeHtml(url);
+}
+
+function mentionsSection(graph: GraphRecord, csrf: string, view: MentionsView, action: (name: string) => string): string {
+  const tag = escapeHtml(graph.mentionTag);
+  const rows = view.recent
+    .map(
+      (m) =>
+        `<tr><td><code>${escapeHtml(m.blockId)}</code></td><td>${escapeHtml(m.kind)}</td><td>${escapeHtml(m.state)}${m.error ? ` (${escapeHtml(m.error)})` : ""}</td><td>${utc(m.firedAt ?? m.createdAt)}</td><td>${sessionLink(m.sessionUrl)}</td></tr>`,
+    )
+    .join("\n");
+  const list = !graph.mentions
+    ? ""
+    : rows === ""
+      ? "<p class=\"hint\">No mentions have fired yet.</p>"
+      : `<table class="mentions"><thead><tr><th>Block</th><th>Kind</th><th>State</th><th>When</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  const missing = view.configError === null ? "" : `<p class="warning">Not ready to fire: ${escapeHtml(view.configError)}. Set the routine's URL and token as Worker secrets (README §11.13).</p>`;
+  const fireForm = !graph.mentions
+    ? ""
+    : `<form method="post" action="${action("fire")}">
+  ${csrfField(csrf)}
+  <label class="field"><span>Fire for these blocks</span>
+  <textarea name="blocks" rows="3" spellcheck="false" required></textarea>
+  <small>Block UUIDs, one per line. Each block fires the routine once: a block the connector has recorded before, whether or not it is among the last ${RECENT_LIMIT} records listed above, counts as already fired. To fire one again, delete its record first (README §11.13).</small></label>
+  ${choice("kind", "comment", "comment", "Comment", `A comment tagged #${tag}`)}
+  ${choice("kind", "tagged", "", "Tagged block", `Another block tagged #${tag}`)}
+  ${choice("kind", "task", "", "Task", `A task assigned to ${tag}`)}
+  <button>Fire</button>
+</form>`;
+  return `<details><summary>Claude mentions${graph.mentions ? " (on)" : ""}</summary>
+<form method="post" action="${action("mentions")}">
+  ${csrfField(csrf)}
+  <fieldset><legend>Claude mentions</legend>
+  <label class="check"><input type="checkbox" name="mentions" value="1"${checked(graph.mentions)}> Answer mentions of Claude with my routine</label>
+  <small>A comment given the tag #${tag} (or another block given it, or a task assigned to ${tag}) starts the Claude Code routine set on this connector. Off by default; no tool can turn it on.</small>
+  <label class="field"><span>Agent tag</span>
+  <input type="text" name="mention-tag" value="${tag}" maxlength="64" required spellcheck="false" autocomplete="off">
+  <small>One word. Create this tag once in Logseq with a claude-status property (choices open and answered); typing #${tag} in a comment then asks Claude (README §11.13).</small></label>
+  </fieldset>
+  <button>Save</button>
+</form>
+${missing}
+${list}
+${fireForm}
+</details>`;
+}
+
+function graphSection(graph: GraphRecord, csrf: string, now: number, mentions: MentionsView): string {
   const alias = escapeHtml(graph.alias);
   const action = (name: string) => `/graphs/${encodeURIComponent(graph.alias)}/${name}`;
   const expires = graph.expiresAt === null ? "" : graph.expiresAt.slice(0, 10);
@@ -135,6 +194,7 @@ function graphSection(graph: GraphRecord, csrf: string, now: number): string {
   <button>Replace token</button>
 </form>
 </details>
+${mentionsSection(graph, csrf, mentions, action)}
 <details class="disconnect"><summary>Disconnect</summary>
 <form method="post" action="${action("disconnect")}">
   ${csrfField(csrf)}
@@ -147,12 +207,13 @@ function graphSection(graph: GraphRecord, csrf: string, now: number): string {
 }
 
 /** GET /graphs. */
-export function graphListPage(graphs: GraphRecord[], csrf: string, now: number): Response {
+export function graphListPage(graphs: GraphRecord[], csrf: string, now: number, mentions: ReadonlyMap<string, MentionsView> = new Map()): Response {
+  const noMentions: MentionsView = { configError: null, recent: [] };
   const list =
     graphs.length === 0
       ? `<div class="empty"><p>No graphs are connected yet. Connect one with a personal access token from Logseq, and Claude can start using it.</p>
 <a class="button" href="/graphs/new">Connect a graph</a></div>`
-      : `<div class="outline">${graphs.map((graph) => graphSection(graph, csrf, now)).join("\n")}</div>`;
+      : `<div class="outline">${graphs.map((graph) => graphSection(graph, csrf, now, mentions.get(graph.alias) ?? noMentions)).join("\n")}</div>`;
   return page(
     200,
     "Connected graphs",
@@ -222,6 +283,27 @@ ${errorBox(error)}
   <div class="actions"><button>Connect</button><a class="button quiet" href="/graphs">Cancel</a></div>
 </form>
 <p class="hint">This form expires 10 minutes after the token was checked.</p>`,
+  );
+}
+
+/** After the owner's fire form: what deliverMentions did, by count. */
+export function mentionsFiredPage(alias: string, result: { fired: number; already: number; failed: number; deferred: number; unknown: number; "retry-after"?: number; sessions: string[]; error?: string }): Response {
+  const parts = [
+    `${result.fired} fired`,
+    `${result.already} already fired`,
+    `${result.failed} failed`,
+    `${result.deferred} not sent`,
+    `${result.unknown} with an unknown outcome`,
+  ];
+  const wait = result["retry-after"] === undefined ? "" : ` The routine asked to wait ${result["retry-after"]} seconds before firing again.`;
+  const sessions = result.sessions.map((url) => `<li>${sessionLink(url)}</li>`).join("");
+  return page(
+    result.error ? 502 : 200,
+    "Mentions fired",
+    `<h1>Mentions for ${escapeHtml(alias)}</h1>
+<p>${escapeHtml(parts.join(", "))}.${result.error ? ` Stopped: ${escapeHtml(result.error)}.` : ""}${escapeHtml(wait)}</p>
+${sessions === "" ? "" : `<ul>${sessions}</ul>`}
+<p class="footer-links"><a href="/graphs">Back to connected graphs</a></p>`,
   );
 }
 

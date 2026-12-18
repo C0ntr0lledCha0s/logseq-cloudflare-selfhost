@@ -127,3 +127,6 @@ export function createConnector({ githubFetch }: { githubFetch: GitHubFetch }): 
 }
 
 export default createConnector({ githubFetch: (url, init) => fetch(url, init) });
+
+// Stage 4 of LC-144 binds the sync Worker to this entrypoint to hand over the mentions it detects.
+export { Mentions } from "./mentions/entrypoint";

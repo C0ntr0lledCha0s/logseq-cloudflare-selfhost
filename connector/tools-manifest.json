@@ -288,6 +288,18 @@
     "firstLine": "Every tag and property with types, choices and usage counts, in one call."
   },
   {
+    "name": "get_mention",
+    "method": null,
+    "path": null,
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "firstLine": "Read a Claude mention (a block tagged #Claude, or an assigned task) and where to post the reply."
+  },
+  {
     "name": "get_page",
     "method": "GET",
     "path": "/api/v1/graphs/{graph-id}/pages/{page-id}",
