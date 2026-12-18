@@ -297,7 +297,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "firstLine": "Read a Claude mention (a comment or an assigned task) and where to post the reply."
+    "firstLine": "Read a Claude mention (a block tagged #Claude, or an assigned task) and where to post the reply."
   },
   {
     "name": "get_page",

@@ -316,7 +316,7 @@ export const FIRST_LINES = Object.freeze({
   get_blocks: "Up to 100 blocks or pages by UUID in one call, optionally with their outlines.",
   get_graph_health: "Tidy-up report: unused tags and properties, duplicates, page gaps, broken refs, missing tag values.",
   get_graph_schema: "Every tag and property with types, choices and usage counts, in one call.",
-  get_mention: "Read a Claude mention (a comment or an assigned task) and where to post the reply.",
+  get_mention: "Read a Claude mention (a block tagged #Claude, or an assigned task) and where to post the reply.",
   get_page: "One page's tags and properties by UUID, title or date; get_page_outline reads its content.",
   get_page_backlinks: "How a page is used: links, tagged objects and property values pointing at it, with counts.",
   get_page_outline: "Read a page as markdown with links resolved; depth, root and cursor read a big one in parts.",

@@ -27,10 +27,19 @@ const PLAIN = id(9);
 const STRAY = id(10);
 const AGENT_PAGE = id(11);
 const MISSING = id(12);
+const TAGGED = id(13);
+const PLAIN_COMMENT = id(14);
+const ASK_COMMENT = id(15);
+const OTHER_TASK = id(16);
+const ANSWERED = id(17);
 
 const COMMENT_TAG = { uuid: id(100), ident: "logseq.class/Comment", title: "Comment" };
 const COMMENTS_TAG = { uuid: id(101), ident: "logseq.class/Comments", title: "Comments" };
 const TASK_TAG = { uuid: id(102), ident: "logseq.class/Task", title: "Task" };
+// User tags carry a generated ident, so the agent tag is matched by its title.
+const CLAUDE_TAG = { uuid: id(103), ident: "user.class/Claude-x1Yz", title: "Claude" };
+const ASK_TAG = { uuid: id(104), ident: "user.class/ask-Ab3d", title: "ask" };
+const CLAUDE_STATUS = (title: string) => ({ ident: "user.property/claude-status-Q9w", title: "claude-status", type: "default", value: { uuid: id(201), title } });
 
 type Fixture = { uuid: string; kind: string; title: string; "page-id"?: string; "parent-id"?: string; tags?: unknown[]; properties: unknown[]; markdown: string };
 
@@ -40,16 +49,16 @@ const GRAPH: Record<string, Fixture> = {
   [COMMENTED]: { uuid: COMMENTED, kind: "block", title: "Ship the release", "page-id": PAGE, "parent-id": PAGE, properties: [], markdown: "- Ship the release" },
   [THREAD]: {
     uuid: THREAD, kind: "block", title: "", "page-id": PAGE, "parent-id": COMMENTED, tags: [COMMENTS_TAG], properties: [],
-    markdown: "- \n  - [[Claude]] can you check the date?\n  - I think it's Friday",
+    markdown: "- \n  - can you check the date? #Claude\n  - I think it's Friday",
   },
   [COMMENT]: {
-    uuid: COMMENT, kind: "block", title: "[[Claude]] can you check the date?", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG], properties: [],
-    markdown: "- [[Claude]] can you check the date?",
+    uuid: COMMENT, kind: "block", title: "can you check the date? #Claude", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG, CLAUDE_TAG], properties: [],
+    markdown: "- can you check the date? #Claude",
   },
-  [RANGE_THREAD]: { uuid: RANGE_THREAD, kind: "block", title: "", "page-id": PAGE, "parent-id": PAGE, tags: [COMMENTS_TAG], properties: [], markdown: "- \n  - [[Claude]] summarise these" },
+  [RANGE_THREAD]: { uuid: RANGE_THREAD, kind: "block", title: "", "page-id": PAGE, "parent-id": PAGE, tags: [COMMENTS_TAG], properties: [], markdown: "- \n  - summarise these #Claude" },
   [RANGE_COMMENT]: {
-    uuid: RANGE_COMMENT, kind: "block", title: "[[Claude]] summarise these", "page-id": PAGE, "parent-id": RANGE_THREAD, tags: [COMMENT_TAG], properties: [],
-    markdown: "- [[Claude]] summarise these",
+    uuid: RANGE_COMMENT, kind: "block", title: "summarise these #Claude", "page-id": PAGE, "parent-id": RANGE_THREAD, tags: [COMMENT_TAG, CLAUDE_TAG], properties: [],
+    markdown: "- summarise these #Claude",
   },
   [TASK]: {
     uuid: TASK, kind: "block", title: "Draft the board paper", "page-id": PAGE, "parent-id": PAGE, tags: [TASK_TAG],
@@ -61,7 +70,19 @@ const GRAPH: Record<string, Fixture> = {
     markdown: "- TODO Draft the board paper\n  - 🤖 Claude: an earlier reply",
   },
   [PLAIN]: { uuid: PLAIN, kind: "block", title: "Just a note", "page-id": PAGE, "parent-id": PAGE, properties: [], markdown: "- Just a note" },
-  [STRAY]: { uuid: STRAY, kind: "block", title: "[[Claude]] stray comment", "page-id": PAGE, "parent-id": PLAIN, tags: [COMMENT_TAG], properties: [], markdown: "- [[Claude]] stray comment" },
+  [STRAY]: { uuid: STRAY, kind: "block", title: "stray comment #Claude", "page-id": PAGE, "parent-id": PLAIN, tags: [COMMENT_TAG, CLAUDE_TAG], properties: [], markdown: "- stray comment #Claude" },
+  [TAGGED]: { uuid: TAGGED, kind: "block", title: "Summarise this page #claude", "page-id": PAGE, "parent-id": PAGE, tags: [CLAUDE_TAG], properties: [], markdown: "- Summarise this page #claude" },
+  [PLAIN_COMMENT]: { uuid: PLAIN_COMMENT, kind: "block", title: "I think it's Friday", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG], properties: [], markdown: "- I think it's Friday" },
+  [ASK_COMMENT]: { uuid: ASK_COMMENT, kind: "block", title: "what's left? #ask", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG, ASK_TAG], properties: [], markdown: "- what's left? #ask" },
+  [OTHER_TASK]: {
+    uuid: OTHER_TASK, kind: "block", title: "Book the venue", "page-id": PAGE, "parent-id": PAGE, tags: [TASK_TAG],
+    properties: [{ ident: "logseq.property/assignee", title: "Assignee", type: "node", value: [{ uuid: id(300), title: "Sam" }] }],
+    markdown: "- TODO Book the venue",
+  },
+  [ANSWERED]: {
+    uuid: ANSWERED, kind: "block", title: "is this right? #Claude", "page-id": PAGE, "parent-id": THREAD, tags: [COMMENT_TAG, CLAUDE_TAG], properties: [CLAUDE_STATUS("answered")],
+    markdown: "- is this right? #Claude",
+  },
 };
 
 let syncRequests: { method: string; path: string; ids: string[]; view: string | null }[];
@@ -136,17 +157,19 @@ afterEach(() => {
 });
 
 describe("get_mention", () => {
-  it("a comment on one block: the thread, the commented block, the page and where to reply, in 3 sync requests", async () => {
+  it("a comment tagged #Claude: the thread, the commented block, the page, where to reply and to set claude-status after, in 3 sync requests", async () => {
     const body = await mention(COMMENT);
     expect(body).toMatchObject({
       graph: "work",
+      "agent-tag": "Claude",
       kind: "comment",
-      block: { uuid: COMMENT, title: "[[Claude]] can you check the date?", tags: ["Comment"], outline: "- [[Claude]] can you check the date?" },
+      block: { uuid: COMMENT, title: "can you check the date? #Claude", tags: ["Comment", "Claude"], "claude-status": null, outline: "- can you check the date? #Claude" },
       page: { uuid: PAGE, title: "Weekly plan" },
-      thread: { uuid: THREAD, outline: "- \n  - [[Claude]] can you check the date?\n  - I think it's Friday", truncated: false },
+      thread: { uuid: THREAD, outline: "- \n  - can you check the date? #Claude\n  - I think it's Friday", truncated: false },
       commented: { uuid: COMMENTED, title: "Ship the release" },
       "range-thread": null,
       reply: { tool: "insert_block_children", "target-id": THREAD, properties: { Tags: ["logseq.class/Comment"] }, marker: REPLY_MARKER },
+      after: { tool: "set_block_property", "block-id": COMMENT, property: "claude-status", value: "answered" },
     });
     expect(syncRequests.map((r) => [r.ids, r.view])).toEqual([
       [[COMMENT], "outline"],
@@ -163,16 +186,54 @@ describe("get_mention", () => {
     expect(syncRequests).toHaveLength(3);
   });
 
-  it("a block tagged Comment whose parent isn't a Comments block: no thread, no reply, and a note saying why", async () => {
+  it("a block tagged #Claude outside a comment thread: kind tagged, reply as a child of the block, then set its claude-status", async () => {
+    const body = await mention(TAGGED);
+    expect(body).toEqual({
+      graph: "work",
+      "agent-tag": "Claude",
+      kind: "tagged",
+      block: { uuid: TAGGED, title: "Summarise this page #claude", tags: ["Claude"], "claude-status": null, outline: "- Summarise this page #claude", truncated: false },
+      page: { uuid: PAGE, title: "Weekly plan" },
+      reply: { tool: "insert_block_children", "target-id": TAGGED, properties: null, marker: REPLY_MARKER },
+      after: { tool: "set_block_property", "block-id": TAGGED, property: "claude-status", value: "answered" },
+      state: null,
+      "fired-at": null,
+      "session-url": null,
+    });
+    expect(syncRequests.map((r) => [r.ids, r.view])).toEqual([[[TAGGED], "outline"], [[PAGE], "summary"]]);
+  });
+
+  it("a block tagged Comment and #Claude whose parent isn't a Comments block is answered as a tagged block, with a note saying why", async () => {
     const body = await mention(STRAY);
-    expect(body).toMatchObject({ kind: "comment", thread: null, commented: null, reply: null, page: { uuid: PAGE, title: "Weekly plan" } });
+    expect(body).toMatchObject({
+      kind: "tagged",
+      page: { uuid: PAGE, title: "Weekly plan" },
+      reply: { tool: "insert_block_children", "target-id": STRAY, properties: null },
+      after: { "block-id": STRAY, property: "claude-status", value: "answered" },
+    });
+    expect(body.thread).toBeUndefined();
     expect(body.note).toMatch(/not in a comment thread/);
+  });
+
+  it("an answered comment says so: claude-status answered and a note that it needs no reply", async () => {
+    const body = await mention(ANSWERED);
+    expect(body).toMatchObject({ kind: "comment", block: { "claude-status": "answered" } });
+    expect(body.note).toMatch(/already answered/);
+  });
+
+  it("the agent tag is the graph's setting: with 'ask', a #ask comment is a mention and a #Claude one is refused", async () => {
+    await new GraphStore(env.DB, env.GRAPH_TOKEN_KEY).update("work", { mentionTag: "ask" });
+    expect(await mention(ASK_COMMENT)).toMatchObject({ "agent-tag": "ask", kind: "comment", reply: { "target-id": THREAD } });
+    const refused = await call({ "block-id": COMMENT });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain(`not a mention: ${COMMENT} is not tagged #ask`);
   });
 
   it("a task: status, assignee, its outline with earlier replies, and the task as the reply target, in 2 sync requests", async () => {
     const body = await mention(TASK);
     expect(body).toEqual({
       graph: "work",
+      "agent-tag": "Claude",
       kind: "task",
       block: {
         uuid: TASK, title: "Draft the board paper", tags: ["Task"], status: "Todo", assignee: ["Claude"],
@@ -180,6 +241,7 @@ describe("get_mention", () => {
       },
       page: { uuid: PAGE, title: "Weekly plan" },
       reply: { tool: "insert_block_children", "target-id": TASK, properties: null, marker: REPLY_MARKER },
+      after: { tool: "set_block_property", "block-id": TASK, property: "Status", value: "Done" },
       state: null,
       "fired-at": null,
       "session-url": null,
@@ -197,9 +259,18 @@ describe("get_mention", () => {
     expect(await mention(TASK)).toMatchObject({ state: null, "fired-at": null, "session-url": null });
   });
 
-  it("a block that is neither: kind other, no reply target", async () => {
-    const body = await mention(PLAIN);
-    expect(body).toMatchObject({ kind: "other", block: { uuid: PLAIN, tags: [] }, page: { title: "Weekly plan" }, reply: null });
+  it("refuses a block that isn't a mention, naming the block and the reason: untagged, an untagged comment, a task assigned to someone else", async () => {
+    for (const [blockId, reason] of [
+      [PLAIN, "is not tagged #Claude and is not a task assigned to Claude"],
+      [PLAIN_COMMENT, "is not tagged #Claude and is not a task assigned to Claude"],
+      [OTHER_TASK, "is not tagged #Claude and is not a task assigned to Claude"],
+    ]) {
+      const result = await call({ "block-id": blockId });
+      expect(result.isError, blockId).toBe(true);
+      expect(result.text, blockId).toContain(`not a mention: ${blockId} ${reason}`);
+    }
+    // Refused after the first read: nothing more is fetched.
+    expect(syncRequests.map((r) => r.ids)).toEqual([[PLAIN], [PLAIN_COMMENT], [OTHER_TASK]]);
   });
 
   it("refuses a block the server doesn't return, naming it, and still records the read as error", async () => {
@@ -242,9 +313,11 @@ describe("get_mention in the contract", () => {
     ]);
   });
 
-  it("connector_help says how to answer a mention: the marker, the Comment tag and the Comments block", () => {
+  it("connector_help says how to answer a mention: the agent tag, the marker, the Comment tag and claude-status", () => {
     expect(CONNECTOR_HELP).toContain(MENTION_HELP);
     expect(MENTION_HELP).toContain("get_mention");
+    expect(MENTION_HELP).toContain("#Claude");
+    expect(MENTION_HELP).toContain("claude-status");
     expect(MENTION_HELP).toContain(REPLY_MARKER);
     expect(MENTION_HELP).toContain("logseq.class/Comment");
   });
