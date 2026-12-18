@@ -25,7 +25,6 @@ Every tool the connector offers, grouped by job. Each row says when to reach for
 | `list_pages` | Page through all pages, filtered by created or updated date. |
 | `list_changes_since` | See what changed since a time, grouped by page: for digests and reviews. |
 | `get_activity_log` | See what the connector itself changed, newest first. |
-| `get_mention` | Read a Claude mention (a block given the agent tag, or an assigned task) and where to post the reply. |
 
 ## Read
 
@@ -42,6 +41,7 @@ Every tool the connector offers, grouped by job. Each row says when to reach for
 | `list_favorites` | Read the sidebar's Favorites list in order. |
 | `list_assets` | List the graph's files and images. |
 | `read_file` | Read a saved asset back by its UUID. |
+| `get_mention` | Read one Claude mention (a block tagged with the agent tag, or a task assigned to Claude) and where to reply; for the mentions routine. |
 
 ## Schema: tags and properties
 
