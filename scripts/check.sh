@@ -72,8 +72,10 @@ if [ -f connector/vendor/openapi.json ] && [ -f connector/vendor/semantic_api_to
   run "connector tests" npm --prefix connector test
   run "connector typecheck" npm --prefix connector run typecheck
   run "tools manifest" node connector/scripts/check-tools-manifest.mjs
+  run "skill build tests" node --test connector/scripts/build-skill.test.mjs
+  run "served skill is current" node connector/scripts/build-skill.mjs
 else
-  skip "connector tests, typecheck, tools manifest" \
+  skip "connector tests, typecheck, tools manifest, skill checks" \
     "connector/vendor missing: scripts/fetch-upstream.sh .upstream && scripts/build.sh .upstream && scripts/vendor-upstream-api.sh .upstream"
 fi
 
