@@ -41,6 +41,12 @@ export interface StoredBlock {
    * after migration 0009. Read by `blocksFor` and `pageRows`; false from `lookup`.
    */
   retired: boolean;
+  /**
+   * The words and member blocks of the block's section (semantic_sections), from `blocksFor` only, for
+   * search's short weighting and `section-blocks`; null from the other reads and for a block in no section.
+   */
+  sectionWords: number | null;
+  sectionMembers: number | null;
 }
 
 interface StateRow {
@@ -68,6 +74,8 @@ interface BlockRow {
   hash: string;
   section_vector_id: string | null;
   retired?: number;
+  section_words?: number | null;
+  section_members?: number | null;
 }
 
 function toState(row: StateRow): IndexState {
@@ -98,6 +106,8 @@ function toBlock(row: BlockRow): StoredBlock {
     hash: row.hash,
     sectionVectorId: row.section_vector_id,
     retired: row.retired === 1,
+    sectionWords: row.section_words ?? null,
+    sectionMembers: row.section_members ?? null,
   };
 }
 
@@ -418,7 +428,11 @@ export class SemanticStore {
     if (statements.length > 0) await this.db.batch(statements);
   }
 
-  /** The graph's stored vectors, pending pages (up to `PENDING_PAGES_SHOWN + 1`) and refused pages. */
+  /**
+   * The graph's stored vectors (its state row), pending pages (up to `PENDING_PAGES_SHOWN + 1`, through
+   * the semantic_dirty primary key) and refused pages (the partial index semantic_dirty_refused, so the
+   * count reads only refused rows, not the graph's pending ones).
+   */
   async sectionCounts(graphId: string): Promise<SectionCounts> {
     const row = await this.db
       .prepare(
@@ -553,12 +567,16 @@ export class SemanticStore {
    * is still a retired block vector and that are in no section yet (primary key, then a primary-key
    * probe of semantic_retired_vectors), and the rows of the keyword hits in `uuids` (the
    * (graph_id, block_uuid) index). A row can't answer both as a retired id and through a section: a
-   * block in a section is never resolved by its retired id.
+   * block in a section is never resolved by its retired id. Each row carries its section's words and
+   * members (a primary-key probe of semantic_sections per row, as a correlated subquery rather than a
+   * join, so the columns of the two tables never clash).
    */
   async blocksFor(graphId: string, vectorIds: string[], uuids: string[]): Promise<StoredBlock[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT ${READ_COLUMNS}, (section_vector_id IS NULL AND ${RETIRED_EXISTS}) AS retired
+        `SELECT ${READ_COLUMNS}, (section_vector_id IS NULL AND ${RETIRED_EXISTS}) AS retired,
+           (SELECT x.words FROM semantic_sections x WHERE x.vector_id = semantic_blocks.section_vector_id) AS section_words,
+           (SELECT x.members FROM semantic_sections x WHERE x.vector_id = semantic_blocks.section_vector_id) AS section_members
          FROM semantic_blocks WHERE graph_id = ?1
          AND (section_vector_id IN (SELECT value FROM json_each(?2))
            OR (vector_id IN (SELECT value FROM json_each(?2)) AND section_vector_id IS NULL AND ${RETIRED_EXISTS})
@@ -567,6 +585,22 @@ export class SemanticStore {
       .bind(graphId, JSON.stringify(vectorIds), JSON.stringify(uuids))
       .all<BlockRow>();
     return results.map(toBlock);
+  }
+
+  /**
+   * The page of each of these section vector ids that is a section of the graph, by the
+   * semantic_sections primary key (one probe per id). An id with no row (a retired block id, or a
+   * section deleted since Vectorize answered) is absent.
+   */
+  async sectionsFor(graphId: string, vectorIds: string[]): Promise<Map<string, string>> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT vector_id, page_uuid FROM semantic_sections
+         WHERE vector_id IN (SELECT value FROM json_each(?)) AND +graph_id = ?`,
+      )
+      .bind(JSON.stringify(vectorIds), graphId)
+      .all<{ vector_id: string; page_uuid: string }>();
+    return new Map(results.map((r) => [r.vector_id, r.page_uuid]));
   }
 
   /** Indexed blocks of one graph (0 before its first run), and of all graphs, from the state rows. */

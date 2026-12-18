@@ -79,20 +79,22 @@ export function wordCount(text: string): number {
 }
 
 /**
- * The semantic list re-ordered for a query of `RANKED_QUERY_WORDS` or more content words: a block
- * whose stored text has `SHORT_BLOCK_WORDS` words or fewer is ordered by its similarity times
- * `SHORT_BLOCK_WEIGHT`. The sort is stable, so ties keep vector order, and each entry is returned
- * unchanged (its similarity stays raw). `textOf` gives the block's stored text, not its document.
+ * The semantic list re-ordered for a query of `RANKED_QUERY_WORDS` or more content words: a hit whose
+ * word count is `SHORT_BLOCK_WORDS` or fewer is ordered by its similarity times `SHORT_BLOCK_WEIGHT`.
+ * The sort is stable, so ties keep vector order, and each entry is returned unchanged (its similarity
+ * stays raw). `wordsOf` gives the count to weigh: for a section member, its section's words (spec
+ * 2026-12-03 section 3.5), so only a section that is one short block is demoted; for a retired block
+ * vector, its own stored text's `wordCount`; undefined is never demoted.
  */
 export function demoteShortBlocks<T extends { uuid: string; similarity: number }>(
   semantic: T[],
-  textOf: (uuid: string) => string | undefined,
+  wordsOf: (uuid: string) => number | undefined,
   query: string,
 ): T[] {
   if (contentWords(query).length < RANKED_QUERY_WORDS) return semantic;
   const weighted = semantic.map((hit) => {
-    const text = textOf(hit.uuid);
-    const short = text !== undefined && wordCount(text) <= SHORT_BLOCK_WORDS;
+    const words = wordsOf(hit.uuid);
+    const short = words !== undefined && words <= SHORT_BLOCK_WORDS;
     return { hit, order: short ? hit.similarity * SHORT_BLOCK_WEIGHT : hit.similarity };
   });
   return weighted.sort((a, b) => b.order - a.order).map((w) => w.hit);

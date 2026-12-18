@@ -133,6 +133,7 @@ describe("migration 0009", () => {
       "index semantic_retired_graph",
       "index semantic_blocks_graph_section",
       "index semantic_blocks_graph_page",
+      "index semantic_dirty_refused",
       "trigger semantic_sections_count_insert",
       "trigger semantic_sections_count_delete",
       "trigger semantic_retired_count_insert",

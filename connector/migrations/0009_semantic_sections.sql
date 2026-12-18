@@ -25,6 +25,9 @@ CREATE TABLE semantic_dirty (
   refused TEXT,
   PRIMARY KEY (graph_id, page_uuid)
 );
+-- Refused pages only (0 normally), so semantic_index_status counts them without reading the graph's
+-- pending rows, which during the rebuild are every page of the graph.
+CREATE INDEX semantic_dirty_refused ON semantic_dirty (graph_id) WHERE refused IS NOT NULL;
 
 -- semantic_retired_vectors: every block-level vector still in Vectorize, recorded independently of the
 -- block rows (which the feed keeps rewriting and deleting during the rebuild). A retired id leaves this

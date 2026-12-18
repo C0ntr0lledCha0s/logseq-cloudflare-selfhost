@@ -10,6 +10,10 @@ import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
 import { CONNECTOR_HELP } from "../src/tools/handwritten";
 import { SYNC_STATUS_HELP } from "../src/tools/sync-status";
+import { SECTION_PAGES_PER_RUN } from "../src/semantic/config";
+import { runIndexer } from "../src/semantic/indexer";
+import { SemanticStore } from "../src/semantic/store";
+import { FakeEmbedder, FakeGraph, FakeVectorIndex, fakeSync } from "./semantic-fakes";
 import { FIRST_LINES, HANDWRITTEN_TOOLS, SEMANTIC_TOOLS, annotationsFor } from "../src/tools/spec.mjs";
 
 const ORIGIN = "https://mcp.example.com";
@@ -129,7 +133,9 @@ async function readRows(): Promise<{ tool: string; kind: string; status: string;
 }
 
 beforeEach(async () => {
-  await env.DB.exec("DELETE FROM graphs; DELETE FROM semantic_blocks; DELETE FROM semantic_state; DELETE FROM audit_log;");
+  await env.DB.exec(
+    "DELETE FROM graphs; DELETE FROM semantic_sections; DELETE FROM semantic_retired_vectors; DELETE FROM semantic_dirty; DELETE FROM semantic_blocks; DELETE FROM semantic_state; DELETE FROM audit_log;",
+  );
   await new GraphStore(env.DB, env.GRAPH_TOKEN_KEY).add({
     alias: "work", graphId: WORK_ID, graphName: "Work", mode: "write", permission: "both", expiresAt: null, token: WORK_TOKEN,
   });
@@ -224,6 +230,36 @@ describe("get_sync_status", () => {
     expect(body).toEqual({ graph: "work", ...SYNC_FIELDS, semantic: null, "semantic-note": "semantic search not configured" });
     expect(Object.keys(body).at(-1)).toBe("semantic-note");
     expect(syncRequests).toHaveLength(1);
+  });
+
+  // Plan 2026-12-18 stage 4: ready also means no page is waiting to be re-embedded. The real indexer
+  // sets the state (11 one-block pages: one run lists them and builds 10 pages' sections).
+  it("the semantic part reads building while a page waits to be re-embedded and ready after, its fields unchanged", async () => {
+    const graph = new FakeGraph(WORK_ID, WORK_TOKEN);
+    for (let p = 0; p < SECTION_PAGES_PER_RUN + 1; p++) graph.addBlock(graph.addPage(`zz Page ${String(p).padStart(2, "0")}`), `zz note ${p}`);
+    const feed = fakeSync([graph]);
+    const routed = sync();
+    const both = {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        new URL(new Request(input, init).url).pathname.endsWith("/sync-status") ? routed.fetch(input, init) : feed.fetch(input, init),
+    } as unknown as Fetcher;
+    const index = new FakeVectorIndex();
+    const indexEnv = { ...env, SYNC: both } as Env;
+    const runOnce = async () => {
+      await runIndexer({ env: indexEnv, graphs: new GraphStore(env.DB, env.GRAPH_TOKEN_KEY), store: new SemanticStore(env.DB), bindings: { embedder: new FakeEmbedder(), index, maxVectors: 10_000 } });
+      await env.DB.exec("UPDATE semantic_state SET lease_until = 0");
+    };
+    const answer = async () => {
+      const body = await status({ ...semanticEnv(), SYNC: both } as Env);
+      expect(Object.keys(body.semantic)).toEqual(["status", "indexed-blocks", "indexed-at", "index-t", "behind-by", "error"]);
+      return body.semantic;
+    };
+    await runOnce();
+    const pending = await env.DB.prepare("SELECT count(*) AS n FROM semantic_dirty WHERE graph_id = ?").bind(WORK_ID).first<{ n: number }>();
+    expect(pending?.n).toBe(1);
+    expect(await answer()).toMatchObject({ status: "building", "indexed-blocks": SECTION_PAGES_PER_RUN + 1, "index-t": graph.t, error: null });
+    await runOnce();
+    expect(await answer()).toMatchObject({ status: "ready", "indexed-blocks": SECTION_PAGES_PER_RUN + 1, "index-t": graph.t, error: null });
   });
 
   it("with semantic search on, there is no semantic-note", async () => {
@@ -365,6 +401,11 @@ describe("get_sync_status in the contract", () => {
       expect(text, where).toContain("page-count (the pages list_pages shows)");
       expect(text, where).not.toMatch(/as list_pages and list_page_blocks show|what list_pages and list_page_blocks show/);
     }
+  });
+
+  it("its description says ready means no pages are waiting to be re-embedded (plan 2026-12-18 stage 4)", async () => {
+    const tool = (await rpc(semanticEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "get_sync_status");
+    expect(tool.description).toContain("ready means no pages are waiting to be re-embedded");
   });
 
   it("its description says behind-by and a negative value, and that clients are counts", async () => {

@@ -12,6 +12,17 @@ import { registerAssetTools } from "../src/tools/assets";
 import { BLANK_BLOCKS_HELP, CODE_BLOCKS_HELP, CONNECTOR_HELP, QUERIES_HELP, SERVER_INSTRUCTIONS } from "../src/tools/handwritten";
 import { SYNC_STATUS_DESCRIPTION, SYNC_STATUS_HELP } from "../src/tools/sync-status";
 import { thousands } from "../src/tools/suggest-links";
+import { SEMANTIC_HELP } from "../src/tools/semantic-search";
+import {
+  DAILY_EMBED_CHUNKS,
+  MEMBER_EMBEDS_PER_SEARCH,
+  MEMBER_EMBED_CHARS,
+  PENDING_PAGES_SHOWN,
+  RELATED_LIMIT,
+  RELATED_TOP_K,
+  SECTION_PAGE_ROWS,
+  SHORT_BLOCK_WORDS,
+} from "../src/semantic/config";
 import { FENCE_HINT, buildGraphTools, registerGraphTools } from "../src/tools/semantic";
 import { CONTEXT_TOOLS, NO_CONTEXT_TOOLS, describeWrite, toAffectedTargets } from "../src/tools/readable";
 import { DELETE_RULES, DRY_RUN_TOOLS } from "../src/tools/deletes.mjs";
@@ -3356,3 +3367,106 @@ describe("get_graph_schema", () => {
   });
 });
 
+
+describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => {
+  async function described(name: string): Promise<string> {
+    const tools = (await rpc(connector(semanticOnEnv()), "tools/list", {}, semanticOnEnv())).tools;
+    return tools.find((t: { name: string }) => t.name === name).description;
+  }
+
+  it("SEMANTIC_HELP says what a hit stands for, section-blocks, short sections, private blocks, pending and refused pages and related's sections, each number from its constant", () => {
+    for (const phrase of [
+      "The index embeds sections, not single blocks",
+      "section-blocks",
+      "only when the hit's section holds more than one block",
+      `sections of one short block (${SHORT_BLOCK_WORDS} words or fewer in all) rank lower by meaning`,
+      "Blocks tagged #private are never indexed and never appear in a section",
+      "status stays building until pending-pages is 0",
+      `"more than ${PENDING_PAGES_SHOWN}"`,
+      `more than ${thousands(SECTION_PAGE_ROWS)} indexed blocks`,
+      `${thousands(DAILY_EMBED_CHUNKS)} sections a day`,
+      `at most ${RELATED_LIMIT} pages`,
+      `the ${RELATED_TOP_K} index sections nearest`,
+      "its best section's similarity",
+      `up to ${MEMBER_EMBEDS_PER_SEARCH} blocks and ${thousands(MEMBER_EMBED_CHARS)} characters`,
+    ]) {
+      expect(SEMANTIC_HELP, phrase).toContain(phrase);
+    }
+    expect(SEMANTIC_HELP).not.toContain("one- and two-word blocks");
+    expect(SEMANTIC_HELP).not.toContain("its best block's similarity");
+  });
+
+  it("semantic_search, semantic_index_status, suggest_links' related and get_sync_status say the same, numbers from constants", async () => {
+    const search = await described("semantic_search");
+    for (const phrase of [
+      "index sections nearest the query",
+      "section-blocks",
+      "sections of one short block rank lower by meaning",
+      "are not indexed and never appear in a section",
+    ]) {
+      expect(search, phrase).toContain(phrase);
+    }
+    expect(search).not.toContain("one- and two-word blocks");
+    const status = await described("semantic_index_status");
+    for (const phrase of [
+      "indexed-sections",
+      "pending-pages",
+      `"more than ${PENDING_PAGES_SHOWN}"`,
+      "refused-pages",
+      `more than ${thousands(SECTION_PAGE_ROWS)} indexed blocks`,
+      "status stays building until pending-pages is 0",
+      "index.stored-vectors",
+      "max-vectors counts sections",
+      "counts the block vectors not yet replaced",
+    ]) {
+      expect(status, phrase).toContain(phrase);
+    }
+    const tools = (await rpc(connector(semanticOnEnv()), "tools/list", {}, semanticOnEnv())).tools;
+    const related = tools.find((t: { name: string }) => t.name === "suggest_links").inputSchema.properties.related.description;
+    expect(related).toContain(`at most ${RELATED_LIMIT} index pages`);
+    expect(related).toContain(`the ${RELATED_TOP_K} index sections nearest`);
+    expect(related).toContain("its best section's similarity");
+    expect(await described("get_sync_status")).toContain("ready means no pages are waiting to be re-embedded");
+    expect(SYNC_STATUS_DESCRIPTION).toContain("ready means no pages are waiting to be re-embedded");
+  });
+
+  it("each number in that text follows its constant, so none is typed by hand", async () => {
+    const changed = {
+      PENDING_PAGES_SHOWN: 7,
+      DAILY_EMBED_CHUNKS: 1_234,
+      SECTION_PAGE_ROWS: 2_345,
+      RELATED_LIMIT: 9,
+      RELATED_TOP_K: 33,
+      SHORT_BLOCK_WORDS: 4,
+      MEMBER_EMBEDS_PER_SEARCH: 61,
+      MEMBER_EMBED_CHARS: 17_500,
+    };
+    vi.resetModules();
+    vi.doMock("../src/semantic/config", async (importOriginal) => ({ ...(await importOriginal<object>()), ...changed }));
+    try {
+      const m = await import("../src/tools/semantic-search");
+      const links = await import("../src/tools/suggest-links");
+      const texts = { help: m.SEMANTIC_HELP, search: m.SEMANTIC_SEARCH_DESCRIPTION, status: m.SEMANTIC_INDEX_STATUS_DESCRIPTION, related: links.RELATED_DESCRIPTION };
+      expect(texts.help).toContain(`"more than 7"`);
+      expect(texts.help).toContain("more than 2,345 indexed blocks");
+      expect(texts.help).toContain("1,234 sections a day");
+      expect(texts.help).toContain("at most 9 pages");
+      expect(texts.help).toContain("the 33 index sections nearest");
+      expect(texts.help).toContain("(4 words or fewer in all)");
+      expect(texts.help).toContain("up to 61 blocks and 17,500 characters");
+      expect(texts.status).toContain(`"more than 7"`);
+      expect(texts.status).toContain("more than 2,345 indexed blocks");
+      expect(texts.related).toContain("at most 9 index pages");
+      expect(texts.related).toContain("the 33 index sections nearest");
+      // None of the real values is left anywhere in the text.
+      for (const [name, text] of Object.entries(texts)) {
+        for (const stale of ['"more than 100"', "3,000", "4,000", "at most 5 ", "the 20 index", "up to 50 blocks", "20,000 characters"]) {
+          expect(text, `${name}: ${stale}`).not.toContain(stale);
+        }
+      }
+    } finally {
+      vi.doUnmock("../src/semantic/config");
+      vi.resetModules();
+    }
+  });
+});
