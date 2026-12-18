@@ -506,8 +506,15 @@ describe("migration 0008", () => {
 
   it("cost: measured from D1 meta with two rows, as the migration's header records", async () => {
     await rebuildAs0007(ROWS_0007);
-    // CREATE, INSERT ... SELECT, DROP, RENAME, CREATE UNIQUE INDEX.
-    expect(await apply0008()).toEqual(MIGRATION_0008_COST);
+    // DROP and RENAME read the schema table, so measure on the schema 0008 ran on: take away the
+    // tables later migrations add (0009's agent_mentions, with its index), and put them back after.
+    await env.DB.exec("DROP TABLE agent_mentions");
+    try {
+      // CREATE, INSERT ... SELECT, DROP, RENAME, CREATE UNIQUE INDEX.
+      expect(await apply0008()).toEqual(MIGRATION_0008_COST);
+    } finally {
+      for (const query of migration("0009_").filter((q) => !q.startsWith("ALTER TABLE graphs"))) await env.DB.prepare(query).run();
+    }
   });
 });
 
