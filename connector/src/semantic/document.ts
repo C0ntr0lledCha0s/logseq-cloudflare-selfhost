@@ -1,4 +1,5 @@
 import { base64url } from "../crypto";
+import { DOCUMENT_CHARS, cutCrumb } from "./sections";
 
 /** One block from the sync server's listBlockChanges feed (patches/0014). */
 export interface FeedBlock {
@@ -36,9 +37,6 @@ export interface BlockDocument {
 
 /** The tag that keeps a block, and everything under it, out of the index (any case). */
 export const PRIVATE_TAG = "private";
-const CRUMB_CHARS = 120;
-/** Stays under the model's 512 tokens. */
-const DOCUMENT_CHARS = 1500;
 
 const encoder = new TextEncoder();
 
@@ -54,10 +52,22 @@ export async function vectorId(graphId: string, blockUuid: string): Promise<stri
   return base64url((await sha256(`${graphId}:${blockUuid}`)).slice(0, 24));
 }
 
-/** `Page > ancestor > … > text`, each ancestor cut to 120 characters and the whole to 1,500. */
+/**
+ * A section's Vectorize ID: 24 bytes of SHA-256 over graph, page and ordinal, base64url (32
+ * characters). The `:s:` keeps it apart from block IDs (`vectorId`).
+ */
+export async function sectionVectorId(graphId: string, pageUuid: string, ordinal: number): Promise<string> {
+  return base64url((await sha256(`${graphId}:s:${pageUuid}:${ordinal}`)).slice(0, 24));
+}
+
+/** SHA-256 of a section's rendered text, base64url: an unchanged chunk is never embedded again. */
+export async function chunkHash(text: string): Promise<string> {
+  return base64url(await sha256(text));
+}
+
+/** `Page > ancestor > … > text`, each ancestor cut to CRUMB_CHARS (120) and the whole to DOCUMENT_CHARS (1,500). */
 export function documentText(block: Pick<FeedBlock, "pageTitle" | "breadcrumb" | "text">): string {
-  const crumbs = block.breadcrumb.map((c) => (c.length > CRUMB_CHARS ? `${c.slice(0, CRUMB_CHARS)}…` : c));
-  return [block.pageTitle, ...crumbs, block.text].join(" > ").slice(0, DOCUMENT_CHARS);
+  return [block.pageTitle, ...block.breadcrumb.map(cutCrumb), block.text].join(" > ").slice(0, DOCUMENT_CHARS);
 }
 
 export async function toDocument(graphId: string, block: FeedBlock): Promise<BlockDocument> {
