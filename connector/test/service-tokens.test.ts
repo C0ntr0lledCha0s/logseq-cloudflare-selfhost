@@ -103,12 +103,17 @@ beforeEach(async () => {
 const GRAPH_IDS_CHECK = "json_valid(graph_ids) AND json_type(graph_ids) = 'array'";
 /** The access CHECK as the latest migration (0008) left it; the 0006 block runs against that table. */
 const ACCESS_CHECK = "access = 'read' OR access = 'write-no-delete' OR access = 'write'";
-/** Migration 0008's statements' [rows read, rows written] with two rows, measured from D1 meta (the header quotes it). */
+/**
+ * Migration 0008's statements' [rows read, rows written] with two rows, measured from D1 meta. The
+ * migration's header quotes DROP as 27/0 and RENAME as 86/12, as the local D1 metered them when it was
+ * written; the workerd that miniflare 5.20261216.0 runs meters the two schema statements a little
+ * lower (26/0 and 81/11). The three data statements are unchanged.
+ */
 const MIGRATION_0008_COST: [number, number][] = [
   [1, 4], // CREATE TABLE service_tokens_new
   [2, 6], // INSERT ... SELECT: each row and its primary-key and name index entries
-  [27, 0], // DROP TABLE service_tokens
-  [86, 12], // ALTER TABLE ... RENAME: schema rows rewritten
+  [26, 0], // DROP TABLE service_tokens
+  [81, 11], // ALTER TABLE ... RENAME: schema rows rewritten
   [6, 3], // CREATE UNIQUE INDEX service_tokens_hash
 ];
 

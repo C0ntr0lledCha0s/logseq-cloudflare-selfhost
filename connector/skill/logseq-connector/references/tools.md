@@ -25,6 +25,7 @@ Every tool the connector offers, grouped by job. Each row says when to reach for
 | `list_pages` | Page through all pages, filtered by created or updated date. |
 | `list_changes_since` | See what changed since a time, grouped by page: for digests and reviews. |
 | `get_activity_log` | See what the connector itself changed, newest first. |
+| `get_mention` | Read a Claude mention (a block given the agent tag, or an assigned task) and where to post the reply. |
 
 ## Read
 
