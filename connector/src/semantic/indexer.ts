@@ -16,7 +16,7 @@ import {
 import { type BlockDocument, type FeedPage, chunkHash, parseFeedPage, sectionVectorId, toDocument } from "./document";
 import { wordCount } from "./ranking";
 import { buildSections } from "./sections";
-import type { IndexState, PageRefusal, SectionCommit, SemanticStore, StoredBlock, StoredSection } from "./store";
+import { type IndexState, ORPHANED_ERROR, type PageRefusal, type SectionCommit, type SemanticStore, type StoredBlock, type StoredSection } from "./store";
 
 // The cron indexer (design 2026-11-04 §4 and §6; sections: spec 2026-12-03 §3.3 and §3.4). Each run
 // deletes vectors of disconnected graphs, then reads at most PAGES_PER_RUN pages of the sync server's
@@ -125,11 +125,11 @@ function heldBySectionStep(state: IndexState): boolean {
   return state.status === "full" || (state.status === "building" && state.error === DAILY_BUDGET_ERROR);
 }
 
-/** "page has 3,001 indexed blocks; the limit is 3,000" (spec 3.4). */
-function refusedReason(rows: number): string {
-  const n = (x: number) => x.toLocaleString("en-US");
-  return `page has ${n(rows)} indexed blocks; the limit is ${n(SECTION_PAGE_ROWS)}`;
-}
+/**
+ * "page has more than 3,000 indexed blocks; the limit is 3,000" (spec 3.4). The page's rows are read
+ * only up to one past the limit, so the reason gives no exact count.
+ */
+const REFUSED_REASON = `page has more than ${SECTION_PAGE_ROWS.toLocaleString("en-US")} indexed blocks; the limit is ${SECTION_PAGE_ROWS.toLocaleString("en-US")}`;
 
 class Run {
   private dimensionsChecked = false;
@@ -299,7 +299,7 @@ class Run {
     for (const { pageUuid, rows, sections } of inputs.pages) {
       const retiredIds = rows.filter((r) => r.retired).map((r) => r.vectorId);
       if (rows.length > SECTION_PAGE_ROWS) {
-        refusals.push({ graphId, pageUuid, reason: refusedReason(rows.length), deleteIds: [...sections.map((x) => x.vectorId), ...retiredIds] });
+        refusals.push({ graphId, pageUuid, reason: REFUSED_REASON, deleteIds: [...sections.map((x) => x.vectorId), ...retiredIds] });
         total -= sections.length + retiredIds.length;
         continue;
       }
@@ -448,6 +448,11 @@ export async function runIndexer(deps: IndexerDeps): Promise<RunReport> {
     report.graphs.push(result);
     let state = await deps.store.lease(graph.graphId, now, now + LEASE_MS);
     if (state === null) continue;
+    if (state.error === ORPHANED_ERROR) {
+      // Connected again while its old rows are still being deleted: indexed once they are gone.
+      result.status = state.status;
+      continue;
+    }
     const resolved = await deps.graphs.resolve(graph.alias);
     if (resolved === null) continue; // disconnected since the list; its rows go as orphans
     while (pagesLeft > 0) {

@@ -1,5 +1,11 @@
-import { PENDING_PAGES_SHOWN } from "./config";
+import { PENDING_PAGES_SHOWN, SECTION_PAGE_ROWS } from "./config";
 import type { BlockDocument } from "./document";
+
+/**
+ * The error of a graph that was disconnected: its rows and vectors are being deleted (`orphans`), and
+ * the indexer leaves it alone until they are, even once it is connected again.
+ */
+export const ORPHANED_ERROR = "the graph was disconnected; its old index is being deleted before it is indexed again";
 
 export type IndexStatus = "building" | "ready" | "full" | "error" | "skipped-e2ee";
 
@@ -194,6 +200,8 @@ export interface SectionCounts {
   /** Unrefused dirty pages, counted up to `PENDING_PAGES_SHOWN + 1`. */
   pending: number;
   refused: number;
+  /** One refused page and its stored reason (through semantic_dirty_refused); null when none is refused. */
+  refusedPage: { pageUuid: string; reason: string } | null;
 }
 
 /** The semantic_* tables in the connector's D1 database. Every call is one D1 round trip. */
@@ -262,7 +270,7 @@ export class SemanticStore {
   }
 
   /**
-   * A page's block rows, in block uuid order, through the (graph_id, page_uuid) index
+   * A page's block rows (at most SECTION_PAGE_ROWS + 1), in block uuid order, through the (graph_id, page_uuid) index
    * semantic_blocks_graph_page (migration 0009), each with whether its own vector is still retired (a
    * primary-key probe per row). Sorted here: an ORDER BY block_uuid lets SQLite walk the
    * (graph_id, block_uuid) index instead and read every row of the graph (measured: 3,050 rows read
@@ -272,10 +280,14 @@ export class SemanticStore {
     return toPageRows((await this.pageRowsStatement(graphId, pageUuid).all<BlockRow>()).results);
   }
 
+  /**
+   * At most SECTION_PAGE_ROWS + 1 rows: one more than the limit is enough to refuse the page, so a
+   * refused page costs at most that many rows read each time it is re-read (spec 3.4).
+   */
   private pageRowsStatement(graphId: string, pageUuid: string): D1PreparedStatement {
     return this.db
-      .prepare(`SELECT ${READ_COLUMNS}, ${RETIRED} FROM semantic_blocks WHERE graph_id = ? AND page_uuid = ?`)
-      .bind(graphId, pageUuid);
+      .prepare(`SELECT ${READ_COLUMNS}, ${RETIRED} FROM semantic_blocks WHERE graph_id = ? AND page_uuid = ? LIMIT ?`)
+      .bind(graphId, pageUuid, SECTION_PAGE_ROWS + 1);
   }
 
   /** A page's stored sections by ordinal, through the (graph_id, page_uuid) index semantic_sections_graph_page. */
@@ -442,19 +454,27 @@ export class SemanticStore {
   /**
    * The graph's stored vectors (its state row), pending pages (up to `PENDING_PAGES_SHOWN + 1`, through
    * the semantic_dirty primary key) and refused pages (the partial index semantic_dirty_refused, so the
-   * count reads only refused rows, not the graph's pending ones).
+   * count reads only refused rows, not the graph's pending ones), with one refused page's uuid and reason.
    */
   async sectionCounts(graphId: string): Promise<SectionCounts> {
+    const refused = "FROM semantic_dirty WHERE graph_id = ?4 AND refused IS NOT NULL";
     const row = await this.db
       .prepare(
-        `SELECT coalesce((SELECT vectors FROM semantic_state WHERE graph_id = ?), 0) AS vectors,
-           (SELECT count(*) FROM (SELECT 1 FROM semantic_dirty WHERE graph_id = ? AND refused IS NULL LIMIT ?)) AS pending,
-           (SELECT count(*) FROM semantic_dirty WHERE graph_id = ? AND refused IS NOT NULL) AS refused`,
+        `SELECT coalesce((SELECT vectors FROM semantic_state WHERE graph_id = ?1), 0) AS vectors,
+           (SELECT count(*) FROM (SELECT 1 FROM semantic_dirty WHERE graph_id = ?2 AND refused IS NULL LIMIT ?3)) AS pending,
+           (SELECT count(*) ${refused}) AS refused,
+           (SELECT json_array(page_uuid, refused) ${refused} LIMIT 1) AS refused_page`,
       )
       .bind(graphId, graphId, PENDING_PAGES_SHOWN + 1, graphId)
-      .first<SectionCounts>();
+      .first<{ vectors: number; pending: number; refused: number; refused_page: string | null }>();
     if (!row) throw new Error("section count query returned no row");
-    return row;
+    const page = row.refused_page === null ? null : (JSON.parse(row.refused_page) as [string, string]);
+    return {
+      vectors: row.vectors,
+      pending: row.pending,
+      refused: row.refused,
+      refusedPage: page === null ? null : { pageUuid: page[0], reason: page[1] },
+    };
   }
 
   /** Deletes of a graph's section and retired rows by vector id (primary keys); none for empty lists. */
@@ -547,29 +567,42 @@ export class SemanticStore {
   }
 
   /**
-   * Up to `limit` vector IDs (sections, then retired block vectors) of graphs that are no longer
-   * connected, after dropping the state of disconnected graphs with no rows left in any of the four
-   * tables. The same batch deletes those graphs' block and dirty rows, which hold no vector.
+   * Up to `limit` vector IDs (sections, then retired block vectors) of graphs being cleared, in one
+   * batch that first settles the state rows: a disconnected graph with no rows left in any of the four
+   * tables loses its state; a disconnected graph is marked with ORPHANED_ERROR and reset to a full
+   * listing (restart values); a marked graph that was connected again and has no rows left loses the
+   * mark, so its next run lists it in full. The same batch deletes the marked graphs' block and dirty
+   * rows, which hold no vector. A marked graph is cleared to the last row even once it is connected
+   * again (the indexer skips it meanwhile), so a reconnect never resumes from the old position with
+   * its block rows gone or leaves a section or retired vector behind.
    */
   async orphans(limit: number): Promise<string[]> {
     // Every graph with stored rows has a state row (lease creates it before any write, and it is
-    // dropped below only once no rows are left), so pick the disconnected graphs from the few state
-    // rows and reach their rows through the (graph_id)-led indexes: semantic_sections_graph_page,
+    // dropped below only once no rows are left), so pick the graphs from the few state rows and reach
+    // their rows through the (graph_id)-led indexes: semantic_sections_graph_page,
     // semantic_retired_graph, semantic_blocks_graph_page and the semantic_dirty primary key. Filtering
     // the rows directly, or as a JOIN, scans every row on every run (measured on D1: 2 rows read vs 10,100).
-    const gone = "(SELECT graph_id FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs))";
-    const [, sections, retired] = await this.db.batch([
-      this.db.prepare(
-        `DELETE FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs)
-         AND NOT EXISTS (SELECT 1 FROM semantic_blocks b WHERE b.graph_id = semantic_state.graph_id)
+    const empty = `NOT EXISTS (SELECT 1 FROM semantic_blocks b WHERE b.graph_id = semantic_state.graph_id)
          AND NOT EXISTS (SELECT 1 FROM semantic_sections x WHERE x.graph_id = semantic_state.graph_id)
          AND NOT EXISTS (SELECT 1 FROM semantic_retired_vectors r WHERE r.graph_id = semantic_state.graph_id)
-         AND NOT EXISTS (SELECT 1 FROM semantic_dirty d WHERE d.graph_id = semantic_state.graph_id)`,
-      ),
-      this.db.prepare(`SELECT vector_id FROM semantic_sections WHERE graph_id IN ${gone} LIMIT ?`).bind(limit),
-      this.db.prepare(`SELECT vector_id FROM semantic_retired_vectors WHERE graph_id IN ${gone} LIMIT ?`).bind(limit),
-      this.db.prepare(`DELETE FROM semantic_blocks WHERE graph_id IN ${gone}`),
-      this.db.prepare(`DELETE FROM semantic_dirty WHERE graph_id IN ${gone}`),
+         AND NOT EXISTS (SELECT 1 FROM semantic_dirty d WHERE d.graph_id = semantic_state.graph_id)`;
+    const marked = "(SELECT graph_id FROM semantic_state WHERE error = ?)";
+    const [, , , sections, retired] = await this.db.batch([
+      this.db.prepare(`DELETE FROM semantic_state WHERE graph_id NOT IN (SELECT graph_id FROM graphs) AND ${empty}`),
+      this.db
+        .prepare(`UPDATE semantic_state SET error = NULL WHERE error = ? AND graph_id IN (SELECT graph_id FROM graphs) AND ${empty}`)
+        .bind(ORPHANED_ERROR),
+      this.db
+        .prepare(
+          `UPDATE semantic_state SET epoch = NULL, t = NULL, pending_t = NULL, cursor = NULL, last_uuid = NULL,
+             status = 'building', error = ?1
+           WHERE graph_id NOT IN (SELECT graph_id FROM graphs) AND error IS NOT ?1`,
+        )
+        .bind(ORPHANED_ERROR),
+      this.db.prepare(`SELECT vector_id FROM semantic_sections WHERE graph_id IN ${marked} LIMIT ?`).bind(ORPHANED_ERROR, limit),
+      this.db.prepare(`SELECT vector_id FROM semantic_retired_vectors WHERE graph_id IN ${marked} LIMIT ?`).bind(ORPHANED_ERROR, limit),
+      this.db.prepare(`DELETE FROM semantic_blocks WHERE graph_id IN ${marked}`).bind(ORPHANED_ERROR),
+      this.db.prepare(`DELETE FROM semantic_dirty WHERE graph_id IN ${marked}`).bind(ORPHANED_ERROR),
     ]);
     const ids = [...(sections.results as { vector_id: string }[]), ...(retired.results as { vector_id: string }[])];
     return ids.slice(0, limit).map((r) => r.vector_id);

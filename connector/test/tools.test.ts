@@ -3379,7 +3379,8 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
       "The index embeds sections, not single blocks",
       "section-blocks",
       "only when the hit's section holds more than one block",
-      `sections of one short block (${SHORT_BLOCK_WORDS} words or fewer in all) rank lower by meaning`,
+      `short blocks (${SHORT_BLOCK_WORDS} words or fewer, counted in the block's own text, so a short label with children counts too) rank lower by meaning`,
+      "refused-page names one such page with what to do",
       "Blocks tagged #private are never indexed and never appear in a section",
       "status stays building until pending-pages is 0",
       `"more than ${PENDING_PAGES_SHOWN}"`,
@@ -3393,6 +3394,7 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
       expect(SEMANTIC_HELP, phrase).toContain(phrase);
     }
     expect(SEMANTIC_HELP).not.toContain("one- and two-word blocks");
+    expect(SEMANTIC_HELP).not.toContain("sections of one short block");
     expect(SEMANTIC_HELP).not.toContain("its best block's similarity");
   });
 
@@ -3401,7 +3403,7 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
     for (const phrase of [
       "index sections nearest the query",
       "section-blocks",
-      "sections of one short block rank lower by meaning",
+      "short blocks rank lower by meaning",
       "are not indexed and never appear in a section",
     ]) {
       expect(search, phrase).toContain(phrase);
@@ -3452,7 +3454,7 @@ describe("section embeddings in the tool text (plan 2026-12-18 stage 4)", () => 
       expect(texts.help).toContain("1,234 sections a day");
       expect(texts.help).toContain("at most 9 pages");
       expect(texts.help).toContain("the 33 index sections nearest");
-      expect(texts.help).toContain("(4 words or fewer in all)");
+      expect(texts.help).toContain("short blocks (4 words or fewer, counted");
       expect(texts.help).toContain("up to 61 blocks and 17,500 characters");
       expect(texts.status).toContain(`"more than 7"`);
       expect(texts.status).toContain("more than 2,345 indexed blocks");

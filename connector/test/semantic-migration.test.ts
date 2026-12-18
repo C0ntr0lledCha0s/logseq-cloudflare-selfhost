@@ -292,7 +292,7 @@ describe("SemanticStore section primitives", () => {
     // Refusing again (a re-send) succeeds and keeps the page refused.
     await store().refusePage(G1, "p-01", "zz reason", []);
     expect(await store().dirtyPages(G1, 5)).toEqual(pages.slice(2, 7));
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 10, refused: 2 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 10, refused: 2, refusedPage: { pageUuid: "p-00", reason: "page has 3,001 indexed blocks; the limit is 3,000" } });
     const refused = await env.DB.prepare("SELECT refused FROM semantic_dirty WHERE graph_id = ? AND page_uuid = 'p-00'")
       .bind(G1)
       .first<{ refused: string }>();
@@ -304,7 +304,7 @@ describe("SemanticStore section primitives", () => {
     expect(await store().dirtyPages(G1, 100)).toEqual(pages.slice(2));
     await store().commit({ upserts: [], deleteVectorIds: [], dirty: ["p-00"], shrunk: ["p-00"], state });
     expect(await store().dirtyPages(G1, 100)).toEqual(["p-00", ...pages.slice(2)]);
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 11, refused: 1 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 11, refused: 1, refusedPage: { pageUuid: "p-01", reason: "zz reason" } });
     expect(await store().dirtyPages(G2, 100)).toEqual(["p-other"]);
   });
 
@@ -321,7 +321,7 @@ describe("SemanticStore section primitives", () => {
     // Another graph's retired id is not this graph's.
     expect(await store().retiredIn(G1, ["r2"])).toEqual([]);
     expect(await vectorsOf(G1)).toBe(0);
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 0, refused: 1 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 0, pending: 0, refused: 1, refusedPage: { pageUuid: PAGE_A, reason: "zz reason" } });
     await expectExactVectors();
   });
 
@@ -507,12 +507,12 @@ describe("SemanticStore section primitives", () => {
       store().commit({ upserts: [], deleteVectorIds: [], dirty: Array.from({ length: to - from }, (_, i) => page(from + i)), state });
     await mark(0, 100);
     await retire(G1, "r1");
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 100, refused: 0 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 100, refused: 0, refusedPage: null });
     await mark(100, 101);
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 101, refused: 0 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 101, refused: 0, refusedPage: null });
     await mark(101, 150);
-    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 101, refused: 0 });
-    expect(await store().sectionCounts(G2)).toEqual({ vectors: 0, pending: 0, refused: 0 });
+    expect(await store().sectionCounts(G1)).toEqual({ vectors: 1, pending: 101, refused: 0, refusedPage: null });
+    expect(await store().sectionCounts(G2)).toEqual({ vectors: 0, pending: 0, refused: 0, refusedPage: null });
   });
 
   it("vectorTotal sums vectors across graphs, and the block count is unchanged by sections", async () => {
