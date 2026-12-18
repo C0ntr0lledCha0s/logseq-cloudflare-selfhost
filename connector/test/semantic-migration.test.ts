@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { PENDING_PAGES_SHOWN } from "../src/semantic/config";
 import { type IndexState, type SectionCommit, SemanticStore, initialState } from "../src/semantic/store";
 
-// Migration 0009 and the SemanticStore primitives for section embeddings (spec 2026-12-03 section 3.2,
+// Migration 0010 and the SemanticStore primitives for section embeddings (spec 2026-12-03 section 3.2,
 // plan stage 2). Real D1 with every migration applied. Example data only.
 
 const G1 = "11111111-1111-1111-1111-111111111111";
@@ -46,7 +46,7 @@ async function seedBlocks(graphId: string, pageUuid: string, n: number, prefix: 
     .run();
 }
 
-/** A retired block vector, as migration 0009's copy records one. */
+/** A retired block vector, as migration 0010's copy records one. */
 async function retire(graphId: string, vectorId: string): Promise<void> {
   await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) VALUES (?, ?)").bind(vectorId, graphId).run();
 }
@@ -119,7 +119,7 @@ beforeEach(async () => {
   );
 });
 
-describe("migration 0009", () => {
+describe("migration 0010", () => {
   it("applies on a fresh database: the tables, columns, indexes and four triggers exist", async () => {
     const { results } = await env.DB.prepare(
       "SELECT type, name FROM sqlite_master WHERE name LIKE 'semantic_%' AND type IN ('table', 'index', 'trigger') ORDER BY type, name",
@@ -175,20 +175,20 @@ describe("migration 0009", () => {
     ]);
 
     const cost: { query: string; rowsRead: number; rowsWritten: number }[] = [];
-    for (const query of migration("0009_")) {
+    for (const query of migration("0010_")) {
       const { meta } = await env.DB.prepare(query).run();
       cost.push({ query, rowsRead: meta.rows_read, rowsWritten: meta.rows_written });
     }
     // The copy writes each retired row and its two index entries (primary key, graph_id), and nothing
     // else: the counting triggers are created after it, so it never writes a state row per block.
     const copy = cost.find((c) => c.query.startsWith("INSERT INTO semantic_retired_vectors"));
-    console.log(`migration 0009 copy of 47 rows: read ${copy?.rowsRead}, written ${copy?.rowsWritten}`);
+    console.log(`migration 0010 copy of 47 rows: read ${copy?.rowsRead}, written ${copy?.rowsWritten}`);
     expect(copy?.rowsWritten).toBe(47 * 3);
     // The whole migration, per stored block (spec 5.4): the copy's 3, and 1 for each of the two new
     // indexes on semantic_blocks, which D1 bills as rows written. 5 a block, so about 53k rows for the
     // 10.6k blocks stored on 2026-12-18, over half of one day's 100k: the rest is a few state rows.
     const written = cost.reduce((n, c) => n + c.rowsWritten, 0);
-    console.log(`migration 0009 in all, 47 rows: written ${written}; ${cost.filter((c) => c.rowsWritten > 0).map((c) => `${c.query.slice(0, 40).replace(/\s+/g, " ")}=${c.rowsWritten}`).join("; ")}`);
+    console.log(`migration 0010 in all, 47 rows: written ${written}; ${cost.filter((c) => c.rowsWritten > 0).map((c) => `${c.query.slice(0, 40).replace(/\s+/g, " ")}=${c.rowsWritten}`).join("; ")}`);
     expect(written).toBeGreaterThanOrEqual(47 * 5);
     expect(written).toBeLessThanOrEqual(47 * 5 + 30);
 

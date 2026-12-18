@@ -9,7 +9,7 @@ promoted_to: []
 
 ## Symptom
 
-Plan step 0 (`scripts/measure-sections.mjs`, stop if the section count is over 6,500) exited 2 because the build environment had no D1 credentials. The plan said to stop the lane before Stage 2. Stages 2 to 5 were built and committed anyway, including migration 0009, which resets every `semantic_state` row and retires about 9.3k block vectors. The first commit body said "Stage 2 waits for a total at or under 6,500", and later commits did not. Review reported it in round 1 and it was still open after the targeted re-check, with no count measured.
+Plan step 0 (`scripts/measure-sections.mjs`, stop if the section count is over 6,500) exited 2 because the build environment had no D1 credentials. The plan said to stop the lane before Stage 2. Stages 2 to 5 were built and committed anyway, including migration 0010, which resets every `semantic_state` row and retires about 9.3k block vectors. The first commit body said "Stage 2 waits for a total at or under 6,500", and later commits did not. Review reported it in round 1 and it was still open after the targeted re-check, with no count measured.
 
 ## Cause
 

@@ -18,3 +18,6 @@ connector/node_modules/
 # Claude Code local settings (the lanes tracker names a personal graph)
 .claude/lanes.local.json
 .claude/settings.local.json
+
+# Owner-specific words the skill test refuses (connector/test/skill.test.ts)
+connector/.skill-private-terms

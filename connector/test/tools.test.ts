@@ -286,7 +286,7 @@ function specWithFakeOperation(): OpenApiSpec {
 }
 
 /** Spec section 4's classes, from the tool's name and method, independent of the table under test. */
-const READ_HANDWRITTEN = ["get_activity_log", "connector_help", "list_graphs", "kb_index", "semantic_search", "semantic_index_status", "read_file", "suggest_links", "get_sync_status"];
+const READ_HANDWRITTEN = ["get_activity_log", "connector_help", "list_graphs", "kb_index", "semantic_search", "semantic_index_status", "read_file", "suggest_links", "get_sync_status", "get_mention"];
 // Reads sent as POST because their input can be long (patch 0039).
 const READ_NOT_GET = ["datalog_query", "run_named_query"];
 const DESTRUCTIVE_NAMED = [
@@ -3293,7 +3293,7 @@ describe("list_changes_since", () => {
     const tool = (await listTools()).find((t) => t.name === "list_changes_since");
     expect(tool, "list_changes_since is listed").toBeDefined();
     expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    expect(committedManifest).toHaveLength(62);
+    expect(committedManifest).toHaveLength(63);
   });
 
   it("starts with its routing line and carries the window forms, the cursor rule and the blind spots", async () => {
@@ -3336,7 +3336,7 @@ describe("get_graph_schema", () => {
     const tool = (await listTools()).find((t) => t.name === "get_graph_schema");
     expect(tool, "get_graph_schema is listed").toBeDefined();
     expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    expect(committedManifest).toHaveLength(62);
+    expect(committedManifest).toHaveLength(63);
     expect(committedManifest.map((t) => t.name)).toContain("get_graph_schema");
   });
 

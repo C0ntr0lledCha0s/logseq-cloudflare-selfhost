@@ -22,7 +22,7 @@ export const DAILY_EMBED_CHUNKS = 4_000;
 /**
  * Block rows the section step writes a UTC day across graphs: a block's section id set, or its retired
  * block vector's row deleted. Each costs 2 to 3 D1 rows written with its indexes, so a rebuilt block
- * costs 4 to 5 and a day's section writes stay near 20k of the Free plan's 100k (LC-146: migration 0009
+ * costs 4 to 5 and a day's section writes stay near 20k of the Free plan's 100k (LC-146: migration 0010
  * alone writes about 53k, and an unbounded rebuild of 10.6k blocks added as much again in the same
  * day). Above SECTION_PAGE_ROWS, so any page that is not refused fits a new day.
  */

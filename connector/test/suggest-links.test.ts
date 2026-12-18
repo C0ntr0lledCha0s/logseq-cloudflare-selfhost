@@ -1589,7 +1589,7 @@ describe("suggest_links tool", () => {
     /**
      * One indexed block on `page`, alone in its own section (each call a new section ordinal), stored by
      * the real store in D1 and in the fake index at similarity `cos` to any draft. With `retired`, it is
-     * instead a block vector from before migration 0009, still recorded in semantic_retired_vectors.
+     * instead a block vector from before migration 0010, still recorded in semantic_retired_vectors.
      */
     async function indexed(page: string, cos: number, title = "x", retired = false): Promise<string> {
       hit += 1;
@@ -1686,7 +1686,7 @@ describe("suggest_links tool", () => {
     });
 
     // Plan 2026-12-18 stage 3: the same fixture as block vectors from before the switch (retired ids,
-    // as migration 0009 leaves them) and as sections gives the list recorded on the starting tree.
+    // as migration 0010 leaves them) and as sections gives the list recorded on the starting tree.
     it.each([["block vectors from before the switch (retired)", true], ["sections", false]])(
       "returns the same pages from %s as before the switch",
       async (_label, retired) => {

@@ -66,7 +66,7 @@ test("skips the connector checks and names the fix when connector/vendor is miss
   }
 });
 
-test("runs the connector tests, typecheck and manifest check when vendored", () => {
+test("runs the connector tests, typecheck, manifest and skill checks when vendored", () => {
   const { run, cleanup } = setup({ vendor: true });
   try {
     const r = run();
@@ -74,6 +74,8 @@ test("runs the connector tests, typecheck and manifest check when vendored", () 
     assert.match(r.calls, /npm --prefix connector test/);
     assert.match(r.calls, /npm --prefix connector run typecheck/);
     assert.match(r.calls, /node connector\/scripts\/check-tools-manifest\.mjs/);
+    assert.match(r.calls, /node --test connector\/scripts\/build-skill\.test\.mjs/);
+    assert.match(r.calls, /node connector\/scripts\/build-skill\.mjs\n/);
     assert.match(r.calls, /tofu -chdir=infra fmt -check -recursive/);
   } finally {
     cleanup();

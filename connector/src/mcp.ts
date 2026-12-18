@@ -18,11 +18,13 @@ import { type SemanticBindings, semanticBindings } from "./semantic/config";
 import { SemanticStore } from "./semantic/store";
 import { registerSemanticTools } from "./tools/semantic-search";
 import { registerSuggestLinksTool } from "./tools/suggest-links";
+import { registerMentionTool } from "./tools/mentions";
 import { registerSyncStatusTool } from "./tools/sync-status";
 import type { OpenApiSpec } from "./tools/spec.mjs";
 import { connectorHostname } from "./config";
 import { FAVICON_PATH, FAVICON_SIZE } from "./favicon";
 import { firstLineFor } from "./tools/spec.mjs";
+import { SERVES_SKILL, servedSkill } from "./skill/serve";
 
 /** The sync server's OpenAPI document at UPSTREAM_REF, vendored by scripts/vendor-upstream-api.sh and bundled. */
 const spec = openapi as unknown as OpenApiSpec;
@@ -128,13 +130,15 @@ export type McpRequestHandler = (request: Request, env: unknown, ctx: ExecutionC
  * The MCP endpoint for one request: a fresh server whose tools read the graphs from D1 as they are
  * now. Every write is logged to audit_log with `caller`'s client and session (null when not given).
  * The request runs inside `requestScope.run(scope, …)`: OAuth by default; a service token's scope
- * limits every graph tool and list_graphs to its graphs and mode.
+ * limits every graph tool and list_graphs to its graphs and mode. `servesSkill` (config/settings.json's
+ * connector.servesSkill by default) serves the connector's skill.
  */
 export function mcpHandler(
   env: Env,
   ctx: ExecutionContext,
   caller: Caller = { client: null, session: null },
   scope: RequestScope = { kind: "oauth" },
+  servesSkill: boolean = SERVES_SKILL,
 ): McpRequestHandler {
   const { store, access, graphTools, audit: log, semantic } = isolateTools(env);
   const audit: AuditContext = { log, access, ...caller };
@@ -156,14 +160,18 @@ export function mcpHandler(
         { instructions: SERVER_INSTRUCTIONS },
       );
       withFirstLines(server);
-      registerHandwrittenTools(server, env, store, semantic !== null);
+      registerHandwrittenTools(server, env, store, semantic !== null, servesSkill);
       registerActivityLogTool(server, { log, access, timeZone: TIME_ZONE });
       registerGraphTools(server, graphTools, onSuccess, audit);
       registerAssetTools(server, access, onSuccess, audit);
       registerKbIndexTool(server, access, onSuccess);
       registerSuggestLinksTool(server, access, semantic, onSuccess);
       registerSyncStatusTool(server, access, semantic, onSuccess, audit);
+      registerMentionTool(server, access, onSuccess, audit);
       if (semantic) registerSemanticTools(server, { access, ...semantic }, onSuccess);
+      // The general "using this connector" skill (connector/skill/), as skills/list, skills/get and
+      // resources/read. It reads no graph, so a service token's scope doesn't change it.
+      if (servesSkill) servedSkill.attach(server);
       return server;
     },
     // The Worker already answers 421 for any host but CONNECTOR_HOSTNAME (src/index.ts).

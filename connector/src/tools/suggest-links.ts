@@ -748,7 +748,7 @@ export function relatedText(text: string): string {
  * Up to `RELATED_LIMIT` index pages close in meaning to the draft (spec 3.6): one embedding, one
  * Vectorize query of `RELATED_TOP_K`, one `sectionsFor` read of the sections by primary key, and a
  * `blocksFor` read only for the ids that are not sections (retired block vectors, during the rebuild
- * after migration 0009; spec 2026-12-03 section 3.5). A stale id maps to no page. Hits are grouped by
+ * after migration 0010; spec 2026-12-03 section 3.5). A stale id maps to no page. Hits are grouped by
  * page, best similarity first; a page not in the titles key (a journal, a page tagged private) or in
  * `skip` is left out.
  */

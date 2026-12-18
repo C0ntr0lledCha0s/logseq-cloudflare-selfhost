@@ -30,7 +30,7 @@ export interface IndexState {
 
 /** A stored block, as semantic_search returns it. */
 export interface StoredBlock {
-  /** The row key (no vector is written under it since migration 0009, unless it is still retired). */
+  /** The row key (no vector is written under it since migration 0010, unless it is still retired). */
   vectorId: string;
   graphId: string;
   uuid: string;
@@ -44,7 +44,7 @@ export interface StoredBlock {
   sectionVectorId: string | null;
   /**
    * `vectorId` is still a block vector in Vectorize (semantic_retired_vectors), only during the rebuild
-   * after migration 0009. Read by `blocksFor` and `pageRows`; false from `lookup`.
+   * after migration 0010. Read by `blocksFor` and `pageRows`; false from `lookup`.
    */
   retired: boolean;
   /**
@@ -273,7 +273,7 @@ export class SemanticStore {
 
   /**
    * A page's block rows (at most SECTION_PAGE_ROWS + 1), in block uuid order, through the (graph_id, page_uuid) index
-   * semantic_blocks_graph_page (migration 0009), each with whether its own vector is still retired (a
+   * semantic_blocks_graph_page (migration 0010), each with whether its own vector is still retired (a
    * primary-key probe per row). Sorted here: an ORDER BY block_uuid lets SQLite walk the
    * (graph_id, block_uuid) index instead and read every row of the graph (measured: 3,050 rows read
    * for a 50-row page).
@@ -372,7 +372,7 @@ export class SemanticStore {
     return results.map((r) => r.vector_id);
   }
 
-  /** Vectors stored across all graphs (sections plus retired), from the state rows (migration 0009). */
+  /** Vectors stored across all graphs (sections plus retired), from the state rows (migration 0010). */
   async vectorTotal(): Promise<number> {
     return sumOf((await this.vectorTotalStatement().first<{ n: number }>()) ?? undefined, "sum(vectors)");
   }

@@ -184,7 +184,7 @@ class Run {
       range,
     );
     const stored = new Map<string, StoredBlock>([...rows, ...inRange].map((r) => [r.uuid, r]));
-    // Block vectors still in Vectorize from before migration 0009: primary-key reads, one per row.
+    // Block vectors still in Vectorize from before migration 0010: primary-key reads, one per row.
     const retired = new Set(stored.size > 0 ? await store.retiredIn(state.graphId, [...stored.values()].map((r) => r.vectorId)) : []);
     const kept = docs.filter((d) => !d.private);
     const listed = new Set(kept.map((d) => d.uuid));

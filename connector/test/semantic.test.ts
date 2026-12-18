@@ -2500,8 +2500,8 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
   const longText = (i: number) => `zz chunk ${i} ${"lorem ".repeat(220)}`.trim();
 
   /**
-   * Block rows as the per-block indexer left them before migration 0009 (stored by the real store),
-   * their vectors in the fake index under block ids, then migration 0009's copy and reset for that graph.
+   * Block rows as the per-block indexer left them before migration 0010 (stored by the real store),
+   * their vectors in the fake index under block ids, then migration 0010's copy and reset for that graph.
    */
   async function seed0008Era(graphId: string, pages: { title: string; texts: string[]; tags?: string[] }[]): Promise<{ uuid: string; vectorId: string; pageId: string }[]> {
     const store = semanticStore();
@@ -2522,7 +2522,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
     }
     const state = (await store.state(graphId))!;
     await store.commit({ upserts: docs, deleteVectorIds: [], state: { ...state, status: "ready", t: 1, epoch: "epoch-1" } });
-    // Migration 0009's copy and reset, for this graph only (the triggers count the copy now that they exist).
+    // Migration 0010's copy and reset, for this graph only (the triggers count the copy now that they exist).
     await env.DB.prepare("INSERT INTO semantic_retired_vectors (vector_id, graph_id) SELECT vector_id, graph_id FROM semantic_blocks WHERE graph_id = ?")
       .bind(graphId)
       .run();
@@ -2886,7 +2886,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(large).toBeLessThanOrEqual(60 * 5.2);
     });
 
-    // LC-146: the rebuild after migration 0009 writes 4 to 5 D1 rows a block (retired delete, section
+    // LC-146: the rebuild after migration 0010 writes 4 to 5 D1 rows a block (retired delete, section
     // id and their indexes). A daily cap on the block rows the section step writes keeps a rebuild from
     // spending the day's 100k rows written in one go, whenever the deploy lands.
     it("stops at the daily block-write budget with its own error, leaves the waiting page searchable by its retired vectors, and carries on the next day", async () => {
@@ -3035,7 +3035,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       await graphs().add({
         alias: "home", graphId: HOME_ID, graphName: "Home", mode: "read", permission: "read", expiresAt: null, token: HOME_TOKEN,
       });
-      // home: 2 retired block vectors from before 0009, then built into 1 section; plus 3 retired of another page left.
+      // home: 2 retired block vectors from before 0010, then built into 1 section; plus 3 retired of another page left.
       const homeRows = await seed0008Era(HOME_ID, [{ title: "zz Home", texts: ["zz h1", "zz h2", "zz h3"] }]);
       expect(await retiredRows(HOME_ID)).toHaveLength(3);
       // work: a page of 5 chunks.
@@ -3307,7 +3307,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
         Array.from({ length: 5 }, (_, p) => ({ title: `zz Era ${p}`, texts: [0, 1, 2].map((i) => `zz era ${p} block ${i}`) })),
       );
       expect(await retiredRows()).toHaveLength(15);
-      // Created after migration 0009: no retired rows, so its section is pure growth, and it sorts first.
+      // Created after migration 0010: no retired rows, so its section is pure growth, and it sorts first.
       const fresh = work.addPage("aa New page", [], "00000000-0000-0000-0000-000000000000");
       work.addBlock(fresh, "zz new one");
       work.addBlock(fresh, "zz new two");
@@ -3389,13 +3389,13 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       await expectExactVectors();
     });
 
-    it("a refused page with more than 3,001 rows from before migration 0009 loses every retired vector, and no hit comes from it", async () => {
+    it("a refused page with more than 3,001 rows from before migration 0010 loses every retired vector, and no hit comes from it", async () => {
       const seeded = await seed0008Era(WORK_ID, [
         { title: "zz Era Huge", texts: Array.from({ length: SECTION_PAGE_ROWS + 20 }, (_, i) => `zz era ${i}`) },
         { title: "zz Era Small", texts: ["zz control note"] },
       ]);
       const huge = seeded[0].pageId;
-      // Created after migration 0009, after the refused page in page order: its one section fits only
+      // Created after migration 0010, after the refused page in page order: its one section fits only
       // when the step counts every retired vector the refusal deletes.
       const fresh = work.addPage("zz Fresh", [], "ffffffff-0000-4000-8000-000000000002");
       work.addBlock(fresh, "zz fresh note");
@@ -3634,7 +3634,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       const gamma = work.addPage("zz Gamma");
       work.addBlock(gamma, "zz gamma one");
       await drain();
-      // Retired block vectors past ORPHAN_BATCH, as the rebuild after migration 0009 leaves them.
+      // Retired block vectors past ORPHAN_BATCH, as the rebuild after migration 0010 leaves them.
       const retired = Array.from({ length: ORPHAN_BATCH + 100 }, (_, i) => `retired-${String(i).padStart(4, "0")}`);
       for (let i = 0; i < retired.length; i += 50) {
         const slice = retired.slice(i, i + 50);
@@ -3729,7 +3729,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(ids(await store.blocksFor(WORK_ID, ["zz-section"], []))).toEqual([[n1.uuid, "zz-section", false], [n2.uuid, "zz-section", false]].sort());
       expect(ids(await store.blocksFor(WORK_ID, [r1.vectorId], []))).toEqual([[r1.uuid, null, true]]);
       expect(ids(await store.blocksFor(WORK_ID, [], [kw.uuid]))).toEqual([[kw.uuid, null, false]]);
-      // A block id that is not retired (no vector is written under it since 0009), a retired id whose
+      // A block id that is not retired (no vector is written under it since 0010), a retired id whose
       // block is in a section, a stale section id, and another graph's: nothing.
       expect(await store.blocksFor(WORK_ID, [n1.vectorId, kw.vectorId], [])).toEqual([]);
       expect(await store.blocksFor(WORK_ID, [r2.vectorId], [])).toEqual([]);
