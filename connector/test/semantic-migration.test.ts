@@ -181,7 +181,8 @@ describe("migration 0010", () => {
     }
     // The copy writes each retired row and its two index entries (primary key, graph_id), and nothing
     // else: the counting triggers are created after it, so it never writes a state row per block.
-    const copy = cost.find((c) => c.query.startsWith("INSERT INTO semantic_retired_vectors"));
+    // @cloudflare/vitest-plugin keeps a statement's leading comment lines, which vitest-pool-workers dropped.
+    const copy = cost.find((c) => /^(\s*--.*\n)*\s*INSERT INTO semantic_retired_vectors/.test(c.query));
     console.log(`migration 0010 copy of 47 rows: read ${copy?.rowsRead}, written ${copy?.rowsWritten}`);
     expect(copy?.rowsWritten).toBe(47 * 3);
     // The whole migration, per stored block (spec 5.4): the copy's 3, and 1 for each of the two new
