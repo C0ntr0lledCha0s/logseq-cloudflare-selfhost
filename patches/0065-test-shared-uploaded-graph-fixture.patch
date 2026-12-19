@@ -1,3 +1,39 @@
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
+index c0537bb..4ab6744 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
+@@ -1,29 +1,13 @@
+ (ns logseq.db-sync.semantic-block-changes-test
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
+-            [clojure.string :as string]
++  (:require [cljs.test :refer [async deftest is]]
+             [datascript.core :as d]
+             [logseq.db-sync.common :as common]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- changes [self query]
+   (p/let [response (sync-handler/handle-http
+                     self (js/Request. (str "http://localhost/semantic/block-changes?graph-id=graph-1" query)))
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs
 index 84d834b..77cd251 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs
@@ -129,6 +165,48 @@ index 270e86a..f6574b1 100644
  
  (defn- opened!
    "Opens the graph through a read, as any request does, and returns its conn."
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
+index 80b2b42..171f8c3 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
+@@ -7,14 +7,14 @@
+   later slot linking a page an earlier one links. Favourites are built here as the app builds them:
+   ldb/build-favorite-tx through the real outliner's insert-blocks! with the app's {} options, which
+   put each new favourite at the top."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.common.uuid :as common-uuid]
+             [logseq.db :as ldb]
+             [logseq.db-sync.storage :as storage]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :refer [memory-sql]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.create-graph :as sqlite-create-graph]
+@@ -294,18 +294,10 @@
+           (is (= (:body before) (:body after)) "backlinks are unchanged"))))))
+ 
+ (defn- with-memory-sql [done f]
+-  (let [sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3)
+-        db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))}]
++  (let [sql (memory-sql)]
+     (-> (p/let [_ (f sql)] nil)
+         (p/catch #(is false (str %)))
+-        (p/finally #(do (.close db) (done))))))
++        (p/finally #(do (.close sql) (done))))))
+ 
+ (defn- stamped-ids
+   "The entities holding claudeEditedAt (read from :eavt: the attribute may not exist yet)."
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs
 index 46537c8..0fe826f 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs
@@ -269,6 +347,89 @@ index 6b0590b..2df0ad5 100644
                    response (request! self "GET" "/semantic/schema" nil signed)
                    tags (by-title (get-in response [:body :tags]))
                    props (by-title (get-in response [:body :properties]))]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
+index 2f144db..6f537a9 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
+@@ -1,9 +1,9 @@
+ (ns logseq.db-sync.semantic-index-health-test
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
++  (:require [cljs.test :refer [async deftest is]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.build :as sqlite-build]
+@@ -11,24 +11,6 @@
+             [logseq.outliner.pipeline :as outliner-pipeline]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- select-sql? [sql]
+-  (string/starts-with? (-> sql string/trim string/lower-case) "select"))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (select-sql? sql-str)
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- semantic-json-request [path method body]
+   (js/Request. (str "http://localhost" path)
+                (clj->js (cond-> {:method method
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
+index da4b542..03980d4 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
+@@ -1,35 +1,17 @@
+ (ns logseq.db-sync.semantic-knowledge-index-aliases-test
+   "listKnowledgeIndex lists each entry's aliases: the titles of its visible :block/alias targets,
+   sorted, and [] when there are none. Run through the real handler on a real conn."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
++  (:require [cljs.test :refer [async deftest is]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.build :as sqlite-build]
+             [logseq.db.sqlite.export :as sqlite-export]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- select-sql? [sql]
+-  (string/starts-with? (-> sql string/trim string/lower-case) "select"))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (select-sql? sql-str)
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- index! [sql conn query]
+   (storage/init-schema! sql)
+   (let [self #js {:sql sql :conn conn :schema-ready true}
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs
 index 275fe13..3afd1c5 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs
@@ -563,12 +724,53 @@ index 8bf986b..9694557 100644
  (defn- stamps
    "The editedBy choice's UUID and whether claudeEditedAt is set, on block `block-uuid` (a string)."
    [db block-uuid]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+index 0db3a8f..1e4d90a 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+@@ -2,12 +2,12 @@
+   "createPage and createTag refuse a title an existing page, tag or property holds; deletePage,
+   deleteTag and deleteProperty refuse to lose references, holders, child tags or values without an
+   acknowledgement, and preview the loss with dry-run."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db :as ldb]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.frontend.entity-util :as entity-util]
+@@ -16,21 +16,6 @@
+             [logseq.outliner.validate :as outliner-validate]
+             [promesa.core :as p]))
+ 
+-(def ^:private sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all ^js stmt) stmt (to-array args))
+-                             (do (.apply (.-run ^js stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- semantic-json-request [path method body]
+   (js/Request. (str "http://localhost" path)
+                (clj->js (cond-> {:method method
 diff --git a/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs b/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs
 new file mode 100644
-index 0000000..5e1ad38
+index 0000000..537cc16
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,133 @@
 +(ns logseq.db-sync.test-uploaded-graph
 +  "Shared fixture for tests that need a graph first synced from the app. Such a graph arrives through
 +  the snapshot upload, and its stored datascript schema is the app's, not db-schema/schema:
@@ -597,15 +799,24 @@ index 0000000..5e1ad38
 +(def signed [["x-logseq-sync-actor" actor]])
 +
 +(defn memory-sql
-+  "A real SQLite store in memory (better-sqlite3), shaped as the DO's sql."
++  "A real SQLite store in memory (better-sqlite3), shaped as the DO's sql. (.close sql) closes it."
 +  []
 +  (let [db (new sqlite3 ":memory:" nil)]
 +    #js {:transaction (fn [f] ((.transaction db f)))
 +         :exec (fn [sql-str & args]
-+                 (let [stmt (.prepare db sql-str)]
++                 (let [^js stmt (.prepare db sql-str)]
 +                   (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
 +                     (.apply (.-all stmt) stmt (to-array args))
-+                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))}))
++                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))
++         :close (fn [] (.close db))}))
++
++(defn with-memory-sql-async
++  "Calls (f sql) with a fresh memory-sql store, and closes the store once the promise f returns
++  settles."
++  [f]
++  (let [sql (memory-sql)]
++    (-> (f sql)
++        (p/finally #(.close sql)))))
 +
 +(defn request!
 +  "One semantic API request through the real handler; returns {:status :body}."
@@ -655,7 +866,7 @@ index 0000000..5e1ad38
 +
 +(defn open!
 +  "Opens the graph the way a request does (a read through the real handler) and returns its conn."
-+  [self]
++  [^js self]
 +  (p/let [response (request! self "GET" "/semantic/pages" nil)]
 +    (is (= 200 (:status response)) (str (:body response)))
 +    (.-conn self)))
