@@ -1,10 +1,13 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import committedManifest from "../tools-manifest.json";
+import openapi from "../vendor/openapi.json";
 import { AuditLog } from "../src/audit/log";
-import { SNAPSHOT_MAX_BYTES, SNAPSHOT_PLAN, snapshotClassFor } from "../src/audit/snapshot";
+import { PRIVATE_OMITTED, SNAPSHOT_MAX_BYTES, SNAPSHOT_PLAN, snapshotClassFor } from "../src/audit/snapshot";
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
+import { SKILL_FILES } from "../src/skill/generated";
+import { SERVER_INSTRUCTIONS } from "../src/tools/handwritten";
 import outline from "./fixtures/audit/get-blocks-outline.json";
 import outlineTruncated from "./fixtures/audit/get-blocks-outline-truncated.json";
 import summary from "./fixtures/audit/get-blocks-summary.json";
@@ -150,6 +153,13 @@ function gets(): SyncCall[] {
 /** A fake sync server: `get` answers GETs by path, every other request answers `write`. */
 function serve(get: (path: string, url: URL) => Response, write: () => Response = () => Response.json({ ok: true })): void {
   syncHandler = (request, url) => (request.method === "GET" ? get(url.pathname.slice(GRAPH.length), url) : write());
+}
+
+/** getBlocks' summaries for every id a read asks for (a block for each, none missing). */
+function echoBlocks(path: string, url: URL): Response {
+  if (path !== "/blocks") return fixtures(path, url);
+  const ids = (url.searchParams.get("ids") ?? "").split(",");
+  return Response.json({ blocks: ids.map((uuid) => ({ ...summary.blocks[0], uuid })), missing: [] });
 }
 
 /** One answer for each pre-read path, for tools that read before they write. */
@@ -337,7 +347,7 @@ describe("pre-reads", () => {
     ];
     for (const [args, ids] of cases) {
       syncCalls = [];
-      serve(fixtures);
+      serve(echoBlocks);
       const { row } = await audited("batch_move_blocks", args);
       expect(row.status).toBe("ok");
       expect(gets().map((c) => c.ids)).toEqual([ids]);
@@ -385,15 +395,38 @@ describe("pre-reads", () => {
     }
   });
 
-  it("over 100 blocks: the first 100 are read, and the snapshot says it is truncated", async () => {
+  it("over 100 blocks: refused naming the first block past 100, nothing read or sent; exactly 100 go ahead", async () => {
+    // getBlocks reads 100 ids, so a block past the 100th could be Private (reads leave it out) and
+    // nothing it overwrites could be kept. Every write that can name more than 100 blocks: the 101st
+    // distinct UUID is named, by its index in the call. batch_update_blocks and the deletes take at
+    // most 100 by their schemas.
     const many = Array.from({ length: 101 }, (_, i) => `aaaaaaaa-0000-4000-8000-${String(i).padStart(12, "0")}`);
-    serve(fixtures);
+    const past = (at: string) =>
+      `${at}: ${many[100]} is past the 100 blocks a write's snapshot can read, so what the write would overwrite can't be kept; nothing was changed. Split the call into parts of at most 100 blocks`;
     const moves = [many.slice(0, 51), many.slice(51)].map((ids) => ({ "block-ids": ids, "target-id": J5, position: "last-child" }));
-    const { row } = await audited("batch_move_blocks", { body: { moves } });
+    const set = (ids: string[]) => ids.map((id) => ({ "block-id": id, "property-id": "Venue", value: "Hall" }));
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["batch_move_blocks", { body: { moves } }, past("moves[1].block-ids[49]")],
+      ["move_blocks", { body: { "block-ids": many, "target-id": J5, position: "last-child" } }, past("entry 100")],
+      ["batch_set_block_property", { body: { entries: set(many) } }, past("entry 100")],
+      ["batch_delete_block_property", { body: { entries: many.map((id) => ({ "block-id": id, "property-id": "Venue" })) } }, past("entry 100")],
+    ];
+    for (const [name, args, error] of cases) {
+      syncCalls = [];
+      serve(echoBlocks);
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(syncCalls, name).toEqual([]);
+    }
+    // The control: 100 blocks are read in one GET and the write goes ahead, its snapshot whole.
+    syncCalls = [];
+    serve(echoBlocks);
+    const { row } = await audited("batch_set_block_property", { body: { entries: set(many.slice(0, 100)) } });
     expect(row.status).toBe("ok");
     expect(gets()).toHaveLength(1);
     expect(gets()[0].ids).toBe(many.slice(0, 100).join(","));
-    expect(before(row)).toMatchObject({ source: "getBlocks", truncated: true });
+    expect(before(row).truncated).toBeUndefined();
   });
 
   it("a non-delete snapshot over the cap is cut down to the blocks' summaries, marked truncated", async () => {
@@ -454,7 +487,11 @@ describe("pre-reads", () => {
         ],
       },
     };
-    serve((path, url) => (path === "/pages/Brand%20new" ? Response.json({ error: "page not found: Brand new" }, { status: 404 }) : fixtures(path, url)));
+    // getBlocks answers both UUIDs (a missing one would refuse the call).
+    const blocksRead = { blocks: [summary.blocks[0], { ...summary.blocks[0], uuid: J5, kind: "journal", title: "Nov 5th, 2026" }], missing: [] };
+    serve((path, url) =>
+      path === "/pages/Brand%20new" ? Response.json({ error: "page not found: Brand new" }, { status: 404 }) : path === "/blocks" ? Response.json(blocksRead) : fixtures(path, url),
+    );
     const { result, row } = await audited("batch_insert_block_trees", args);
     expect(result.isError, result.text).toBe(false);
     expect(row.status).toBe("ok");
@@ -467,7 +504,7 @@ describe("pre-reads", () => {
     expect(writes()).toHaveLength(1);
     expect(before(row)).toEqual({
       source: "getBlocks",
-      data: summary,
+      data: blocksRead,
       pages: [
         { page: "Meeting", source: "getPage", data: page },
         { page: "2026-11-05", source: "getPage", data: page },
@@ -714,7 +751,7 @@ describe("delete snapshots", () => {
   it("a UUID the read lists as missing (hidden, in the Recycle bin or gone) refuses the delete, naming the entry", async () => {
     // getBlocks hides a block under a deleted or hidden ancestor, but the delete still finds it, so
     // a delete of what can't be read is refused, as a page's 404 is.
-    const message = (i: number, id: string) => `entry ${i}: ${id} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`;
+    const message = (i: number, id: string) => `entry ${i}: ${id} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`;
     const cases: [string, Record<string, unknown>, unknown, string][] = [
       ["delete_blocks", { body: { "block-ids": [B1, B3] } }, { blocks: [outline.blocks[0]], missing: [B3] }, message(1, B3)],
       ["delete_block", { "block-id": B1 }, { blocks: [], missing: [B1] }, message(0, B1)],
@@ -867,6 +904,149 @@ describe("refusals keep the pages their read found", () => {
   });
 });
 
+describe("Private content (LC-145, patch 0067)", () => {
+  // Reads leave Private content out, but writes and deletes still reach it, so a snapshot read that
+  // can't see all of what the write overwrites or removes refuses the call, naming the entry.
+  // semantic_private_reads_test (outlines-say-when-private-blocks-are-left-out) pins that the server
+  // sets PRIVATE_OMITTED on an outline with a Private block anywhere under its page or root block.
+  const privateDelete = (i: number, id: string) =>
+    `entry ${i}: ${id} has Private blocks under it, which reads leave out, so its snapshot can't be whole; nothing was deleted`;
+
+  it("a delete whose outline left Private blocks out is refused naming the entry, dry run too, nothing sent", async () => {
+    const flagged = (block: (typeof outline.blocks)[number]) => ({ ...block, [PRIVATE_OMITTED]: true });
+    const cases: [string, Record<string, unknown>, unknown, string][] = [
+      ["delete_block", { "block-id": B1 }, { blocks: [flagged(outline.blocks[0])], missing: [] }, privateDelete(0, B1)],
+      // The second block carries the flag: it is the one named.
+      ["delete_blocks", PRE_READS.delete_blocks.args, { blocks: [outline.blocks[0], flagged(outline.blocks[1])], missing: [] }, privateDelete(1, B2)],
+      ["delete_blocks", { body: { "block-ids": [B1, B2], "dry-run": true } }, { blocks: [outline.blocks[0], flagged(outline.blocks[1])], missing: [] }, privateDelete(1, B2)],
+      ["delete_page", { "page-id": J5 }, { ...pageOutline, [PRIVATE_OMITTED]: true }, privateDelete(0, J5)],
+      ["delete_page", { "page-id": J5, "dry-run": true }, { ...pageOutline, [PRIVATE_OMITTED]: true }, privateDelete(0, J5)],
+    ];
+    for (const [name, args, response, error] of cases) {
+      syncCalls = [];
+      serve(() => Response.json(response));
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+    // The same outlines without the flag go ahead (the control).
+    for (const [name, args, response] of [
+      ["delete_block", { "block-id": B1 }, { blocks: [outline.blocks[0]], missing: [] }],
+      ["delete_page", { "page-id": J5 }, pageOutline],
+    ] as const) {
+      syncCalls = [];
+      serve(() => Response.json(response));
+      const { result } = await audited(name, args);
+      expect(result.isError, `${name}: ${result.text}`).toBe(false);
+      expect(writes(), name).toHaveLength(1);
+    }
+  });
+
+  it("a block a delete names that reads as missing is refused as maybe Private", async () => {
+    syncCalls = [];
+    serve(() => Response.json({ blocks: [], missing: [B1] }));
+    const { result } = await audited("delete_block", { "block-id": B1 });
+    expect(result.text).toBe(`entry 0: ${B1} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`);
+  });
+
+  it("an overwrite of a block the read lists as missing is refused naming the entry, for every getBlocks write", async () => {
+    // Each write that reads getBlocks' summaries before it overwrites: the last id it names reads as
+    // missing (Private, say), so nothing it would overwrite could be kept.
+    const unread = (i: number, id: string) =>
+      `entry ${i}: ${id} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+    const cases: [string, Record<string, unknown>, unknown, string][] = [
+      ["update_block", PRE_READS.update_block.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["batch_update_blocks", PRE_READS.batch_update_blocks.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      ["set_block_property", PRE_READS.set_block_property.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["delete_block_property", PRE_READS.delete_block_property.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["batch_set_block_property", PRE_READS.batch_set_block_property.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      ["batch_delete_block_property", PRE_READS.batch_delete_block_property.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1)],
+      ["move_blocks", PRE_READS.move_blocks.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      // batch_move_blocks names the move and the id's place in it.
+      ["batch_move_blocks", PRE_READS.batch_move_blocks.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1).replace("entry 1", "moves[1].block-ids[0]")],
+      // The entry that sets properties on B1 is the call's third.
+      ["batch_insert_block_trees", PRE_READS.batch_insert_block_trees.args, { blocks: [], missing: [B1] }, unread(2, B1)],
+      // With a page named by title that sets properties too, the blocks read is checked the same way.
+      [
+        "batch_insert_block_trees",
+        { body: { entries: [{ page: "Meeting", properties: { Venue: "Hall" } }, { "target-id": B2, properties: { Venue: "Library" } }] } },
+        { blocks: [], missing: [B2] },
+        unread(1, B2),
+      ],
+    ];
+    for (const [name, args, response, error] of cases) {
+      syncCalls = [];
+      serve((path, url) => (path === "/blocks" ? Response.json(response) : fixtures(path, url)));
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+  });
+
+  it("batch_move_blocks names the refused block by its move and its place in that move's block-ids", async () => {
+    // block-ids flatten across moves for the read; the refusal names moves[i].block-ids[j], not the
+    // flattened position, so the entry it names is one the call has.
+    const unread = (at: string, id: string) =>
+      `${at}: ${id} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+    const move = (ids: string[]) => ({ "block-ids": ids, "target-id": J5, position: "last-child" });
+    const cases: [Record<string, unknown>[], string[], string][] = [
+      [[move([B1, B2]), move([B3])], [B3], unread("moves[1].block-ids[0]", B3)],
+      [[move([B1]), move([B2, B3])], [B3], unread("moves[1].block-ids[1]", B3)],
+      [[move([B1, B2]), move([B3])], [B2], unread("moves[0].block-ids[1]", B2)],
+      // A block named twice is read once, under its first place.
+      [[move([B1]), move([B2]), move([B2])], [B2], unread("moves[1].block-ids[0]", B2)],
+    ];
+    for (const [moves, missing, error] of cases) {
+      syncCalls = [];
+      serve((path, url) =>
+        path === "/blocks"
+          ? Response.json({
+              blocks: (url.searchParams.get("ids") ?? "").split(",").filter((id) => !missing.includes(id)).map((uuid) => ({ uuid, title: "x" })),
+              missing,
+            })
+          : fixtures(path, url),
+      );
+      const { result } = await audited("batch_move_blocks", { body: { moves } });
+      expect(result, error).toEqual({ isError: true, text: error });
+      expect(writes(), error).toEqual([]);
+    }
+  });
+
+  it("PRIVATE_OMITTED is the key patch 0067's outline reads document, so the delete refusal reads what the server sends", () => {
+    // semantic_private_reads_test pins that the server sets :private-omitted; the vendored route
+    // descriptions come from the same patch, so a rename on either side fails here.
+    expect(PRIVATE_OMITTED).toBe("private-omitted");
+    const described = (id: string) =>
+      Object.values((openapi as any).paths as Record<string, Record<string, any>>)
+        .flatMap((ops) => Object.values(ops))
+        .find((op) => op?.operationId === id)?.description as string | undefined;
+    for (const id of ["getPageOutline", "getBlocks"]) expect(described(id), id).toContain(`${PRIVATE_OMITTED}: true`);
+  });
+
+  it("an overwrite of a page its getPage read answers 404 for is refused; other failures still go ahead", async () => {
+    for (const name of ["update_page", "promote_page_to_tag"] as const) {
+      syncCalls = [];
+      serve(() => Response.json({ error: "not found" }, { status: 404 }));
+      const { result, row } = await audited(name, PRE_READS[name].args);
+      const error = `entry 0: ${J5} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+    // A page named by title for batch_insert_block_trees may not exist yet (the insert creates it),
+    // and tags and properties aren't Private-filtered, so their 404s are kept as the snapshot's error.
+    for (const name of ["update_tag", "update_property"] as const) {
+      syncCalls = [];
+      serve(() => Response.json({ error: "not found" }, { status: 404 }));
+      const { result, row } = await audited(name, PRE_READS[name].args);
+      expect(result.isError, name).toBe(false);
+      expect(before(row), name).toMatchObject({ error: "sync server error (HTTP 404): not found" });
+    }
+  });
+});
+
 describe("set_page_favorite (patch 0038)", () => {
   it("add and remove each read the whole favourites list first, with one GET of /favorites, and store it", async () => {
     for (const favorite of [true, false]) {
@@ -940,7 +1120,7 @@ describe("reorder_favorites (patch 0038)", () => {
 describe("dry runs of deletes", () => {
   it("a delete dry run is refused as the real call would be, and keeps no snapshot", async () => {
     const truncated = `entry 1: ${B2} has more descendants than the 2,000-block snapshot budget; delete it in parts`;
-    const missing = `entry 1: ${B3} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`;
+    const missing = `entry 1: ${B3} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`;
     const cases: [string, Record<string, unknown>, () => Response, RegExp | string][] = [
       ["delete_blocks", { body: { "block-ids": [B1, B2], "dry-run": true } }, () => Response.json(outlineTruncated), truncated],
       ["delete_blocks", { body: { "block-ids": [B1, B3], "dry-run": true } }, () => Response.json({ blocks: [outline.blocks[0]], missing: [B3] }), missing],
@@ -1016,7 +1196,7 @@ describe("delete_blank_blocks (patch 0056)", () => {
     serve(() => Response.json({ blocks: [summary.blocks[0]], missing: [B3] }));
     const { result, row } = await audited("delete_blank_blocks", apply([B1, B3]));
     expect(result.isError).toBe(true);
-    expect(result.text).toBe(`entry 1: ${B3} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`);
+    expect(result.text).toBe(`entry 1: ${B3} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`);
     expect(row).toMatchObject({ status: "refused", before: null });
     expect(writes()).toEqual([]);
   });
@@ -1066,13 +1246,117 @@ describe("refresh_refs snapshot size", () => {
 });
 
 describe("contract", () => {
+  it("Private: the instructions, connector_help and skill say what is refused and what still reaches Private content", async () => {
+    // r2-correctness-3: a promise that every write changing Private content is refused overclaims;
+    // inserts and moves into Private content, tag and property writes, favourites and refresh_refs still
+    // reach it (the next test derives the full list from SNAPSHOT_PLAN).
+    const help = (await call("connector_help", {})).text;
+    const skill = Object.values(SKILL_FILES).join("\n");
+    for (const [where, text] of [
+      ["instructions", SERVER_INSTRUCTIONS],
+      ["connector_help", help],
+      ["skill", skill],
+    ] as const) {
+      expect(text, where).not.toMatch(/writes and deletes that would change Private content are refused/i);
+      expect(text, where).toMatch(
+        where === "instructions"
+          ? /inserts, moves, tag, property and favourite writes and refresh_refs still reach it/
+          : /These writes still reach Private content, and their responses can name it: inserts into it \(/,
+      );
+      expect(text, where).toMatch(/tagging something Private can't be undone through the connector/i);
+    }
+    expect(help).toContain("A batch_insert_block_trees entry with properties on a Private page or block, by title, date or UUID, is refused by the server, naming the entry");
+    expect(help).toContain("is past the 100 blocks a write's snapshot can read");
+    expect(help).toContain("batch_move_blocks names moves[i].block-ids[j]");
+    // The tools that can add a Private tag say it can't be undone here.
+    const e = testEnv();
+    const request = new Request("https://mcp.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const ctx = createExecutionContext();
+    const res = await mcpHandler(e, ctx)(request, e, ctx);
+    await waitOnExecutionContext(ctx);
+    const text = await res.text();
+    const json = text.includes("data: ") ? JSON.parse(text.split("\n").find((l) => l.startsWith("data: "))!.slice(6)) : JSON.parse(text);
+    const described = new Map<string, string>(json.result.tools.map((t: { name: string; description: string }) => [t.name, t.description]));
+    for (const name of ["set_block_property", "batch_set_block_property", "batch_insert_block_trees"]) {
+      expect(described.get(name), name).toMatch(/Tagging something Private can't be undone through the connector/);
+    }
+  });
+
+  it("Private: every write that runs no Private pre-read is named where the instructions, connector_help and skill list what still reaches Private content", async () => {
+    // r2-correctness-3: refresh_refs with apply rewrote a Private block's title and echoed its text,
+    // but the documented exceptions named only inserts, moves and tag or property deletes. The list is
+    // derived from SNAPSHOT_PLAN, so a write that can't be refused for Private content must be named.
+    // Patch 0067's reads that leave Private content out, so a write whose snapshot reads with one of them
+    // is refused when its target reads as not found. Every other source runs no Private check.
+    const privateFiltering = new Set(["getBlocks", "getPage", "getPageOutline"]);
+    const unchecked = Object.entries(SNAPSHOT_PLAN)
+      .filter(([, plan]) => !privateFiltering.has(plan.source))
+      .map(([name]) => name);
+    // batch_insert_block_trees reads only the entries that set properties; a plain entry reads nothing.
+    const plain = SNAPSHOT_PLAN.batch_insert_block_trees as Extract<(typeof SNAPSHOT_PLAN)[string], { read: unknown }>;
+    const plainArgs = { body: { entries: [{ "target-id": "00000000-0000-4000-8000-000000000001", blocks: [{ title: "x" }] }] } };
+    expect(plain.read(plainArgs)).toBeNull();
+    expect(plain.pages!(plainArgs)).toEqual([]);
+    unchecked.push("batch_insert_block_trees");
+    // Tools that make only a new entity and refuse a title already in use: they change no existing content.
+    const allowed: Record<string, string> = {
+      create_page: "creates a new page; a title already in use is refused (409), so no existing page changes",
+      create_tag: "creates a new tag; a title in use is refused (409) and extends or properties only refer to existing tags and properties",
+      create_property: "creates a new property; a title in use is refused and classes only refer to existing tags",
+    };
+    for (const name of Object.keys(allowed)) expect(unchecked, name).toContain(name);
+    const reaching = unchecked.filter((name) => !Object.hasOwn(allowed, name));
+    expect(reaching).toContain("refresh_refs");
+
+    // SERVER_INSTRUCTIONS stays under 1,500 characters (test/tools.test.ts), so it names each write's kind
+    // and points to connector_help. A write with no kind here fails, so a new one must be placed.
+    const kind: Record<string, string> = {
+      insert_block_tree: "inserts",
+      insert_block_children: "inserts",
+      batch_insert_block_trees: "inserts",
+      capture_to_today: "inserts",
+      create_task: "inserts",
+      save_document: "inserts",
+      save_file_from_url: "inserts",
+      update_tag: "tag",
+      delete_tag: "tag",
+      update_property: "property",
+      delete_property: "property",
+      set_page_favorite: "favourite",
+      reorder_favorites: "favourite",
+      refresh_refs: "refresh_refs",
+    };
+    expect(reaching.filter((name) => !Object.hasOwn(kind, name)), "writes with no kind in SERVER_INSTRUCTIONS").toEqual([]);
+    const summary = SERVER_INSTRUCTIONS.match(/content a read can't see are refused; ([^.]*) still reach it and can name it \(connector_help lists them\)/)?.[1] ?? "";
+    const unnamed = reaching.filter((name) => !new RegExp(`\\b${kind[name]}\\b`).test(summary));
+    expect(unnamed, "instructions don't name the kind of these writes that reach Private content").toEqual([]);
+
+    const help = (await call("connector_help", {})).text;
+    const skill = SKILL_FILES["skill://logseq/logseq-connector/SKILL.md"];
+    const lead = /These writes still reach Private content, and their responses can name it: ([^.]*)\./;
+    for (const [where, text] of [
+      ["connector_help", help],
+      ["skill", skill],
+    ] as const) {
+      const listed = text.match(lead)?.[1] ?? "";
+      const missing = reaching.filter((name) => !new RegExp(`\\b${name}\\b`).test(listed));
+      expect(missing, `${where} doesn't name these among the writes that reach Private content`).toEqual([]);
+    }
+  });
+
   it("connector_help says what the log keeps and that a delete too large to snapshot is refused", async () => {
     const help = (await call("connector_help", {})).text;
     expect(help).toContain("Before an update, move, property change or delete, what it overwrote is kept in the log");
     expect(help).toContain(
       "A block or page delete whose subtree is over 2,000 blocks or 100 KB is refused, naming the entry (entry 1: <uuid> has more descendants than the 2,000-block snapshot budget; delete it in parts); delete it in parts",
     );
-    expect(help).toContain("or that it can't read (hidden, in the Recycle bin or not found)");
+    expect(help).toContain("or that it can't read (Private, hidden, in the Recycle bin or not found)");
+    expect(help).toContain("a block or page delete is refused when Private blocks sit under it");
+    expect(help).toContain("so what the write would overwrite can't be kept; nothing was changed");
     expect(help).toContain("A tag or property delete keeps only the definition, not the values or tags it removes from each node");
     expect(help).toContain("A call refused for its input's shape (Input validation error) never reaches the graph and is not logged");
     expect(help).toContain("audit snapshot failed: …; nothing was deleted");
