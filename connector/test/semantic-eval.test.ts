@@ -2,12 +2,17 @@
 // graph is indexed by the real indexer; keyword-only is searchGraph's behaviour (the whole query as a
 // substring of a title); hybrid is the semantic_search tool. The embedder is a deterministic fake, so
 // this checks the pipeline and the fusion, not the quality of the real model.
+// The index holds one vector per section (design 2026-12-03 section 3.1), not per block: a hit is a block of a
+// near section, ranked by its own similarity to the question (the picked section member), and the fake embedder
+// being lexical means this checks that mapping and the ranking, not whether real embeddings of sections are better.
 // The fixture's floor is the least hybrid recall@5 and MRR accepted; a ranking change raises it to its
 // new numbers and never lowers it silently. A question's top is the rank its first expected block must reach.
 // The old questions' numbers must equal the recorded baseline exactly: proof the default order is untouched.
 // The memory questions (design 2026-11-08 section 3.7) are stale-against-current pairs, run in both modes:
 // in relevance mode (without their rank options) they must equal their own baseline, recorded before any
 // ranking code; sent with their rank options they must meet their floor, and each must reach its top.
+// The section questions (design 2026-12-03 section 3.7) are answered only by a child of a short label parent
+// ("Meetings", "Minutes") or by one short leaf of a flat page; they must equal their own baseline and each reach its top.
 // Run: npx vitest run test/semantic-eval.test.ts --silent=false --disableConsoleIntercept   (prints the table)
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -70,6 +75,9 @@ const floor = fixture.floor as Measures;
 const memoryQuestions = fixture.memory.questions as Question[];
 const memoryBaseline = fixture.memory.baseline as Measures;
 const memoryFloor = fixture.memory.floor as Measures;
+const sectionQuestions = fixture.sections.questions as Question[];
+const sectionBaseline = fixture.sections.baseline as Measures;
+const sectionFloor = fixture.sections.floor as Measures;
 
 const graph = new FakeGraph(GRAPH_ID, TOKEN);
 const embedder = new FakeEmbedder();
@@ -161,7 +169,7 @@ describe("semantic search evaluation", () => {
     }
     const deps = { env: evalEnv(), graphs: new GraphStore(env.DB, env.GRAPH_TOKEN_KEY), store: new SemanticStore(env.DB) };
     for (let i = 0; i < 5; i++) {
-      await runIndexer({ ...deps, bindings: { embedder, index, maxVectors: 1000 } });
+      await runIndexer({ ...deps, bindings: { embedder, index, maxVectors: 1000, dailySectionBlocks: 4_000 } });
       await env.DB.exec("UPDATE semantic_state SET lease_until = 0");
     }
     expect((await deps.store.state(GRAPH_ID))?.status).toBe("ready");
@@ -224,6 +232,8 @@ describe("semantic search evaluation", () => {
   let memorySummary: Measures;
   let memoryRelevanceRows: Row[] = [];
   let memoryRelevanceSummary: Measures;
+  let sectionRows: Row[] = [];
+  let sectionSummary: Measures;
 
   beforeAll(async () => {
     rows = await measure(questions);
@@ -232,11 +242,14 @@ describe("semantic search evaluation", () => {
     memoryRelevanceSummary = summarise(memoryRelevanceRows);
     memoryRows = await measure(memoryQuestions, true);
     memorySummary = summarise(memoryRows);
+    sectionRows = await measure(sectionQuestions);
+    sectionSummary = summarise(sectionRows);
     console.info(
       [
         table("semantic eval", rows, summary),
         table("semantic eval, memory questions (relevance mode)", memoryRelevanceRows, memoryRelevanceSummary),
         table("semantic eval, memory questions (memory mode)", memoryRows, memorySummary),
+        table("semantic eval, section questions", sectionRows, sectionSummary),
       ].join("\n"),
     );
   });
@@ -267,9 +280,22 @@ describe("semantic search evaluation", () => {
     expect(missed.map((r) => `${r.q} rank ${r.rank ?? "none"}, top ${r.top}, rank 1 "${r.hits[0]?.text}"`)).toEqual([]);
   });
 
+  it("the section questions' numbers equal their recorded baseline and meet their floor", () => {
+    expect(twoDp(sectionSummary)).toEqual(twoDp(sectionBaseline));
+    expect(sectionSummary.hybrid.recall).toBeGreaterThanOrEqual(sectionFloor.hybrid.recall);
+    expect(sectionSummary.hybrid.mrr).toBeGreaterThanOrEqual(sectionFloor.hybrid.mrr);
+  });
+
+  // A label parent's section holds the label once and its children; the hit must be the child that answers,
+  // not the label. A flat page packs into one page-level section; the hit must be the one leaf that answers.
+  it("each section question's first expected block reaches its top rank", () => {
+    const missed = sectionRows.filter((r) => r.rank === null || r.rank > r.top);
+    expect(missed.map((r) => `${r.q} rank ${r.rank ?? "none"}, top ${r.top}, rank 1 "${r.hits[0]?.text}"`)).toEqual([]);
+  });
+
   it("hybrid beats keyword-only on recall@5 and MRR, and never surfaces a private block by meaning", () => {
     const privateUuids = new Set(fixture.private.map((key) => keyToUuid.get(key)));
-    for (const r of [...rows, ...memoryRelevanceRows, ...memoryRows]) {
+    for (const r of [...rows, ...memoryRelevanceRows, ...memoryRows, ...sectionRows]) {
       for (const hit of r.hits) {
         if (hit["found-by"].includes("semantic")) expect(privateUuids.has(hit.uuid), r.q).toBe(false);
       }
@@ -277,7 +303,7 @@ describe("semantic search evaluation", () => {
     expect(summary.hybrid.recall).toBeGreaterThan(summary.keyword.recall);
     expect(summary.hybrid.mrr).toBeGreaterThan(summary.keyword.mrr);
     // Hybrid keeps what keyword search already finds.
-    for (const r of rows) expect(r.hybrid.recall, r.q).toBeGreaterThanOrEqual(r.keyword.recall);
+    for (const r of [...rows, ...sectionRows]) expect(r.hybrid.recall, r.q).toBeGreaterThanOrEqual(r.keyword.recall);
   });
 
   it("each question's first expected block reaches its top rank", () => {
@@ -295,7 +321,7 @@ describe("semantic search evaluation", () => {
   // The short-block rule (design 2026-11-07 section 3.2). Before it, "Dashboards" was rank 1 for
   // "stock level reporting dashboard".
   it("no block of 2 words or fewer is rank 1 for a question of 3 or more content words", () => {
-    const ranked = [...rows, ...memoryRelevanceRows, ...memoryRows].filter((r) => contentWords(r.q).length >= RANKED_QUERY_WORDS);
+    const ranked = [...rows, ...memoryRelevanceRows, ...memoryRows, ...sectionRows].filter((r) => contentWords(r.q).length >= RANKED_QUERY_WORDS);
     expect(ranked.length).toBeGreaterThan(0);
     for (const r of ranked) {
       const first = r.hits[0];

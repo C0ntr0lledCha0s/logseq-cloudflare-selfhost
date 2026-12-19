@@ -17,6 +17,10 @@ export default defineConfig(async () => {
     ],
     test: {
       include: ["test/**/*.test.ts"],
+      // Tests run real D1 in workerd. Each push starts two CI runs of the same commit (push and
+      // pull_request) on shared runners, and under that load a test that takes 2 s alone has taken
+      // over vitest's default 5 s, a different test each time.
+      testTimeout: 20_000,
       globalSetup: ["./vitest.global-setup.mjs"],
       setupFiles: ["./test/apply-migrations.ts"],
     },

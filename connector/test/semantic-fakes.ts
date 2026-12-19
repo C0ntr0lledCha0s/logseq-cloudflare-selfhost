@@ -4,6 +4,7 @@
 // view=signals as patches/0035 answers it.
 import { DIMENSIONS, type Embedder, type VectorIndex } from "../src/semantic/config";
 import { STOPWORDS } from "../src/semantic/ranking";
+import { type SectionRow, buildSections } from "../src/semantic/sections";
 
 /** Words that mean the same thing to the fake model, mapped to one stem. */
 const SYNONYMS: Record<string, string> = {
@@ -68,7 +69,7 @@ export class FakeEmbedder implements Embedder {
 
 /**
  * A FakeEmbedder that answers mapped texts with crafted vectors, for tests that need exact cosines.
- * The indexer embeds a block's document (`Page > text`), so map keys are documents and query strings;
+ * The indexer embeds section texts (`sectionTexts`), so map keys are section texts and query strings;
  * any other text falls back to fakeEmbed.
  */
 export class CraftedEmbedder extends FakeEmbedder {
@@ -162,6 +163,8 @@ interface FakePage {
   title: string;
   tags: string[];
   signals?: FakeSignals;
+  /** In the Recycle bin (`:logseq.property/deleted-at` on the page): none of its blocks is a feed block. */
+  recycled?: boolean;
 }
 
 interface FakeBlock {
@@ -171,6 +174,13 @@ interface FakeBlock {
   text: string;
   tags: string[];
   signals?: FakeSignals;
+  /** `:logseq.property/hide?` or `deleted-at` on the block: it and its subtree are not feed blocks. */
+  hidden?: boolean;
+}
+
+/** A page's section texts as the indexer renders them, for `CraftedEmbedder` keys and embedder assertions. */
+export function sectionTexts(pageTitle: string, rows: SectionRow[]): string[] {
+  return buildSections(pageTitle, rows).map((c) => c.text);
 }
 
 let uuidCounter = 0;
@@ -266,6 +276,38 @@ export class FakeGraph {
     if (!opts.silently) this.record(gone);
   }
 
+  /**
+   * Hides a block (`hide?`), as the app's hide or a parent's hide does: the feed's `hidden?` covers the
+   * block and every descendant, so they come back under `removed`.
+   */
+  hide(uuid: string): void {
+    const block = this.blocks.get(uuid);
+    if (!block) throw new Error(`no block ${uuid}`);
+    block.hidden = true;
+    this.record(this.subtree(uuid));
+  }
+
+  /** Moves a block or page to the Recycle bin (`deleted-at`): a page takes all its blocks with it. */
+  recycle(uuid: string): void {
+    const page = this.pages.get(uuid);
+    if (page) {
+      page.recycled = true;
+      this.record([uuid, ...[...this.blocks.values()].filter((b) => b.pageId === uuid).map((b) => b.uuid)]);
+      return;
+    }
+    this.hide(uuid);
+  }
+
+  /** Moves a block and its subtree to another page (and parent), re-listing the subtree as the feed does. */
+  move(uuid: string, to: { pageId: string; parent?: string }): void {
+    const block = this.blocks.get(uuid);
+    if (!block) throw new Error(`no block ${uuid}`);
+    const moved = this.subtree(uuid);
+    block.parentId = to.parent ?? null;
+    for (const id of moved) this.blocks.get(id)!.pageId = to.pageId;
+    this.record(moved);
+  }
+
   /** As a snapshot re-upload: a new epoch and a restarted t, with the change list gone. */
   reset(): void {
     this.epoch = `epoch-${Number(this.epoch.split("-")[1]) + 1}`;
@@ -300,7 +342,9 @@ export class FakeGraph {
 
   private content(uuid: string): FakeBlock | undefined {
     const block = this.blocks.get(uuid);
-    return block && block.text.trim() !== "" ? block : undefined;
+    if (!block || block.text.trim() === "" || this.pages.get(block.pageId)?.recycled) return undefined;
+    if (block.hidden || this.ancestors(block).some((b) => b.hidden)) return undefined;
+    return block;
   }
 
   feed(url: URL): Response {
