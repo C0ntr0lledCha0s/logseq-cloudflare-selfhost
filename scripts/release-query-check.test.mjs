@@ -21,7 +21,9 @@ const skip = !existsSync(bundle)
     ? ".upstream/deps/db-sync/worker/dist/worker-test.js missing: run pnpm test in .upstream/deps/db-sync after scripts/build.sh"
     : false;
 
-const leftovers = () => readdirSync(tmpdir()).filter((n) => n.startsWith("release-query-check-"));
+// The temporary copies the script left in `dir`. Each run gets its own TMPDIR, so another check
+// running at the same time (another worktree's gate) can't add or remove what this one sees.
+const leftovers = (dir) => readdirSync(dir).filter((n) => n.startsWith("release-query-check-"));
 
 test("points the bundle's Cloudflare, Sentry, mldoc and emoji-data imports at local modules and leaves path alone", async () => {
   const { rewriteImports } = await import(script);
@@ -789,47 +791,55 @@ test("exits 2 naming the missing bundle", () => {
 });
 
 test("the release bundle returns the values data patterns bind, in datalog_query and run_named_query, answers a decision 180 levels down, at scale answers every named query and stops every F1 shape in time without logging a scan-cap refusal, makes, reads back and refuses Query blocks, and answers the health, change-feed and schema reads", { skip, timeout: 600_000 }, () => {
-  const before = leftovers();
-  const r = spawnSync(process.execPath, [script, upstream], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  for (const name of [
-    "a value bound by a data pattern comes back (title)",
-    "a uuid bound by a data pattern comes back",
-    "a function takes the bound value (clojure.string/includes?)",
-    "a join through a datom value matches (tag by title)",
-    "run_named_query pages-missing-property returns the tag page",
-    "run_named_query meetings-without-decision leaves out a meeting with a decision 10 levels down",
-    "run_named_query meetings-without-decision leaves out a meeting with a decision 180 levels down, quickly",
-    "seed about 20,000 blocks through SyncDO.fetch",
-    "at scale: run_named_query projects-untouched answers its exact rows within 300 ms",
-    "at scale: run_named_query meetings-without-decision answers its exact rows within 300 ms",
-    "at scale: run_named_query open-tasks-by-client answers its exact rows within 300 ms",
-    "at scale: run_named_query pages-missing-property answers its exact rows within 300 ms",
-    "at scale: open-tasks-by-client with params.client by title answers that client's rows of the full run and echoes it",
-    "at scale: open-tasks-by-client with params.client by UUID answers that client's rows of the full run and echoes it",
-    "at scale: open-tasks-by-client refuses a client title a tag and a block share, naming each",
-    "at scale: open-tasks-by-client with params.client names the client in each bound's 422",
-    "at scale: F1 175 identity clauses over 100 blocks answers the width-cap 422 within 100 ms",
-    "at scale: F1 99 identity clauses over 200 blocks answers the width-cap 422 within 100 ms",
-    "at scale: F1 20 bound includes? over 500 blocks answers the width-cap 422 within 100 ms",
-    "at scale: a datalog_query scan-cap 422 logs nothing to the console",
-    "seed deleteBlankBlocks' caps: 5 pages of 2000 blocks through SyncDO.fetch",
-    "at the caps: a deleteBlankBlocks dry run over 10000 blocks lists 100 of 5000 within 500 ms",
-    "at the caps: a deleteBlankBlocks apply of 100 listed ids over 10000 blocks deletes them within 15000 ms",
-    "at 100,000 entities: getSyncStatus counts 1700 pages and 83300 blocks, leaving out Private and recycled ones, within 750 ms",
-    "Query blocks: the Book fence and a query field insert through the release bundle, logging nothing",
-    "Query blocks: both read back with the Query tag, the query text, :code, clojure and the marker",
-    "Query blocks: a :rules query and a rule call are refused naming the node, store nothing and log nothing",
-    "graph insights: seed a tag with an expected property, two tagged blocks and a broken ref through SyncDO.fetch",
-    "graph insights: checks=broken-refs,missing-tag-properties with tag-properties answers the broken ref and the bare book",
-    "graph insights: the default health call runs the four cheap checks",
-    "graph insights: missing-tag-properties named alone checks the stored HEALTH_TAG_PROPERTIES pairs",
-    "graph insights: list_changes_since from an ISO local time lists the page's three new blocks",
-    "graph insights: get_graph_schema lists the tag with its property and objects, and the property with its value",
-  ]) {
-    assert.match(r.stdout, new RegExp(`^ok +${name.replace(/[()?/]/g, "\\$&")}$`, "m"));
+  const tmp = mkdtempSync(join(tmpdir(), "rqc-tmp-"));
+  try {
+    const r = spawnSync(process.execPath, [script, upstream], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, TMPDIR: tmp },
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    for (const name of [
+      "a value bound by a data pattern comes back (title)",
+      "a uuid bound by a data pattern comes back",
+      "a function takes the bound value (clojure.string/includes?)",
+      "a join through a datom value matches (tag by title)",
+      "run_named_query pages-missing-property returns the tag page",
+      "run_named_query meetings-without-decision leaves out a meeting with a decision 10 levels down",
+      "run_named_query meetings-without-decision leaves out a meeting with a decision 180 levels down, quickly",
+      "seed about 20,000 blocks through SyncDO.fetch",
+      "at scale: run_named_query projects-untouched answers its exact rows within 300 ms",
+      "at scale: run_named_query meetings-without-decision answers its exact rows within 300 ms",
+      "at scale: run_named_query open-tasks-by-client answers its exact rows within 300 ms",
+      "at scale: run_named_query pages-missing-property answers its exact rows within 300 ms",
+      "at scale: open-tasks-by-client with params.client by title answers that client's rows of the full run and echoes it",
+      "at scale: open-tasks-by-client with params.client by UUID answers that client's rows of the full run and echoes it",
+      "at scale: open-tasks-by-client refuses a client title a tag and a block share, naming each",
+      "at scale: open-tasks-by-client with params.client names the client in each bound's 422",
+      "at scale: F1 175 identity clauses over 100 blocks answers the width-cap 422 within 100 ms",
+      "at scale: F1 99 identity clauses over 200 blocks answers the width-cap 422 within 100 ms",
+      "at scale: F1 20 bound includes? over 500 blocks answers the width-cap 422 within 100 ms",
+      "at scale: a datalog_query scan-cap 422 logs nothing to the console",
+      "seed deleteBlankBlocks' caps: 5 pages of 2000 blocks through SyncDO.fetch",
+      "at the caps: a deleteBlankBlocks dry run over 10000 blocks lists 100 of 5000 within 500 ms",
+      "at the caps: a deleteBlankBlocks apply of 100 listed ids over 10000 blocks deletes them within 15000 ms",
+      "at 100,000 entities: getSyncStatus counts 1700 pages and 83300 blocks, leaving out Private and recycled ones, within 750 ms",
+      "Query blocks: the Book fence and a query field insert through the release bundle, logging nothing",
+      "Query blocks: both read back with the Query tag, the query text, :code, clojure and the marker",
+      "Query blocks: a :rules query and a rule call are refused naming the node, store nothing and log nothing",
+      "graph insights: seed a tag with an expected property, two tagged blocks and a broken ref through SyncDO.fetch",
+      "graph insights: checks=broken-refs,missing-tag-properties with tag-properties answers the broken ref and the bare book",
+      "graph insights: the default health call runs the four cheap checks",
+      "graph insights: missing-tag-properties named alone checks the stored HEALTH_TAG_PROPERTIES pairs",
+      "graph insights: list_changes_since from an ISO local time lists the page's three new blocks",
+      "graph insights: get_graph_schema lists the tag with its property and objects, and the property with its value",
+    ]) {
+      assert.match(r.stdout, new RegExp(`^ok +${name.replace(/[()?/]/g, "\\$&")}$`, "m"));
+    }
+    assert.deepEqual(leftovers(tmp), [], "the temporary copy is removed");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
-  assert.deepEqual(leftovers(), before, "the temporary copy is removed");
 });
 
 // The defect this guards against: advanced compilation without Datascript's externs renamed the

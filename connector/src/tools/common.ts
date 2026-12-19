@@ -195,3 +195,8 @@ export async function resolveGraph(access: GraphAccess, alias: string, write: bo
   }
   return graph;
 }
+
+/** 31204 as "31,204", without an Intl formatter: for numbers in tool text built from their constants. */
+export function thousands(n: number): string {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}

@@ -5,4 +5,6 @@ interface Env {
   AI?: Ai;
   VECTORIZE?: Vectorize;
   SEMANTIC_MAX_VECTORS?: string;
+  /** Optional even with semantic search on: connector.semanticSearch.dailySectionBlocks, 0 to pause section writes. */
+  SEMANTIC_DAILY_SECTION_BLOCKS?: string;
 }
