@@ -79,23 +79,70 @@ export function wordCount(text: string): number {
 }
 
 /**
- * The semantic list re-ordered for a query of `RANKED_QUERY_WORDS` or more content words: a block
- * whose stored text has `SHORT_BLOCK_WORDS` words or fewer is ordered by its similarity times
- * `SHORT_BLOCK_WEIGHT`. The sort is stable, so ties keep vector order, and each entry is returned
- * unchanged (its similarity stays raw). `textOf` gives the block's stored text, not its document.
+ * The semantic list re-ordered for a query of `RANKED_QUERY_WORDS` or more content words: a hit whose
+ * word count is `SHORT_BLOCK_WORDS` or fewer is ordered by its similarity times `SHORT_BLOCK_WEIGHT`.
+ * The sort is stable, so ties keep vector order, and each entry is returned unchanged (its similarity
+ * stays raw). `wordsOf` gives the count to weigh: for a section member, its section's words (spec
+ * 2026-12-03 section 3.5), so only a section that is one short block is demoted; for a retired block
+ * vector, its own stored text's `wordCount`; undefined is never demoted.
  */
 export function demoteShortBlocks<T extends { uuid: string; similarity: number }>(
   semantic: T[],
-  textOf: (uuid: string) => string | undefined,
+  wordsOf: (uuid: string) => number | undefined,
   query: string,
 ): T[] {
   if (contentWords(query).length < RANKED_QUERY_WORDS) return semantic;
   const weighted = semantic.map((hit) => {
-    const text = textOf(hit.uuid);
-    const short = text !== undefined && wordCount(text) <= SHORT_BLOCK_WORDS;
+    const words = wordsOf(hit.uuid);
+    const short = words !== undefined && words <= SHORT_BLOCK_WORDS;
     return { hit, order: short ? hit.similarity * SHORT_BLOCK_WEIGHT : hit.similarity };
   });
   return weighted.sort((a, b) => b.order - a.order).map((w) => w.hit);
+}
+
+/** How many of `words` (a query's content words) are among `text`'s content words. */
+function sharedWords(words: ReadonlySet<string>, text: string): number {
+  return contentWords(text).filter((w) => words.has(w)).length;
+}
+
+/** Cosine similarity of two vectors (0 when either is all zeros). */
+export function cosine(a: readonly number[], b: readonly number[]): number {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return na === 0 || nb === 0 ? 0 : dot / Math.sqrt(na * nb);
+}
+
+/**
+ * The one block a section hit stands for (spec 2026-12-03 section 3.5). With `tag` (lowercased, as
+ * stored tags are), only members carrying it can be picked, and a section with none gives undefined.
+ * Otherwise the member with the most of the query's content words in its text wins, then the most in
+ * its breadcrumb; ties go to the shallowest member, then the longest text, then the smallest uuid, so
+ * the pick doesn't depend on the order of `members`.
+ */
+export function pickMember<T extends { uuid: string; text: string; breadcrumb: string[]; tags: string[] }>(
+  query: string,
+  members: readonly T[],
+  tag: string | undefined,
+): T | undefined {
+  const words = new Set(contentWords(query));
+  const scored = members
+    .filter((m) => tag === undefined || m.tags.includes(tag))
+    .map((m) => ({ m, text: sharedWords(words, m.text), crumb: sharedWords(words, m.breadcrumb.join(" ")) }));
+  scored.sort(
+    (a, b) =>
+      b.text - a.text ||
+      b.crumb - a.crumb ||
+      a.m.breadcrumb.length - b.m.breadcrumb.length ||
+      b.m.text.length - a.m.text.length ||
+      (a.m.uuid < b.m.uuid ? -1 : a.m.uuid > b.m.uuid ? 1 : 0),
+  );
+  return scored[0]?.m;
 }
 
 /** One `searchGraph` result, as the keyword leg uses it. */

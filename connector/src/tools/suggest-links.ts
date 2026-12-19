@@ -8,7 +8,7 @@ import { RELATED_LIMIT, RELATED_TEXT_CHARS, RELATED_TOP_K, type SemanticBindings
 import { BindingError } from "../semantic/indexer";
 import { STOPWORDS, firstWord, wordSpans } from "../semantic/ranking";
 import type { SemanticStore } from "../semantic/store";
-import { ToolError, resolveGraph, runTool, textResult, withCallGraphs } from "./common";
+import { ToolError, thousands, resolveGraph, runTool, textResult, withCallGraphs } from "./common";
 import { type KbTitlesPage, age, loadTitles } from "./kb-index";
 import type { OnSuccess } from "./readable";
 import { type GraphAccess, graphFetch } from "./semantic";
@@ -692,10 +692,8 @@ function spanMatches(span: Span, uuid: string, title: string): boolean {
   return hit !== undefined && hit.span.start === 0 && hit.span.end === span.text.length;
 }
 
-/** 31204 as "31,204", without an Intl formatter. */
-export function thousands(n: number): string {
-  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
+/** Shared with semantic_search's text (`./common`), which cannot import this module without a cycle. */
+export { thousands };
 
 export const SUGGEST_LINKS_DESCRIPTION =
   `Suggest [[links]] to pages that already exist for draft markdown you are about to write (up to ${thousands(TEXT_LIMIT)} characters; call it once per part of a longer draft). Read-only: it never writes. ` +
@@ -725,6 +723,9 @@ function resolveRef(
   return found.uuid;
 }
 
+/** `related`'s schema description (spec 2026-12-03 section 4: it queries index sections). */
+export const RELATED_DESCRIPTION = `Also list at most ${RELATED_LIMIT} index pages close in meaning to the draft that it does not name, from the ${RELATED_TOP_K} index sections nearest one embedding of its first ${thousands(RELATED_TEXT_CHARS)} characters with links, code and the other masked text removed, each page with its best section's similarity. They are verified with the suggestions and never added to linked_text (default false).`;
+
 export interface RelatedPage {
   page: PageRef;
   similarity: number;
@@ -745,9 +746,11 @@ export function relatedText(text: string): string {
 
 /**
  * Up to `RELATED_LIMIT` index pages close in meaning to the draft (spec 3.6): one embedding, one
- * Vectorize query of `RELATED_TOP_K` and one `blocksFor` read by vector id. Hits are grouped by page,
- * best similarity first; a page not in the titles key (a journal, a page tagged private) or in `skip`
- * is left out.
+ * Vectorize query of `RELATED_TOP_K`, one `sectionsFor` read of the sections by primary key, and a
+ * `blocksFor` read only for the ids that are not sections (retired block vectors, during the rebuild
+ * after migration 0010; spec 2026-12-03 section 3.5). A stale id maps to no page. Hits are grouped by
+ * page, best similarity first; a page not in the titles key (a journal, a page tagged private) or in
+ * `skip` is left out.
  */
 async function relatedPages(
   semantic: { store: SemanticStore; bindings: SemanticBindings },
@@ -765,8 +768,12 @@ async function relatedPages(
     if (error instanceof BindingError) throw new ToolError(error.message, "binding-error");
     throw error;
   }
-  const blocks = await semantic.store.blocksFor(graphId, matches.map((m) => m.id), []);
-  const pageOf = new Map(blocks.map((b) => [b.vectorId, b.pageId]));
+  const pageOf = await semantic.store.sectionsFor(graphId, matches.map((m) => m.id));
+  const rest = matches.map((m) => m.id).filter((id) => !pageOf.has(id));
+  if (rest.length > 0) {
+    // A retired block id's page is its own row's; a section member's row is not read here (its section row answered, or it is stale).
+    for (const b of await semantic.store.blocksFor(graphId, rest, [])) if (b.retired) pageOf.set(b.vectorId, b.pageId);
+  }
   const titleOf = new Map(pages.map(([uuid, title]) => [uuid, title]));
   const related = new Map<string, RelatedPage>();
   for (const m of [...matches].sort((a, b) => b.similarity - a.similarity)) {
@@ -822,9 +829,7 @@ export function registerSuggestLinksTool(
         related: z
           .boolean()
           .optional()
-          .describe(
-            `Also list at most ${RELATED_LIMIT} index pages close in meaning to the draft that it does not name, from one embedding of its first ${thousands(RELATED_TEXT_CHARS)} characters with links, code and the other masked text removed. They are verified with the suggestions and never added to linked_text (default false).`,
-          ),
+          .describe(RELATED_DESCRIPTION),
       })
     : z.object(fields).passthrough();
   server.registerTool(

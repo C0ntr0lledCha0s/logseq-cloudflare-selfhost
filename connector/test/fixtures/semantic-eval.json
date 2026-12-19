@@ -1,5 +1,5 @@
 {
-  "description": "A small graph and questions phrased as a person asks them, with the blocks that answer each. A question's top is the rank its first expected block must reach (default 5). baseline is the ranking before the 2026-11-07 ranking changes; floor is the least hybrid recall@5 and MRR the eval accepts, raised by each ranking change. The five \"Notes for ... later\" pages are decoy titles that each hold one word of a question; adding them lowered the floor's MRR from 0.89 to 0.85 (the holiday question's decoy is also its nearest block by meaning), and the original pages alone still give 0.90. Used by test/semantic-eval.test.ts (offline, fake embedder) and as the question list for a live check (design §11). memory holds the stale-against-current cases of design 2026-11-08 section 3.7: near-duplicate pairs that only recency, references, a done status or a demoted tag can order. A block or page carries its ranking signals as getBlocks view=signals reports them (age-days counts back from each request, so ages never drift), and a memory question carries the options semantic_search is sent with in memory mode. Each memory question is run in both modes: memory.baseline is the relevance-mode numbers, recorded before any ranking code and asserted exactly; memory.floor is the least the eval accepts in memory mode (raised by Stage 4 of that plan from the relevance-mode 1.00/0.58 to 1.00/0.875, the exact mean of 1, 1, 1 and 1/2).",
+  "description": "A small graph and questions phrased as a person asks them, with the blocks that answer each. A question's top is the rank its first expected block must reach (default 5). baseline is the ranking before the 2026-11-07 ranking changes; floor is the least hybrid recall@5 and MRR the eval accepts, raised by each ranking change. The five \"Notes for ... later\" pages are decoy titles that each hold one word of a question; adding them lowered the floor's MRR from 0.89 to 0.85 (the holiday question's decoy is also its nearest block by meaning), and the original pages alone still give 0.90. Used by test/semantic-eval.test.ts (offline, fake embedder) and as the question list for a live check (design §11). memory holds the stale-against-current cases of design 2026-11-08 section 3.7: near-duplicate pairs that only recency, references, a done status or a demoted tag can order. A block or page carries its ranking signals as getBlocks view=signals reports them (age-days counts back from each request, so ages never drift), and a memory question carries the options semantic_search is sent with in memory mode. Each memory question is run in both modes: memory.baseline is the relevance-mode numbers, recorded before any ranking code and asserted exactly; memory.floor is the least the eval accepts in memory mode (raised by Stage 4 of that plan from the relevance-mode 1.00/0.58 to 1.00/0.875, the exact mean of 1, 1, 1 and 1/2). sections holds the cases of design 2026-12-03 section 3.7, run in relevance mode against section embeddings: two label parents (\"Meetings\" on Book club, \"Minutes\" on Strata committee) whose answer is only in a child, and one flat page of short leaves (Hardware store) that packs into one page-level section; each must reach its top, and sections.baseline (asserted exactly) and sections.floor were recorded from the first run. Their texts avoid the old questions' words and fake-embedder buckets: an earlier draft's \"go up 4%\" moved \"Why did the release slip?\" from rank 4 to 5 (go is a release synonym) and the accounting question in memory mode from rank 2 to 3 (4 shares the decision bucket).",
   "pages": [
     {
       "title": "Car",
@@ -107,6 +107,44 @@
       "blocks": [
         { "key": "old-decision", "text": "We decided to keep the books in Xero rather than switch to MYOB", "signals": { "age-days": 730 } }
       ]
+    },
+    {
+      "title": "Book club",
+      "blocks": [
+        {
+          "key": "book-club-meetings",
+          "text": "Meetings",
+          "children": [
+            { "key": "book-club-next", "text": "Next month we read Piranesi by Susanna Clarke" },
+            { "key": "book-club-host", "text": "Hosting rotates to Aroha in March" },
+            { "key": "book-club-plate", "text": "Bring a plate to share" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Strata committee",
+      "blocks": [
+        {
+          "key": "strata-minutes",
+          "text": "Minutes",
+          "children": [
+            { "key": "strata-roof", "text": "Roof repairs approved, the roofer starts in May" },
+            { "key": "strata-levies", "text": "Quarterly fees rise four percent in July" },
+            { "key": "strata-agm", "text": "Next AGM is in October" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Hardware store",
+      "blocks": [
+        { "key": "hardware-sandpaper", "text": "Sandpaper" },
+        { "key": "hardware-glue", "text": "Wood glue" },
+        { "key": "hardware-hinges", "text": "Hinges for the shed door" },
+        { "key": "hardware-paint", "text": "Exterior paint, charcoal" },
+        { "key": "hardware-hooks", "text": "Picture hooks" }
+      ]
     }
   ],
   "questions": [
@@ -123,6 +161,15 @@
     { "q": "stock level reporting dashboard", "expected": ["stock-dashboard"], "top": 1 },
     { "q": "weekly sales report for the regions", "expected": ["sales-report"] }
   ],
+  "sections": {
+    "questions": [
+      { "q": "Which novel is the book club reading next?", "expected": ["book-club-next"], "top": 1 },
+      { "q": "When do the roof repairs start?", "expected": ["strata-roof"], "top": 1 },
+      { "q": "shed door hinges", "expected": ["hardware-hinges"], "top": 1 }
+    ],
+    "baseline": { "keyword": { "recall": 0.0, "mrr": 0.0 }, "hybrid": { "recall": 1.0, "mrr": 1.0 } },
+    "floor": { "keyword": { "recall": 0.0, "mrr": 0.0 }, "hybrid": { "recall": 1.0, "mrr": 1.0 } }
+  },
   "private": ["therapy", "therapy-detail", "bank", "wifi"],
   "baseline": { "keyword": { "recall": 0.17, "mrr": 0.17 }, "hybrid": { "recall": 1.0, "mrr": 0.85 } },
   "floor": { "keyword": { "recall": 0.17, "mrr": 0.17 }, "hybrid": { "recall": 1.0, "mrr": 0.85 } },
