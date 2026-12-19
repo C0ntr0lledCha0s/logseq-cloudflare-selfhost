@@ -1248,7 +1248,8 @@ describe("refresh_refs snapshot size", () => {
 describe("contract", () => {
   it("Private: the instructions, connector_help and skill say what is refused and what still reaches Private content", async () => {
     // r2-correctness-3: a promise that every write changing Private content is refused overclaims;
-    // inserts and moves into Private content and tag or property deletes still reach it.
+    // inserts and moves into Private content, tag and property writes, favourites and refresh_refs still
+    // reach it (the next test derives the full list from SNAPSHOT_PLAN).
     const help = (await call("connector_help", {})).text;
     const skill = Object.values(SKILL_FILES).join("\n");
     for (const [where, text] of [
@@ -1257,7 +1258,11 @@ describe("contract", () => {
       ["skill", skill],
     ] as const) {
       expect(text, where).not.toMatch(/writes and deletes that would change Private content are refused/i);
-      expect(text, where).toMatch(/inserts into Private content, moves into it and tag or property deletes still reach it/i);
+      expect(text, where).toMatch(
+        where === "instructions"
+          ? /inserts, moves, tag, property and favourite writes and refresh_refs still reach it/
+          : /These writes still reach Private content, and their responses can name it: inserts into it \(/,
+      );
       expect(text, where).toMatch(/tagging something Private can't be undone through the connector/i);
     }
     expect(help).toContain("A batch_insert_block_trees entry with properties on a Private page or block, by title, date or UUID, is refused by the server, naming the entry");
@@ -1278,6 +1283,68 @@ describe("contract", () => {
     const described = new Map<string, string>(json.result.tools.map((t: { name: string; description: string }) => [t.name, t.description]));
     for (const name of ["set_block_property", "batch_set_block_property", "batch_insert_block_trees"]) {
       expect(described.get(name), name).toMatch(/Tagging something Private can't be undone through the connector/);
+    }
+  });
+
+  it("Private: every write that runs no Private pre-read is named where the instructions, connector_help and skill list what still reaches Private content", async () => {
+    // r2-correctness-3: refresh_refs with apply rewrote a Private block's title and echoed its text,
+    // but the documented exceptions named only inserts, moves and tag or property deletes. The list is
+    // derived from SNAPSHOT_PLAN, so a write that can't be refused for Private content must be named.
+    // Patch 0064's reads that leave Private content out, so a write whose snapshot reads with one of them
+    // is refused when its target reads as not found. Every other source runs no Private check.
+    const privateFiltering = new Set(["getBlocks", "getPage", "getPageOutline"]);
+    const unchecked = Object.entries(SNAPSHOT_PLAN)
+      .filter(([, plan]) => !privateFiltering.has(plan.source))
+      .map(([name]) => name);
+    // batch_insert_block_trees reads only the entries that set properties; a plain entry reads nothing.
+    const plain = SNAPSHOT_PLAN.batch_insert_block_trees as Extract<(typeof SNAPSHOT_PLAN)[string], { read: unknown }>;
+    const plainArgs = { body: { entries: [{ "target-id": "00000000-0000-4000-8000-000000000001", blocks: [{ title: "x" }] }] } };
+    expect(plain.read(plainArgs)).toBeNull();
+    expect(plain.pages!(plainArgs)).toEqual([]);
+    unchecked.push("batch_insert_block_trees");
+    // Tools that make only a new entity and refuse a title already in use: they change no existing content.
+    const allowed: Record<string, string> = {
+      create_page: "creates a new page; a title already in use is refused (409), so no existing page changes",
+      create_tag: "creates a new tag; a title in use is refused (409) and extends or properties only refer to existing tags and properties",
+      create_property: "creates a new property; a title in use is refused and classes only refer to existing tags",
+    };
+    for (const name of Object.keys(allowed)) expect(unchecked, name).toContain(name);
+    const reaching = unchecked.filter((name) => !Object.hasOwn(allowed, name));
+    expect(reaching).toContain("refresh_refs");
+
+    // SERVER_INSTRUCTIONS stays under 1,500 characters (test/tools.test.ts), so it names each write's kind
+    // and points to connector_help. A write with no kind here fails, so a new one must be placed.
+    const kind: Record<string, string> = {
+      insert_block_tree: "inserts",
+      insert_block_children: "inserts",
+      batch_insert_block_trees: "inserts",
+      capture_to_today: "inserts",
+      create_task: "inserts",
+      save_document: "inserts",
+      save_file_from_url: "inserts",
+      update_tag: "tag",
+      delete_tag: "tag",
+      update_property: "property",
+      delete_property: "property",
+      set_page_favorite: "favourite",
+      reorder_favorites: "favourite",
+      refresh_refs: "refresh_refs",
+    };
+    expect(reaching.filter((name) => !Object.hasOwn(kind, name)), "writes with no kind in SERVER_INSTRUCTIONS").toEqual([]);
+    const summary = SERVER_INSTRUCTIONS.match(/content a read can't see are refused; ([^.]*) still reach it and can name it \(connector_help lists them\)/)?.[1] ?? "";
+    const unnamed = reaching.filter((name) => !new RegExp(`\\b${kind[name]}\\b`).test(summary));
+    expect(unnamed, "instructions don't name the kind of these writes that reach Private content").toEqual([]);
+
+    const help = (await call("connector_help", {})).text;
+    const skill = SKILL_FILES["skill://logseq/logseq-connector/SKILL.md"];
+    const lead = /These writes still reach Private content, and their responses can name it: ([^.]*)\./;
+    for (const [where, text] of [
+      ["connector_help", help],
+      ["skill", skill],
+    ] as const) {
+      const listed = text.match(lead)?.[1] ?? "";
+      const missing = reaching.filter((name) => !new RegExp(`\\b${name}\\b`).test(listed));
+      expect(missing, `${where} doesn't name these among the writes that reach Private content`).toEqual([]);
     }
   });
 
