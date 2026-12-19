@@ -1,19 +1,24 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-index 9d575b6..d699419 100644
+index 9d575b6..6bf4e74 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-@@ -714,13 +714,48 @@
+@@ -714,13 +714,67 @@
    [type]
    (contains? #{:code :math} type))
  
 +(def ^:private any-uuid-re (re-pattern (str "(?i)" common-util/uuid-pattern)))
 +
++(def ^:private page-ref-uuid-re
++  (re-pattern (str "(?i)\\[\\[" common-util/uuid-pattern "\\]\\]")))
++
 +(defn- block-ref-uuids
 +  "The uuids the app's parse reads as block refs in `title` (graph-parser's extract-block-refs:
 +  `((uuid))` in any letter case, `{{embed ((uuid))}}`, a labelled link to `((uuid))`), in order.
-+  The parse skips code spans, as the app's does. Only a title that holds a uuid is parsed."
++  The parse skips code spans, as the app's does. Only a title that holds a uuid outside a
++  `[[uuid]]` link is parsed: a stored link always holds one, and resolve-page-ref! already stores
++  that link's ref."
 +  [title]
-+  (when (and (string? title) (re-find any-uuid-re title))
++  (when (and (string? title) (re-find any-uuid-re (string/replace title page-ref-uuid-re "")))
 +    (let [found (volatile! [])]
 +      (walk/postwalk (fn [node]
 +                       (when-let [id (gp-block/get-block-reference node)]
@@ -26,16 +31,30 @@ index 9d575b6..d699419 100644
 +  (re-pattern (str "(?i)\\(\\((" common-util/uuid-pattern ")\\)\\)")))
 +
 +(defn- lower-case-block-refs
-+  "`title` with each `((uuid))` whose uuid is in `ids` in lower case. Upstream's delete hook turns
-+  only the exact lower-case `((uuid))` of a deleted block into its title (delete-blocks
-+  replace-ref-with-deleted-block-title), as the [[uuid]] path stores its text."
++  "`title` with each `((uuid))` that the parse reads as a ref to a uuid in `ids` in lower case.
++  Upstream's delete hook turns only the exact lower-case `((uuid))` of a deleted block into its
++  title (delete-blocks replace-ref-with-deleted-block-title), as the [[uuid]] path stores its text.
++  A copy of the same `((UUID))` in a code span or fence is not a ref and keeps its case: each
++  occurrence is marked with its own placeholder uuid and the marked title parsed once, only when an
++  occurrence would change."
 +  [title ids]
-+  (if (seq ids)
-+    (string/replace title block-ref-re
-+                    (fn [[whole id]]
-+                      (let [id (string/lower-case id)]
-+                        (if (contains? ids (uuid id)) (str "((" id "))") whole))))
-+    title))
++  (let [changes? (fn [[_ id]]
++                   (let [lower (string/lower-case id)]
++                     (and (not= id lower) (contains? ids (uuid lower)))))]
++    (if-not (some changes? (re-seq block-ref-re title))
++      title
++      (let [prefix (subs (str (random-uuid)) 0 24)
++            placeholder (fn [i] (str prefix (.padStart (str i) 12 "0")))
++            marked (let [n (volatile! -1)]
++                     (string/replace title block-ref-re
++                                     (fn [_] (str "((" (placeholder (vswap! n inc)) "))"))))
++            read-as-ref (set (block-ref-uuids marked))
++            n (volatile! -1)]
++        (string/replace title block-ref-re
++                        (fn [[whole id :as match]]
++                          (if (and (contains? read-as-ref (placeholder (vswap! n inc))) (changes? match))
++                            (str "((" (string/lower-case id) "))")
++                            whole)))))))
 +
  (defn- prepare-block-title!
    "The block attributes for a written title, judged on the block's final display type `type` (nil
@@ -53,7 +72,7 @@ index 9d575b6..d699419 100644
    ;; E2EE titles are opaque ciphertext packages — they contain no resolvable
    ;; [[refs]] (and transit punctuation must never be parsed as refs).
    (if (or e2ee? (verbatim-title? type))
-@@ -733,13 +768,24 @@
+@@ -733,13 +787,24 @@
                    (reduce (fn [result ref]
                              (assoc result (:block/uuid ref) ref)) {})
                    vals
@@ -82,7 +101,7 @@ index 9d575b6..d699419 100644
  
  (defn- with-escaped
    "Adds the tags a write escaped to its block response."
-@@ -1952,11 +1998,33 @@
+@@ -1952,11 +2017,33 @@
            {:nodes [] :kept []}
            (map-indexed vector nodes)))
  
@@ -118,7 +137,7 @@ index 9d575b6..d699419 100644
  
  (defn- set-node-display!
    "Writes prepared node `node`'s display type and lang on new block `block-id`, and reads them back
-@@ -1983,12 +2051,18 @@
+@@ -1983,12 +2070,18 @@
    "Inserts prepared `nodes` under `target` and sets each new block's properties. A node whose uuid
    already exists under its parent is reused as it is, title and properties included, so a retried
    insert is safe. A new block with a checked ::query becomes a Query block (patch 0050), read back
@@ -140,7 +159,7 @@ index 9d575b6..d699419 100644
      (when (seq fresh)
        (outliner-core/insert-blocks! conn fresh target
                                     {:sibling? false :top? (= position "prepend")
-@@ -2005,14 +2079,14 @@
+@@ -2005,14 +2098,14 @@
                                      (read-back-query-block @conn block-id text true))))))
              (let [existing (d/entity @conn [:block/uuid (:block/uuid block)])
                    children (when (seq (:children node))
@@ -157,7 +176,18 @@ index 9d575b6..d699419 100644
  
  ;; Write responses: `verbose=false` drops the titles a caller just sent, leaving the inserted tree's
  ;; UUIDs (to address the blocks later) and a count.
-@@ -3403,7 +3477,8 @@
+@@ -3366,7 +3459,9 @@
+   [conn [e title]]
+   (let [db @conn
+         block (d/entity db e)
+-        prepared (prepare-block-title! conn false title (display-type-ident block))
++        ;; As the apply prepares it: a self ref is no stored ref and keeps its case.
++        prepared (prepare-block-title! conn false title (display-type-ident block)
++                                       {:self-id (:block/uuid block)})
+         existing (set (map :db/id (:block/tags block)))
+         added (->> (:block/tags prepared)
+                    (map #(d/entity db %))
+@@ -3403,7 +3498,8 @@
                           (let [block (d/entity @tx-conn e)]
                             (outliner-core/save-block! tx-conn
                                                        (assoc (prepare-block-title! tx-conn false title
@@ -167,7 +197,7 @@ index 9d575b6..d699419 100644
                                                               :block/uuid (:block/uuid block))))))))
      (cond-> {:applied (boolean apply?) :changed (mapv :response changes)}
        truncated? (assoc :truncated true))))
-@@ -3470,7 +3545,7 @@
+@@ -3470,7 +3566,7 @@
    [tx-conn {:keys [block body type lang given title final-type query-holder-id]} e2ee?]
    (when type (set-display-type! tx-conn (:db/id block) type))
    (when lang (outliner-property/set-block-property! tx-conn (:db/id block) lang-ident lang))
@@ -176,7 +206,7 @@ index 9d575b6..d699419 100644
      (outliner-core/save-block! tx-conn
                                 (assoc prepared :block/uuid (:block/uuid block))
                                 :encrypted-title? e2ee? :encrypted-name (:name body))
-@@ -5544,8 +5619,11 @@
+@@ -5544,8 +5640,11 @@
              resolved))))))
  
  (defn- insert-entries!
@@ -190,7 +220,7 @@ index 9d575b6..d699419 100644
    (mapv (fn [index {:keys [target page position properties nodes]}]
            (let [existing (if target (d/entity @conn (:db/id target)) (insert-page @conn page))
                  target-id (:db/id (or existing
-@@ -5556,10 +5634,10 @@
+@@ -5556,10 +5655,10 @@
                (read-back-display! @conn (str "entries[" index "]") target-id property-ident value))
              (cond-> {:target-id (str (:block/uuid (d/entity @conn target-id)))
                       :blocks (if (seq nodes)
@@ -205,10 +235,10 @@ index 9d575b6..d699419 100644
    "One label check per batch insert entry that gives a target-label: against its target, or the
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs
 new file mode 100644
-index 0000000..9ab3a5c
+index 0000000..12cf22f
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,436 @@
 +(ns logseq.db-sync.semantic-block-refs-test
 +  "Block references written as ((uuid)) through the semantic API (LC-116). The app's parse stores a
 +  ((uuid)) in a title with a :block/refs datom to the target (graph-parser's with-block-refs), and
@@ -351,6 +381,10 @@ index 0000000..9ab3a5c
 +                     ["two refs in one title" (str "((" target ")) and ((" target-page "))") #{target-uuid page-uuid}]
 +                     ["beside a [[link]] to another page" (str "((" target ")) in [[Elsewhere]]") #{target-uuid page-uuid}]
 +                     ["beside a [[uuid]] link to the same target" (str "((" target ")) and [[" target "]]") #{target-uuid}]
++                     ;; Review r2-light-1: a title whose only uuids sit in [[uuid]] links skips the
++                     ;; block-ref parse; the [[uuid]] link still stores its ref.
++                     ["a [[uuid]] link to the block alone" (str "See [[" target "]]") #{target-uuid}]
++                     ["an upper-case ((ref)) beside a [[uuid]] link" (str "[[" target-page "]] and ((" (string/upper-case target) "))") #{target-uuid page-uuid}]
 +                     ;; The other forms the app's parse reads as a block ref (extract-block-refs).
 +                     ["an embed macro" (str "{{embed ((" target "))}}") #{target-uuid}]
 +                     ["a labelled link to a ((ref))" (str "See [this](((" target ")))") #{target-uuid}]]]
@@ -426,6 +460,17 @@ index 0000000..9ab3a5c
 +                      (str "See [this](((" target ")))")]
 +                     ["the same ref twice, in two cases" (str "((" upper ")) and ((" target "))")
 +                      (str "((" target ")) and ((" target "))")]
++                     ;; Review r2-integrity-1: only the occurrences the parse reads as refs. A copy
++                     ;; of the same ((UUID)) in a code span or fence keeps its case.
++                     ["beside its upper-case copy in a code span" (str "See ((" upper ")) and `((" upper "))`")
++                      (str "See ((" target ")) and `((" upper "))`")]
++                     ["beside its upper-case copy in a double-backtick span" (str "((" upper ")) ``((" upper "))``")
++                      (str "((" target ")) ``((" upper "))``")]
++                     ["beside its upper-case copy in a fenced code block"
++                      (str "See ((" upper "))\n```\n((" upper "))\n```")
++                      (str "See ((" target "))\n```\n((" upper "))\n```")]
++                     ["an embed beside its copy in a code span" (str "{{embed ((" upper "))}} `((" upper "))`")
++                      (str "{{embed ((" target "))}} `((" upper "))`")]
 +                     ;; Only a stored ref's text: a uuid that names nothing, beside it, keeps its case.
 +                     ["beside an upper-case uuid that names nothing" (str "((" upper ")) and ((" unknown "))")
 +                      (str "((" target ")) and ((" unknown "))")]]]
@@ -499,7 +544,7 @@ index 0000000..9ab3a5c
 +  (async done
 +    (with-graph done
 +      (fn [{:keys [conn self notes]}]
-+        (let [[a b c d e f g h i j k l] (repeatedly 12 #(str (random-uuid)))
++        (let [[a b c d e f g h i j k l m n o q r s t] (repeatedly 19 #(str (random-uuid)))
 +              ;; [label request [holder target] ...]: each holder's title refers to its target. A pair
 +              ;; marked :descendant has its holder under its target, so a delete of the target takes
 +              ;; the holder with it and the dry run doesn't count it.
@@ -531,7 +576,31 @@ index 0000000..9ab3a5c
 +                                             :blocks [{:uuid j :title (str "See ((" i "))")}
 +                                                      {:uuid k :title "Target K"}
 +                                                      {:uuid l :title (str "Self ((" l "))")}]}]})
-+                      [[h i] [h k] [j i]]]]]
++                      [[h i] [h k] [j i]]]
++                     ;; Review r2-tests-1: the target is a child of a later top-level node (or of a
++                     ;; node in a later entry), so it doesn't exist yet when the holder, itself a
++                     ;; child, is prepared. Children share the request's pending targets.
++                     ["insertBlockTree: a child to a child of a later top-level node"
++                      #(request! self "POST" "/semantic/block-trees"
++                                 {:target-id notes
++                                  :blocks [{:uuid m :title "Parent M"
++                                            :children [{:uuid n :title (str "See ((" (string/upper-case o) "))")}]}
++                                           {:title "Uncle" :children [{:uuid o :title "Target O"}]}]})
++                      [[n o]]]
++                     ["insertBlockChildren: a child to a child of a later block"
++                      #(p/let [parent (plain-block! self notes)]
++                         (request! self "POST" (str "/semantic/blocks/" parent "/children")
++                                   {:position "append"
++                                    :blocks [{:title "First" :children [{:uuid q :title (str "See ((" r "))")}]}
++                                             {:title "Second" :children [{:uuid r :title "Target R"}]}]}))
++                      [[q r]]]
++                     ["block-trees/batch: a child to a child in a later entry"
++                      #(request! self "POST" "/semantic/block-trees/batch"
++                                 {:entries [{:target-id notes
++                                             :blocks [{:title "Entry one" :children [{:uuid s :title (str "See ((" t "))")}]}]}
++                                            {:target-id notes
++                                             :blocks [{:title "Entry two" :children [{:uuid t :title "Target T"}]}]}]})
++                      [[s t]]]]]
 +          (sequentially cases
 +            (fn [[kind write! pairs]]
 +              (testing kind
@@ -562,6 +631,50 @@ index 0000000..9ab3a5c
 +          (is (some #(= id (:uuid %)) (get-in refreshed [:body :changed])) (pr-str (:body refreshed)))
 +          (is (= #{(uuid target)} (ref-uuids conn id))
 +              (str "stored :block/refs: " (pr-str (ref-uuids conn id)))))))))
++
++(defn- stored-title
++  "Block `id`'s title as stored, read from the raw :eavt datom ([[uuid]] links are not shown as names)."
++  [conn id]
++  (:v (first (d/datoms @conn :eavt (:db/id (entity conn id)) :block/title))))
++
++(defn- refresh-changed-ids
++  "The uuids POST /semantic/refresh-refs lists under changed, previewed or applied."
++  [self apply?]
++  (p/let [r (request! self "POST" "/semantic/refresh-refs" {:apply apply?})]
++    (assert (= 200 (:status r)) (pr-str r))
++    (set (map :uuid (get-in r [:body :changed])))))
++
++(deftest refresh-refs-settles-on-an-upper-case-self-ref-test
++  ;; Review r2-correctness-1 / r2-tests-2: the preview and the apply prepare a title the same way, so
++  ;; a self ((UUID)), which stores no ref and keeps its case, is not reported as a change the apply
++  ;; never writes. Before the fix the preview lower-cased the self ref, so every preview and apply
++  ;; listed the block again while its stored title stayed as it was. The titles are set directly, as
++  ;; an app write leaves them, with a [[uuid]] link so refreshRefs reads them.
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes target target-page]}]
++        (p/let [self-only (plain-block! self notes)
++                self-embed (plain-block! self notes)
++                with-other (plain-block! self notes)
++                titles {self-only (str "[[" target-page "]] me ((" (string/upper-case self-only) "))")
++                        self-embed (str "[[" target-page "]] {{embed ((" (string/upper-case self-embed) "))}}")
++                        with-other (str "[[" target-page "]] me ((" (string/upper-case with-other) ")) and (("
++                                        (string/upper-case target) "))")}
++                _ (d/transact! conn (mapv (fn [[id title]] [:db/add (:db/id (entity conn id)) :block/title title])
++                                          titles))
++                preview (refresh-changed-ids self false)
++                applied (refresh-changed-ids self true)
++                again (refresh-changed-ids self false)]
++          (is (not-any? preview [self-only self-embed]) (str "preview listed a self ref: " (pr-str preview)))
++          (is (not-any? applied [self-only self-embed]) (str "apply listed a self ref: " (pr-str applied)))
++          (is (contains? applied with-other) "the other block's upper-case ref is a change")
++          (is (= (titles self-only) (stored-title conn self-only)) "a self ref keeps its case")
++          (is (= (str "[[" target-page "]] me ((" (string/upper-case with-other) ")) and ((" target "))")
++                 (stored-title conn with-other))
++              "the other ref is lower-cased, the self ref keeps its case")
++          (is (not-any? again [self-only self-embed with-other])
++              (str "a second preview lists nothing for these blocks: " (pr-str again)))
++          (is (= #{(uuid target) (uuid target-page)} (ref-uuids conn with-other))))))))
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
 index f6574b1..fc23981 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
