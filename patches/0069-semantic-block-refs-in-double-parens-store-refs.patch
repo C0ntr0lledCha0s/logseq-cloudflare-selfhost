@@ -1,8 +1,8 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-index d454eb1..d75c7e8 100644
+index 9d575b6..d699419 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-@@ -714,6 +714,22 @@
+@@ -714,13 +714,48 @@
    [type]
    (contains? #{:code :math} type))
  
@@ -22,10 +22,38 @@ index d454eb1..d75c7e8 100644
 +                     (gp-mldoc/->edn title markdown-config))
 +      (distinct @found))))
 +
++(def ^:private block-ref-re
++  (re-pattern (str "(?i)\\(\\((" common-util/uuid-pattern ")\\)\\)")))
++
++(defn- lower-case-block-refs
++  "`title` with each `((uuid))` whose uuid is in `ids` in lower case. Upstream's delete hook turns
++  only the exact lower-case `((uuid))` of a deleted block into its title (delete-blocks
++  replace-ref-with-deleted-block-title), as the [[uuid]] path stores its text."
++  [title ids]
++  (if (seq ids)
++    (string/replace title block-ref-re
++                    (fn [[whole id]]
++                      (let [id (string/lower-case id)]
++                        (if (contains? ids (uuid id)) (str "((" id "))") whole))))
++    title))
++
  (defn- prepare-block-title!
    "The block attributes for a written title, judged on the block's final display type `type` (nil
    for a text block). A markdown heading prefix becomes :logseq.property/heading, as the app stores
-@@ -733,10 +749,16 @@
+   it, on a text block only. A code or math title is stored as sent: no heading, inline tags,
+   escapes, links, refs or tags. Tags escaped as text are in the result's metadata as `:escaped`, so
+-  the attributes can be saved as they are."
+-  [conn e2ee? title type]
++  the attributes can be saved as they are.
++  A block ref (`((uuid))`) to the written block itself, `self-id`, stores no ref, as the app's
++  pipeline drops a self ref. One to a uuid in `pending`, a block the same request creates later, is
++  in the metadata as `:pending-refs` for the caller to add once that block exists."
++  ([conn e2ee? title type] (prepare-block-title! conn e2ee? title type nil))
++  ([conn e2ee? title type {:keys [self-id pending]}]
+   ;; E2EE titles are opaque ciphertext packages — they contain no resolvable
+   ;; [[refs]] (and transit punctuation must never be parsed as refs).
+   (if (or e2ee? (verbatim-title? type))
+@@ -733,13 +768,24 @@
                    (reduce (fn [result ref]
                              (assoc result (:block/uuid ref) ref)) {})
                    vals
@@ -33,23 +61,154 @@ index d454eb1..d75c7e8 100644
 +                  vec)
 +          ;; A block ref (`((uuid))`) keeps its text, as the app stores it, and adds a ref to an
 +          ;; existing target. A uuid that names no entity stays text, as an unresolved [[uuid]] does.
-+          block-refs (->> (block-ref-uuids title)
-+                          (keep #(:block/uuid (d/entity @conn [:block/uuid (uuid %)]))))]
++          block-ref-ids (->> (block-ref-uuids title)
++                             (map #(uuid (string/lower-case %)))
++                             (remove #(= self-id %))
++                             distinct)
++          block-refs (keep #(:block/uuid (d/entity @conn [:block/uuid %])) block-ref-ids)
++          pending-refs (remove (set block-refs) (filter #(contains? pending %) block-ref-ids))]
        (with-meta
-         (cond-> {:block/title (db-content/title-ref->id-ref title refs :replace-tag? false)
+-        (cond-> {:block/title (db-content/title-ref->id-ref title refs :replace-tag? false)
 -                 :block/refs (mapv #(vector :block/uuid (:block/uuid %)) refs)}
++        (cond-> {:block/title (-> (db-content/title-ref->id-ref title refs :replace-tag? false)
++                                  (lower-case-block-refs (set (concat block-refs pending-refs))))
 +                 :block/refs (->> (concat (map :block/uuid refs) block-refs)
 +                                  distinct
 +                                  (mapv #(vector :block/uuid %)))}
            level (assoc :logseq.property/heading level)
            (seq classes) (assoc :block/tags (mapv #(vector :block/uuid (:block/uuid %)) (distinct classes))))
-         {:escaped escaped}))))
+-        {:escaped escaped}))))
++        {:escaped escaped :pending-refs (vec pending-refs)})))))
+ 
+ (defn- with-escaped
+   "Adds the tags a write escaped to its block response."
+@@ -1952,11 +1998,33 @@
+           {:nodes [] :kept []}
+           (map-indexed vector nodes)))
+ 
+-(defn- tree-block [conn e2ee? node]
++(defn- tree-block [conn e2ee? node pending]
+   (let [id (if-let [value (:uuid node)] (uuid (string/lower-case value)) (random-uuid))]
+     (if (d/entity @conn [:block/uuid id])
+       {:block/uuid id}
+-      (assoc (prepare-block-title! conn e2ee? (:title node) (::display-type node)) :block/uuid id))))
++      (assoc (prepare-block-title! conn e2ee? (:title node) (::display-type node) {:self-id id :pending pending})
++             :block/uuid id))))
++
++(defn- request-block-ids
++  "The uuids the nodes of `nodes` (prepared trees, children included) give their blocks."
++  [nodes]
++  (set (mapcat (fn [node]
++                 (cond->> (request-block-ids (:children node))
++                   (:uuid node) (cons (uuid (string/lower-case (:uuid node))))))
++               nodes)))
++
++(defn- with-request-block-refs
++  "Calls `(write! refs)`, where `refs` names the blocks `nodes` will create (:pending), so a
++  ((uuid)) to one of them is kept, and collects in :deferred each [holder target] ref whose target
++  didn't exist yet when its holder was written. Adds those refs once `write!` has made every block,
++  so the reference guards count them, as the app's transaction stores them; returns its result."
++  [conn nodes write!]
++  (let [refs {:pending (request-block-ids nodes) :deferred (volatile! [])}
++        result (write! refs)
++        tx (map (fn [[holder target]] [:db/add [:block/uuid holder] :block/refs [:block/uuid target]])
++                @(:deferred refs))]
++    (when (seq tx) (ldb/transact! conn (vec tx)))
++    result))
+ 
+ (defn- set-node-display!
+   "Writes prepared node `node`'s display type and lang on new block `block-id`, and reads them back
+@@ -1983,12 +2051,18 @@
+   "Inserts prepared `nodes` under `target` and sets each new block's properties. A node whose uuid
+   already exists under its parent is reused as it is, title and properties included, so a retried
+   insert is safe. A new block with a checked ::query becomes a Query block (patch 0050), read back
+-  in the transaction, and its response carries query (and converted: query when a fence made it)."
+-  [conn target nodes position e2ee?]
++  in the transaction, and its response carries query (and converted: query when a fence made it).
++  A ((uuid)) to a block the same request creates stores its ref (with-request-block-refs)."
++  ([conn target nodes position e2ee?]
++   (with-request-block-refs conn nodes #(insert-tree! conn target nodes position e2ee? %)))
++  ([conn target nodes position e2ee? refs]
+   (let [nodes (vec nodes)
+-        blocks (mapv #(tree-block conn e2ee? %) nodes)
++        blocks (mapv #(tree-block conn e2ee? % (:pending refs)) nodes)
+         fresh (filterv #(nil? (d/entity @conn [:block/uuid (:block/uuid %)])) blocks)
+         fresh-ids (set (map :block/uuid fresh))]
++    (when-let [deferred (:deferred refs)]
++      (doseq [block fresh target (:pending-refs (meta block))]
++        (vswap! deferred conj [(:block/uuid block) target])))
+     (when (seq fresh)
+       (outliner-core/insert-blocks! conn fresh target
+                                    {:sibling? false :top? (= position "prepend")
+@@ -2005,14 +2079,14 @@
+                                     (read-back-query-block @conn block-id text true))))))
+             (let [existing (d/entity @conn [:block/uuid (:block/uuid block)])
+                   children (when (seq (:children node))
+-                             (insert-tree! conn existing (:children node) "append" e2ee?))]
++                             (insert-tree! conn existing (:children node) "append" e2ee? refs))]
+               (cond-> (with-display (with-escaped {:uuid (str (:block/uuid existing)) :title (:block/title existing)} block)
+                         existing)
+                 (and (::converted node) (contains? fresh-ids (:block/uuid block))) (assoc :converted "fence")
+                 (and (::query node) (contains? fresh-ids (:block/uuid block))) (assoc :query (::query node))
+                 (and (= :fence (::query-from node)) (contains? fresh-ids (:block/uuid block))) (assoc :converted "query")
+                 (seq children) (assoc :children children))))
+-          nodes blocks)))
++          nodes blocks))))
+ 
+ ;; Write responses: `verbose=false` drops the titles a caller just sent, leaving the inserted tree's
+ ;; UUIDs (to address the blocks later) and a count.
+@@ -3403,7 +3477,8 @@
+                          (let [block (d/entity @tx-conn e)]
+                            (outliner-core/save-block! tx-conn
+                                                       (assoc (prepare-block-title! tx-conn false title
+-                                                                                   (display-type-ident block))
++                                                                                   (display-type-ident block)
++                                                                                   {:self-id (:block/uuid block)})
+                                                              :block/uuid (:block/uuid block))))))))
+     (cond-> {:applied (boolean apply?) :changed (mapv :response changes)}
+       truncated? (assoc :truncated true))))
+@@ -3470,7 +3545,7 @@
+   [tx-conn {:keys [block body type lang given title final-type query-holder-id]} e2ee?]
+   (when type (set-display-type! tx-conn (:db/id block) type))
+   (when lang (outliner-property/set-block-property! tx-conn (:db/id block) lang-ident lang))
+-  (let [prepared (prepare-block-title! tx-conn e2ee? title final-type)]
++  (let [prepared (prepare-block-title! tx-conn e2ee? title final-type {:self-id (:block/uuid block)})]
+     (outliner-core/save-block! tx-conn
+                                (assoc prepared :block/uuid (:block/uuid block))
+                                :encrypted-title? e2ee? :encrypted-name (:name body))
+@@ -5544,8 +5619,11 @@
+             resolved))))))
+ 
+ (defn- insert-entries!
+-  "Applies resolved insert entries in order. A `page` entry uses the page that names (insert-page), or creates it."
+-  [conn e2ee? entries]
++  "Applies resolved insert entries in order. A `page` entry uses the page that names (insert-page), or
++  creates it. A ((uuid)) to a block any entry creates stores its ref (with-request-block-refs)."
++  ([conn e2ee? entries]
++   (with-request-block-refs conn (mapcat :nodes entries) #(insert-entries! conn e2ee? entries %)))
++  ([conn e2ee? entries refs]
+   (mapv (fn [index {:keys [target page position properties nodes]}]
+           (let [existing (if target (d/entity @conn (:db/id target)) (insert-page @conn page))
+                 target-id (:db/id (or existing
+@@ -5556,10 +5634,10 @@
+               (read-back-display! @conn (str "entries[" index "]") target-id property-ident value))
+             (cond-> {:target-id (str (:block/uuid (d/entity @conn target-id)))
+                      :blocks (if (seq nodes)
+-                               (insert-tree! conn (d/entity @conn target-id) nodes position e2ee?)
++                               (insert-tree! conn (d/entity @conn target-id) nodes position e2ee? refs)
+                                [])}
+               (nil? existing) (assoc :created true))))
+-        (range) entries))
++        (range) entries)))
+ 
+ (defn- insert-label-checks
+   "One label check per batch insert entry that gives a target-label: against its target, or the
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs
 new file mode 100644
-index 0000000..8c9df59
+index 0000000..9ab3a5c
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_block_refs_test.cljs
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,353 @@
 +(ns logseq.db-sync.semantic-block-refs-test
 +  "Block references written as ((uuid)) through the semantic API (LC-116). The app's parse stores a
 +  ((uuid)) in a title with a :block/refs datom to the target (graph-parser's with-block-refs), and
@@ -117,44 +276,50 @@ index 0000000..8c9df59
 +    (assert (= 201 (:status r)) (pr-str r))
 +    id))
 +
++(defn- title-for
++  "`title`, or, when it is a fn, `title` called with the id of the block being written."
++  [title id]
++  (if (fn? title) (title id) title))
++
 +;; Each write path writes `title` (with `extra` keys, such as display-type, on the node or entry) and
-+;; returns {:status :id :response}: the id of the block whose title it wrote.
++;; returns {:status :id :response}: the id of the block whose title it wrote. A `title` fn is called
++;; with that id, for a title that refers to the block itself.
 +(def ^:private write-paths
 +  [["insertBlockTree (POST /semantic/block-trees)"
 +    (fn [self notes title extra]
 +      (p/let [id (str (random-uuid))
 +              r (request! self "POST" "/semantic/block-trees"
-+                          {:target-id notes :blocks [(merge {:uuid id :title title} extra)]})]
++                          {:target-id notes :blocks [(merge {:uuid id :title (title-for title id)} extra)]})]
 +        {:status (:status r) :id id :response r}))]
 +   ["insertBlockTree, a nested child"
 +    (fn [self notes title extra]
 +      (p/let [id (str (random-uuid))
 +              r (request! self "POST" "/semantic/block-trees"
-+                          {:target-id notes :blocks [{:title "Parent" :children [(merge {:uuid id :title title} extra)]}]})]
++                          {:target-id notes :blocks [{:title "Parent" :children [(merge {:uuid id :title (title-for title id)} extra)]}]})]
 +        {:status (:status r) :id id :response r}))]
 +   ["block-trees/batch (POST /semantic/block-trees/batch)"
 +    (fn [self notes title extra]
 +      (p/let [id (str (random-uuid))
 +              r (request! self "POST" "/semantic/block-trees/batch"
-+                          {:entries [{:target-id notes :blocks [(merge {:uuid id :title title} extra)]}]})]
++                          {:entries [{:target-id notes :blocks [(merge {:uuid id :title (title-for title id)} extra)]}]})]
 +        {:status (:status r) :id id :response r}))]
 +   ["insertBlockChildren (POST /semantic/blocks/:id/children)"
 +    (fn [self notes title extra]
 +      (p/let [parent (plain-block! self notes)
 +              id (str (random-uuid))
 +              r (request! self "POST" (str "/semantic/blocks/" parent "/children")
-+                          {:position "append" :blocks [(merge {:uuid id :title title} extra)]})]
++                          {:position "append" :blocks [(merge {:uuid id :title (title-for title id)} extra)]})]
 +        {:status (:status r) :id id :response r}))]
 +   ["updateBlock (PATCH /semantic/blocks/:id)"
 +    (fn [self notes title extra]
 +      (p/let [id (plain-block! self notes)
-+              r (request! self "PATCH" (str "/semantic/blocks/" id) (merge {:title title} extra))]
++              r (request! self "PATCH" (str "/semantic/blocks/" id) (merge {:title (title-for title id)} extra))]
 +        {:status (:status r) :id id :response r}))]
 +   ["batchUpdateBlocks (POST /semantic/block-updates/batch)"
 +    (fn [self notes title extra]
 +      (p/let [id (plain-block! self notes)
 +              r (request! self "POST" "/semantic/block-updates/batch"
-+                          {:entries [(merge {:block-id id :title title} extra)]})]
++                          {:entries [(merge {:block-id id :title (title-for title id)} extra)]})]
 +        {:status (:status r) :id id :response r}))]])
 +
 +(defn- sequentially
@@ -216,7 +381,10 @@ index 0000000..8c9df59
 +                     ["a bare uuid, not a ref" (str "See " target) {}]
 +                     ["single parentheses" (str "See (" target ")") {}]
 +                     ["a code block's verbatim title" (str "((" target "))") {:display-type "code"}]
-+                     ["a uuid that names no entity" (str "See ((" unknown "))") {}]]]
++                     ["a uuid that names no entity" (str "See ((" unknown "))") {}]
++                     ;; Only a stored ref's text is lower-cased; these keep the case they were sent in.
++                     ["an upper-case uuid that names no entity" (str "See ((" (string/upper-case unknown) "))") {}]
++                     ["an upper-case ref inside an inline code span" (str "Run `((" (string/upper-case target) "))`") {}]]]
 +          (sequentially cases
 +            (fn [[kind title extra]]
 +                (testing kind
@@ -238,6 +406,162 @@ index 0000000..8c9df59
 +          (is (= 201 (:status written)) (pr-str written))
 +          (is (= 200 (:status dry)) (pr-str dry))
 +          (is (= 1 (get-in dry [:body :affected 0 :references])) (pr-str (:body dry))))))))
++
++(deftest block-ref-text-is-stored-in-lower-case-test
++  ;; Review r1-correctness-2: upstream's delete hook rewrites only the exact lower-case ((uuid)) of a
++  ;; deleted block (delete_blocks.cljs, block-ref/->block-ref), so a stored ref's text is lower-cased,
++  ;; as the [[uuid]] path stores it. Before the fix the title was stored as sent.
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes target target-page]}]
++        (let [upper (string/upper-case target)
++              unknown (string/upper-case (str (random-uuid)))
++              mixed (str (subs upper 0 8) (subs target 8))
++              cases [["an upper-case block ref" (str "See ((" upper "))") (str "See ((" target "))")]
++                     ["a mixed-case block ref" (str "See ((" mixed "))") (str "See ((" target "))")]
++                     ["an upper-case page target" (str "See ((" (string/upper-case target-page) "))")
++                      (str "See ((" target-page "))")]
++                     ["an upper-case embed" (str "{{embed ((" upper "))}}") (str "{{embed ((" target "))}}")]
++                     ["a labelled link to an upper-case ref" (str "See [this](((" upper ")))")
++                      (str "See [this](((" target ")))")]
++                     ["the same ref twice, in two cases" (str "((" upper ")) and ((" target "))")
++                      (str "((" target ")) and ((" target "))")]
++                     ;; Only a stored ref's text: a uuid that names nothing, beside it, keeps its case.
++                     ["beside an upper-case uuid that names nothing" (str "((" upper ")) and ((" unknown "))")
++                      (str "((" target ")) and ((" unknown "))")]]]
++          (sequentially cases
++            (fn [[kind title expected]]
++              (testing kind
++                (each-path! self notes title {}
++                            (fn [{:keys [id]}]
++                              (is (= expected (:block/title (entity conn id)))
++                                  "the stored ((uuid)) is lower case")))))))))))
++
++(deftest delete-rewrites-an-upper-case-block-ref-test
++  ;; Review r1-correctness-2: deleting the target with acknowledge-references turns every ref to it
++  ;; into its title, whatever case the ref was written in, and broken-refs lists none of them.
++  ;; Before the fix the upper-case holder kept a dangling ((UUID)) that broken-refs reported missing.
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes target]}]
++        (p/let [upper-id (str (random-uuid))
++                lower-id (str (random-uuid))
++                written (request! self "POST" "/semantic/block-trees"
++                                  {:target-id notes
++                                   :blocks [{:uuid upper-id :title (str "upper ((" (string/upper-case target) "))")}
++                                            {:uuid lower-id :title (str "lower ((" target "))")}]})
++                deleted (request! self "DELETE" (str "/semantic/blocks/" target "?acknowledge-references=true") nil)
++                health (request! self "GET" "/semantic/health?checks=broken-refs&limit=200" nil)]
++          (is (= 201 (:status written)) (pr-str written))
++          (is (= 200 (:status deleted)) (pr-str deleted))
++          (is (= "upper Target" (:block/title (entity conn upper-id))) "the upper-case ref became the title")
++          (is (= "lower Target" (:block/title (entity conn lower-id))))
++          (is (= #{} (ref-uuids conn upper-id)))
++          (is (= 200 (:status health)) (pr-str health))
++          (is (not-any? #{upper-id lower-id} (map :uuid (get-in health [:body :checks :broken-refs :items])))
++              (pr-str (get-in health [:body :checks :broken-refs]))))))))
++
++(deftest block-ref-to-the-block-itself-stores-no-self-ref-test
++  ;; Review r1-correctness-3: the app's pipeline never stores a block's ref to itself ("Remove
++  ;; self-ref to avoid recursive bugs", outliner pipeline block-refs). Before the fix every path
++  ;; stored a self :block/refs datom for ((own-uuid)). The text is kept.
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes target]}]
++        (let [cases [["the ref alone" (fn [id] (str "me ((" id "))")) #{}]
++                     ["upper case, beside a ref to another block"
++                      (fn [id] (str "me ((" (string/upper-case id) ")) and ((" target "))"))
++                      #{(uuid target)}]
++                     ["an embed of itself" (fn [id] (str "{{embed ((" id "))}}")) #{}]]]
++          (sequentially cases
++            (fn [[kind title expected]]
++              (testing kind
++                (each-path! self notes title {}
++                            (fn [{:keys [id]}]
++                              (is (= expected (ref-uuids conn id))
++                                  (str "stored :block/refs: " (pr-str (ref-uuids conn id))))
++                              ;; Not a stored ref, so its text keeps the case it was sent in.
++                              (is (= (title-for title id) (:block/title (entity conn id)))
++                                  "the ((uuid)) text is kept as sent")))))))))))
++
++(defn- dry-references
++  "The reference count DELETE /semantic/blocks dry run gives block `id`."
++  [self id]
++  (p/let [dry (request! self "DELETE" "/semantic/blocks" {:block-ids [id] :dry-run true})]
++    (assert (= 200 (:status dry)) (pr-str dry))
++    (get-in dry [:body :affected 0 :references])))
++
++(deftest block-ref-to-a-block-made-in-the-same-request-test
++  ;; Review r1-integrity-1: a ((uuid)) naming a block the same request creates (a sibling before or
++  ;; after it, its parent, its child, a block in another batch entry) stores the ref once that block
++  ;; exists, so the delete guard counts it. Before the fix each was dropped as naming nothing
++  ;; (refs #{}, references 0).
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (let [[a b c d e f g h i j k l] (repeatedly 12 #(str (random-uuid)))
++              ;; [label request [holder target] ...]: each holder's title refers to its target. A pair
++              ;; marked :descendant has its holder under its target, so a delete of the target takes
++              ;; the holder with it and the dry run doesn't count it.
++              cases [["insertBlockTree: siblings, the target first and last"
++                      #(request! self "POST" "/semantic/block-trees"
++                                 {:target-id notes
++                                  :blocks [{:uuid a :title "Target A"}
++                                           {:uuid b :title (str "See ((" a ")) and ((" (string/upper-case c) "))")}
++                                           {:uuid c :title "Target C"}]})
++                      [[b a] [b c]]]
++                     ["insertBlockTree: a child to its parent, a parent to its child"
++                      #(request! self "POST" "/semantic/block-trees"
++                                 {:target-id notes
++                                  :blocks [{:uuid d :title (str "Parent of ((" e "))")
++                                            :children [{:uuid e :title (str "Child of ((" d "))")}]}]})
++                      [[d e] [e d :descendant]]]
++                     ["insertBlockChildren: siblings"
++                      #(p/let [parent (plain-block! self notes)]
++                         (request! self "POST" (str "/semantic/blocks/" parent "/children")
++                                   {:position "append"
++                                    :blocks [{:uuid f :title (str "See ((" g "))")} {:uuid g :title "Target G"}]}))
++                      [[f g]]]
++                     ["block-trees/batch: one entry, and an entry to a later entry"
++                      #(request! self "POST" "/semantic/block-trees/batch"
++                                 {:entries [{:target-id notes
++                                             :blocks [{:uuid h :title (str "See ((" i ")) and ((" k "))")}
++                                                      {:uuid i :title "Target I"}]}
++                                            {:target-id notes
++                                             :blocks [{:uuid j :title (str "See ((" i "))")}
++                                                      {:uuid k :title "Target K"}
++                                                      {:uuid l :title (str "Self ((" l "))")}]}]})
++                      [[h i] [h k] [j i]]]]]
++          (sequentially cases
++            (fn [[kind write! pairs]]
++              (testing kind
++                (p/let [r (write!)
++                        counts (p/all (map #(dry-references self (second %)) (remove #(= :descendant (get % 2)) pairs)))]
++                  (is (= 201 (:status r)) (pr-str r))
++                  (doseq [[holder target] pairs]
++                    (is (contains? (ref-uuids conn holder) (uuid target))
++                        (str holder " refers to " target ": " (pr-str (ref-uuids conn holder))))
++                    (is (string/includes? (:block/title (entity conn holder)) (str "((" target "))"))
++                        "the ref's text is stored lower case"))
++                  (is (every? pos? counts) (str "dry-run references: " (pr-str counts)))
++                  (when (entity conn l)
++                    (is (= #{} (ref-uuids conn l)) "a new block's ref to itself stores none")))))))))))
++
++(deftest refresh-refs-stores-no-self-ref-test
++  ;; Review r1-correctness-3, refreshRefs' apply: a stored title with an unknown #word (escaped on
++  ;; refresh) and a ((uuid)) to the block itself is saved with no self ref. The title is set directly,
++  ;; as an app write leaves it, since the API escapes an unknown #word on write.
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes target]}]
++        (p/let [id (plain-block! self notes)
++                _ (d/transact! conn [[:db/add (:db/id (entity conn id)) :block/title
++                                      (str "#zzunknownword me ((" id ")) and ((" target "))")]])
++                refreshed (request! self "POST" "/semantic/refresh-refs" {:apply true})]
++          (is (= 200 (:status refreshed)) (pr-str refreshed))
++          (is (some #(= id (:uuid %)) (get-in refreshed [:body :changed])) (pr-str (:body refreshed)))
++          (is (= #{(uuid target)} (ref-uuids conn id))
++              (str "stored :block/refs: " (pr-str (ref-uuids conn id)))))))))
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
 index f6574b1..fc23981 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
@@ -292,47 +616,6 @@ index f6574b1..fc23981 100644
 +          (is (= 3 (get-in entry [:kept :referenced])) (pr-str entry))
 +          (is (refused? refused 409 "block-ids[1]: referenced") (pr-str refused))
 +          (is (true? (live? after by-tree)) "the referenced blank leaf is kept"))))))
-diff --git a/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
-index 050675e..48d3644 100644
---- a/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
-+++ b/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
-@@ -2278,6 +2278,24 @@
-                                                   :block/refs [(:db/id (entity conn value))]}])
-                               {:status 200}))))
- 
-+(deftest convert-values-referenced-by-api-block-ref-test
-+  ;; LC-116: the same ((ref)) written through the API rather than transacted by hand. Before the fix
-+  ;; the handler stored no :block/refs datom, so the dry run counted 0 and the call deleted the value
-+  ;; block with 200.
-+  (async done
-+    (referenced-conversion! done "a ((ref)) written through updateBlock"
-+                            (fn [{:keys [self]} referrer value]
-+                              (request! self "PATCH" (str "/semantic/blocks/" referrer) {:title (str "See ((" value "))")})))))
-+
-+(deftest convert-values-referenced-by-api-upper-case-block-ref-test
-+  ;; The same through batchUpdateBlocks, with the uuid in upper case.
-+  (async done
-+    (referenced-conversion! done "an upper-case ((REF)) written through batchUpdateBlocks"
-+                            (fn [{:keys [self]} referrer value]
-+                              (request! self "POST" "/semantic/block-updates/batch"
-+                                        {:entries [{:block-id (str referrer)
-+                                                    :title (str "See ((" (string/upper-case (str value)) "))")}]})))))
-+
- (deftest convert-values-referenced-by-embed-test
-   ;; The app's embed command stores a block whose :block/link is the embedded block.
-   (async done
-diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
-index f7d385a..322089d 100644
---- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
-+++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
-@@ -21,6 +21,7 @@
-             [logseq.db-sync.semantic-graph-health-tag-properties-test]
-             [logseq.db-sync.semantic-graph-schema-test]
-             [logseq.db-sync.semantic-block-changes-test]
-+            [logseq.db-sync.semantic-block-refs-test]
-             [logseq.db-sync.semantic-choice-values-test]
-             [logseq.db-sync.semantic-headings-test]
-             [logseq.db-sync.semantic-node-value-read-test]
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs
 index f0091a6..bafbff0 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs
@@ -402,3 +685,44 @@ index f0091a6..bafbff0 100644
  
  (deftest broken-refs-skips-test
    (async done
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
+index 050675e..48d3644 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_property_schema_test.cljs
+@@ -2278,6 +2278,24 @@
+                                                   :block/refs [(:db/id (entity conn value))]}])
+                               {:status 200}))))
+ 
++(deftest convert-values-referenced-by-api-block-ref-test
++  ;; LC-116: the same ((ref)) written through the API rather than transacted by hand. Before the fix
++  ;; the handler stored no :block/refs datom, so the dry run counted 0 and the call deleted the value
++  ;; block with 200.
++  (async done
++    (referenced-conversion! done "a ((ref)) written through updateBlock"
++                            (fn [{:keys [self]} referrer value]
++                              (request! self "PATCH" (str "/semantic/blocks/" referrer) {:title (str "See ((" value "))")})))))
++
++(deftest convert-values-referenced-by-api-upper-case-block-ref-test
++  ;; The same through batchUpdateBlocks, with the uuid in upper case.
++  (async done
++    (referenced-conversion! done "an upper-case ((REF)) written through batchUpdateBlocks"
++                            (fn [{:keys [self]} referrer value]
++                              (request! self "POST" "/semantic/block-updates/batch"
++                                        {:entries [{:block-id (str referrer)
++                                                    :title (str "See ((" (string/upper-case (str value)) "))")}]})))))
++
+ (deftest convert-values-referenced-by-embed-test
+   ;; The app's embed command stores a block whose :block/link is the embedded block.
+   (async done
+diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+index f7d385a..322089d 100644
+--- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
++++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+@@ -21,6 +21,7 @@
+             [logseq.db-sync.semantic-graph-health-tag-properties-test]
+             [logseq.db-sync.semantic-graph-schema-test]
+             [logseq.db-sync.semantic-block-changes-test]
++            [logseq.db-sync.semantic-block-refs-test]
+             [logseq.db-sync.semantic-choice-values-test]
+             [logseq.db-sync.semantic-headings-test]
+             [logseq.db-sync.semantic-node-value-read-test]
