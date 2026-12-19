@@ -109,6 +109,20 @@ const HYPOTHESES_SCHEMA = {
       },
     },
     notes: { type: 'string' },
+    handler_inventory: {
+      type: 'array',
+      description: 'for a "rule missing from other handlers" bug: every read route and every write with a preview, from the route table, and whether each applies the rule',
+      items: {
+        type: 'object',
+        properties: {
+          handler: { type: 'string', description: 'tool or route name' },
+          kind: { type: 'string', enum: ['read', 'write'] },
+          applies_rule: { type: 'string', enum: ['yes', 'no', 'not_applicable'] },
+          where: { type: 'string', description: 'file:line on HEAD' },
+        },
+        required: ['handler', 'kind', 'applies_rule', 'where'],
+      },
+    },
   },
   required: ['reproduced', 'hypotheses'],
 }
@@ -242,7 +256,8 @@ const T = TIERS[TIER_NAME]
 const MAX_FIX_ROUNDS = A.max_fix_rounds ?? T.fix_rounds
 const CLASS_SWEEP = classSweep(T.mutation_cap)
 log(`Tier: ${TIER_NAME}${A.tier ? ' (set by the owner)' : ` (suggested: ${brief.tier_reason || 'no reason given'})`}; up to ${MAX_FIX_ROUNDS + 1} review round(s), mutation cap ${T.mutation_cap}.`)
-const BRIEF = J(brief)
+// Reassigned once after investigation when a handler inventory is added to the brief.
+let BRIEF = J(brief)
 // Reviewers see only what this lane changed: commits before the lane started were reviewed by
 // earlier lanes on the same branch. args.review_base overrides (e.g. "origin/main" for a full-branch review).
 const REVIEW_BASE = A.review_base || brief.env.start_sha || BASE
@@ -253,6 +268,9 @@ const LENSES = [
   { key: 'trace', prompt: 'Lens: trace the code path. Follow the call from the tool through the connector, the service binding, the router, the handler and the outliner to the sync log, and find where behaviour first diverges from what is expected.' },
   { key: 'reproduce', prompt: 'Lens: reproduce (when it is the only lens, also trace the code path from the tool to where behaviour diverges). Try to make the bug happen with the existing suites, a scratch test, or the patched upstream in .upstream. Save a real-handler scratch repro under the session scratchpad at lane-repro/<slug>/ and cite its absolute path in evidence, so the failing-test stage can start from it. Check recent git history in the area. Consider that it may not reproduce, or that a read is hiding a correct write.' },
 ]
+// LC-145: the investigation covered 9 handlers from a learning doc's list, and review rounds 1 and 2
+// found 6 more (listTasks, list_favorites, node property values, refreshRefs, suggest_links, link titles).
+const INVENTORY = 'If the bug is a rule missing from other handlers (a filter, guard or refusal some handlers apply and others don\'t), build the full handler inventory from the route table (deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs, plus the connector\'s hand-written tools in connector/src/tools): every read, and every write that has a preview (dry run). Return it in handler_inventory, marking each yes, no or not_applicable with file:line on HEAD. A list in a docs/solutions entry is a starting point, not the inventory. The later stages get your inventory in the brief.'
 let cause = null
 const investigation = []
 const refutations = []
@@ -262,7 +280,7 @@ for (let round = 1; round <= 2 && !cause; round++) {
   const results = (
     await parallel(
       LENSES.slice(LENSES.length - T.investigate_lenses).map(l => () =>
-        agent(`Investigate this bug.\n${BRIEF}\n${l.prompt}${prior}`, { ...M('investigate'), label: `investigate:${l.key}:r${round}`, phase: 'Investigate', agentType: 'investigator', schema: HYPOTHESES_SCHEMA }),
+        agent(`Investigate this bug.\n${BRIEF}\n${l.prompt}\n${INVENTORY}${prior}`, { ...M('investigate'), label: `investigate:${l.key}:r${round}`, phase: 'Investigate', agentType: 'investigator', schema: HYPOTHESES_SCHEMA }),
       ),
     )
   ).filter(Boolean)
@@ -290,6 +308,15 @@ for (let round = 1; round <= 2 && !cause; round++) {
   }
 }
 if (!cause) return { status: 'needs-human', stage: 'investigate', brief, investigation, refutations }
+// Merge every lens's inventory (first entry per handler wins) into the brief the later stages and
+// lane-review read.
+const inventory = []
+for (const r of investigation) for (const h of r.handler_inventory || []) if (h && h.handler && !inventory.some(x => x.handler === h.handler)) inventory.push(h)
+if (inventory.length) {
+  brief.handler_inventory = inventory
+  BRIEF = J(brief)
+  log(`Handler inventory: ${inventory.length} handler(s), ${inventory.filter(h => h.applies_rule === 'no').length} missing the rule.`)
+}
 if (A.stop_after === 'investigate') return { status: 'stopped', stage: 'investigate', brief, cause, investigation, refutations }
 
 if (cause.layer === 'not_a_bug') {
@@ -319,6 +346,10 @@ let change = await agent(
 )
 if (!change) return { status: 'blocked', stage: 'fix', brief, cause, repro }
 
+// LC-145: the hand-written contract test at audit-snapshot.test.ts:1243 pinned only the known
+// exceptions, so each re-check reopened the wording finding with a tool outside its list.
+const WORDING_PIN = 'When a major or blocker finding is about a wording-only contract promise (a description, connector_help, README or error text saying content is refused, never comes back or is left out), pin the fix before this round closes with a generated contract test: derive its cases from the tool table (SNAPSHOT_PLAN in connector/src/audit/snapshot.ts for writes, the read tools as every tool in connector/tools-manifest.json without a SNAPSHOT_PLAN entry), so every tool is checked and one added later is covered. A hand-written list of known exceptions does not count.'
+
 // One targeted round after the last review round: an implementer on just the open non-security
 // blockers and majors, plus any should-fix items in the fix's own code that no round fixed, then a
 // re-check agent on just those ids. Returns null when there are none.
@@ -328,7 +359,7 @@ async function targetedRound(openNow, ownNow = []) {
   log(`Targeted round on ${ids.map(f => f.id).join(', ')}.`)
   phase('Fix')
   const fixed = await agent(
-    `Address only these open review findings, by id. They survived every review round. Fix each, with a test seen to fail first where the finding is behavioural, or dispute it with evidence; report every id in addressed. If one is a neighbouring class rather than this change's own behaviour, say so in its note and leave it for the backlog. Minor ones are should-fix items in code this fix added (its own guard or handler): fix them too.\n${CLASS_SWEEP}\n${ITERATE}\nRun the gate and commit as "fix(<scope>): address open review findings".${TRAILER}\nBrief:\n${BRIEF}\nFindings:\n${J(ids)}`,
+    `Address only these open review findings, by id. They survived every review round. Fix each, with a test seen to fail first where the finding is behavioural, or dispute it with evidence; report every id in addressed. If one is a neighbouring class rather than this change's own behaviour, say so in its note and leave it for the backlog. Minor ones are should-fix items in code this fix added (its own guard or handler): fix them too. ${WORDING_PIN}\n${CLASS_SWEEP}\n${ITERATE}\nRun the gate and commit as "fix(<scope>): address open review findings".${TRAILER}\nBrief:\n${BRIEF}\nFindings:\n${J(ids)}`,
     { ...M('implement'), label: 'address-review:targeted', phase: 'Fix', agentType: 'implementer', schema: CHANGE_SCHEMA },
   )
   const noted = ids.map(f => ({ ...f, fixer_note: (((fixed && fixed.addressed) || []).find(a => a.id === f.id) || {}).note }))
@@ -393,7 +424,7 @@ for (let round = 1; round <= MAX_FIX_ROUNDS + 1; round++) {
   log(`Review round ${round}: ${open.length} open finding(s) (${open.map(f => f.id).join(', ')})${ownShouldFix.length ? ` and ${ownShouldFix.length} should-fix item(s) in the fix's own code` : ''}; fixing.`)
   phase('Fix')
   const next = await agent(
-    `Address these open review findings by id. Stay inside the issue's defect class. If you find a neighbouring class, don't fix it: list it in notes as out of scope, and the docs stage records it as a backlog item. A review finding widens the scope only when it is about this change's own behaviour. Fix each, with a test seen to fail first where the finding is behavioural, or dispute it with evidence. Report every id in addressed. ${T.take_should_fix ? 'Take the cheap should-fix items too.' : "Fix the should-fix items marked in_change too: they sit in code this fix added (its own guard or handler), so they are part of this change, not backlog. Report each of their ids in addressed. Leave the other should-fix items: the compound step files them as backlog items."} Keep the docs true in the same commit.\n${CLASS_SWEEP}\n${ITERATE}\nRun the gate and commit as "fix(<scope>): address review round ${round}".${TRAILER}\nBrief:\n${BRIEF}\nOpen findings:\n${J(open)}\nShould fix:\n${J(review.should_fix)}`,
+    `Address these open review findings by id. Stay inside the issue's defect class. If you find a neighbouring class, don't fix it: list it in notes as out of scope, and the docs stage records it as a backlog item. A review finding widens the scope only when it is about this change's own behaviour. Fix each, with a test seen to fail first where the finding is behavioural, or dispute it with evidence. Report every id in addressed. ${T.take_should_fix ? 'Take the cheap should-fix items too.' : "Fix the should-fix items marked in_change too: they sit in code this fix added (its own guard or handler), so they are part of this change, not backlog. Report each of their ids in addressed. Leave the other should-fix items: the compound step files them as backlog items."} Keep the docs true in the same commit. ${WORDING_PIN}\n${CLASS_SWEEP}\n${ITERATE}\nRun the gate and commit as "fix(<scope>): address review round ${round}".${TRAILER}\nBrief:\n${BRIEF}\nOpen findings:\n${J(open)}\nShould fix:\n${J(review.should_fix)}`,
     { ...M('implement'), label: `address-review:r${round}`, phase: 'Fix', agentType: 'implementer', schema: CHANGE_SCHEMA },
   )
   // An own should-fix item the fixer didn't report fixed is deferred; the next round reviews the rest.
