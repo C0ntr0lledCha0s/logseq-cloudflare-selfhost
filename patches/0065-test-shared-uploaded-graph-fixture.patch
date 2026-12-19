@@ -1,0 +1,906 @@
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
+index c0537bb..4ab6744 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_block_changes_test.cljs
+@@ -1,29 +1,13 @@
+ (ns logseq.db-sync.semantic-block-changes-test
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
+-            [clojure.string :as string]
++  (:require [cljs.test :refer [async deftest is]]
+             [datascript.core :as d]
+             [logseq.db-sync.common :as common]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- changes [self query]
+   (p/let [response (sync-handler/handle-http
+                     self (js/Request. (str "http://localhost/semantic/block-changes?graph-id=graph-1" query)))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs
+index 84d834b..77cd251 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_changes_since_test.cljs
+@@ -12,8 +12,8 @@
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.semantic :as semantic]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+@@ -754,10 +754,10 @@
+ (deftest changes-upload-path-test
+   ;; On a graph that arrived through the app's snapshot upload.
+   (async done
+-    (let [request! #'uploaded/request!
+-          signed @#'uploaded/signed]
+-      (-> (p/let [{:keys [self]} (#'uploaded/uploaded-graph)
+-                  conn (#'uploaded/open! self)
++    (let [request! uploaded/request!
++          signed uploaded/signed]
++      (-> (p/let [{:keys [self]} (uploaded/uploaded-graph)
++                  conn (uploaded/open! self)
+                   created (fn [r] (assert (= 201 (:status r)) (pr-str r)) r)
+                   page (p/let [r (request! self "POST" "/semantic/pages" {:title "zz Uploaded"} signed)] (uuid-of (created r)))
+                   [block] (p/let [r (request! self "POST" "/semantic/block-trees"
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
+index 270e86a..f6574b1 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_delete_blank_blocks_test.cljs
+@@ -11,18 +11,16 @@
+   call (one tx_log row, one tx id) and reads back that they are gone.
+   Graphs sit on a real SQLite store (better-sqlite3) and every call goes through handle-http, on a
+   graph created on the server and on one that arrived through the app's snapshot upload."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.set :as set]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db.common.order :as db-order]
+             [logseq.db-sync.common :as common]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :as test-uploaded :refer [seeded-graph] :rename {seeded-graph server-graph}]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.presence :as presence]
+-            [logseq.db.frontend.schema :as db-schema]
+-            [logseq.db.sqlite.create-graph :as sqlite-create-graph]
+             [logseq.outliner.core :as outliner-core]
+             [logseq.outliner.page :as outliner-page]
+             [promesa.core :as p]))
+@@ -38,15 +36,6 @@
+   (js/encodeURIComponent
+    (js/JSON.stringify #js {"sub" (:user-id user-a) "cognito:username" (:username user-a) "email" (:email user-a)})))
+ 
+-(defn- memory-sql []
+-  (let [db (new sqlite3 ":memory:" nil)]
+-    #js {:transaction (fn [f] ((.transaction db f)))
+-         :exec (fn [sql-str & args]
+-                 (let [stmt (.prepare db sql-str)]
+-                   (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                     (.apply (.-all stmt) stmt (to-array args))
+-                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))}))
+-
+ (defn- request!
+   "One semantic API request through the real handler, as user A; returns {:status :body :text}.
+   `headers` adds headers (e.g. Claude's stamp); `e2ee?` marks the graph E2EE as the index does."
+@@ -84,25 +73,6 @@
+ ;; ---------------------------------------------------------------------------------------------
+ ;; Graphs
+ 
+-(defn- server-graph
+-  "A graph created on the server itself (never uploaded), not yet opened."
+-  []
+-  (let [sql (memory-sql)
+-        conn (storage/open-conn sql)]
+-    (d/transact! conn (sqlite-create-graph/build-db-initial-data "{}"))
+-    {:sql sql :self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}}))
+-
+-(defn- upload-rows
+-  "The kvs rows the app uploads for `client`, as <prepare-upload-temp-sqlite! makes them."
+-  [client]
+-  (let [sql (memory-sql)
+-        _ (storage/init-schema! sql)
+-        temp (d/conn-from-datoms [] (d/schema @client) {:storage (storage/new-sqlite-storage sql)})]
+-    (d/transact! temp (mapv (fn [datom] [:db/add (:e datom) (:a datom) (:v datom)]) (d/datoms @client :eavt))
+-                 {:initial-db? true})
+-    (mapv (fn [row] [(aget row "addr") (aget row "content") (aget row "addresses")])
+-          (.exec sql "select addr, content, addresses from kvs order by addr"))))
+-
+ (def ^:private app-page "App Notes")
+ 
+ (defn- uploaded-graph
+@@ -110,20 +80,20 @@
+   Before the upload the app's own outliner made page App Notes with an empty leaf and an empty
+   parent holding a child, as pressing Enter in the app makes them. Returns the uuids it made."
+   []
+-  (let [client (d/create-conn db-schema/schema)
+-        _ (d/transact! client (sqlite-create-graph/build-db-initial-data "{}"))
+-        [_ page-id] (outliner-page/create! client app-page {})
+-        [leaf parent child] (repeatedly 3 random-uuid)
+-        page (d/entity @client [:block/uuid page-id])
+-        _ (outliner-core/insert-blocks! client [{:block/uuid leaf :block/title ""}
+-                                                {:block/uuid parent :block/title ""}]
+-                                        page {:sibling? false :keep-uuid? true :bottom? true})
+-        _ (outliner-core/insert-blocks! client [{:block/uuid child :block/title "an app child"}]
+-                                        (d/entity @client [:block/uuid parent]) {:sibling? false :keep-uuid? true})
+-        sql (memory-sql)
+-        self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}]
+-    (#'sync-handler/import-snapshot! self (upload-rows client) true)
+-    {:sql sql :self self :app {:page (str page-id) :leaf (str leaf) :parent (str parent) :child (str child)}}))
++  (let [app (volatile! nil)
++        {:keys [sql self]}
++        (test-uploaded/uploaded-graph
++         (fn [client]
++           (let [[_ page-id] (outliner-page/create! client app-page {})
++                 [leaf parent child] (repeatedly 3 random-uuid)
++                 page (d/entity @client [:block/uuid page-id])]
++             (outliner-core/insert-blocks! client [{:block/uuid leaf :block/title ""}
++                                                   {:block/uuid parent :block/title ""}]
++                                           page {:sibling? false :keep-uuid? true :bottom? true})
++             (outliner-core/insert-blocks! client [{:block/uuid child :block/title "an app child"}]
++                                           (d/entity @client [:block/uuid parent]) {:sibling? false :keep-uuid? true})
++             (vreset! app {:page (str page-id) :leaf (str leaf) :parent (str parent) :child (str child)}))))]
++    {:sql sql :self self :app @app}))
+ 
+ (defn- opened!
+   "Opens the graph through a read, as any request does, and returns its conn."
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
+index 80b2b42..171f8c3 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_favorites_test.cljs
+@@ -7,14 +7,14 @@
+   later slot linking a page an earlier one links. Favourites are built here as the app builds them:
+   ldb/build-favorite-tx through the real outliner's insert-blocks! with the app's {} options, which
+   put each new favourite at the top."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.common.uuid :as common-uuid]
+             [logseq.db :as ldb]
+             [logseq.db-sync.storage :as storage]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :refer [memory-sql]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.create-graph :as sqlite-create-graph]
+@@ -294,18 +294,10 @@
+           (is (= (:body before) (:body after)) "backlinks are unchanged"))))))
+ 
+ (defn- with-memory-sql [done f]
+-  (let [sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3)
+-        db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))}]
++  (let [sql (memory-sql)]
+     (-> (p/let [_ (f sql)] nil)
+         (p/catch #(is false (str %)))
+-        (p/finally #(do (.close db) (done))))))
++        (p/finally #(do (.close sql) (done))))))
+ 
+ (defn- stamped-ids
+   "The entities holding claudeEditedAt (read from :eavt: the attribute may not exist yet)."
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs
+index 46537c8..0fe826f 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_private_test.cljs
+@@ -15,8 +15,8 @@
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db.sqlite.export :as sqlite-export]
+             [logseq.outliner.property :as outliner-property]
+@@ -309,10 +309,10 @@
+   ;; The same filter on a graph that arrived through the app's snapshot upload, whose stored schema is
+   ;; the app's.
+   (async done
+-    (let [request! #'uploaded/request!
+-          signed @#'uploaded/signed]
+-      (-> (p/let [{:keys [self]} (#'uploaded/uploaded-graph)
+-                  conn (#'uploaded/open! self)
++    (let [request! uploaded/request!
++          signed uploaded/signed]
++      (-> (p/let [{:keys [self]} (uploaded/uploaded-graph)
++                  conn (uploaded/open! self)
+                   tag! (fn [title] (p/let [r (request! self "POST" "/semantic/tags" {:title title} signed)]
+                                      (assert (= 201 (:status r)) (pr-str r))
+                                      (uuid-of r)))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs
+index 5afb7b1..f0091a6 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_refs_test.cljs
+@@ -12,8 +12,8 @@
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.export :as sqlite-export]
+@@ -368,10 +368,10 @@
+ (deftest broken-refs-upload-path-test
+   ;; The same check on a graph that arrived through the app's snapshot upload.
+   (async done
+-    (let [request! #'uploaded/request!
+-          signed @#'uploaded/signed]
+-      (-> (p/let [{:keys [self]} (#'uploaded/uploaded-graph)
+-                  _conn (#'uploaded/open! self)
++    (let [request! uploaded/request!
++          signed uploaded/signed]
++      (-> (p/let [{:keys [self]} (uploaded/uploaded-graph)
++                  _conn (uploaded/open! self)
+                   created (fn [r] (assert (= 201 (:status r)) (pr-str r)) r)
+                   page (p/let [r (request! self "POST" "/semantic/pages" {:title "zz Notes"} signed)] (uuid-of (created r)))
+                   target (p/let [r (request! self "POST" "/semantic/pages" {:title "zz Target"} signed)] (uuid-of (created r)))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_tag_properties_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_tag_properties_test.cljs
+index 5af6275..e5924f5 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_graph_health_tag_properties_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_graph_health_tag_properties_test.cljs
+@@ -13,8 +13,8 @@
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.semantic :as semantic]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+@@ -517,10 +517,10 @@
+   ;; cardinality one in the open conn's schema (the app's schema drift): an entity read would see one
+   ;; property and one parent, so the check must read datoms.
+   (async done
+-    (let [request! #'uploaded/request!
+-          signed @#'uploaded/signed]
+-      (-> (p/let [{:keys [self]} (#'uploaded/uploaded-graph)
+-                  conn (#'uploaded/open! self)
++    (let [request! uploaded/request!
++          signed uploaded/signed]
++      (-> (p/let [{:keys [self]} (uploaded/uploaded-graph)
++                  conn (uploaded/open! self)
+                   created (fn [r] (assert (= 201 (:status r)) (pr-str r)) r)
+                   ok (fn [r] (assert (= 200 (:status r)) (pr-str r)) r)
+                   _ (p/doseq [title ["zz author" "zz rating"]]
+@@ -534,9 +534,7 @@
+                             (mapv #(uuid (:uuid %)) (get-in (created r) [:body :blocks])))
+                   _ (p/let [r (request! self "PUT" (str "/semantic/blocks/" novel "/properties/block%2Ftags")
+                                         {:value ["zz Novel"]} signed)] (ok r))
+-                  _ (d/reset-schema! conn (-> (d/schema @conn)
+-                                              (assoc-in [:logseq.property.class/properties :db/cardinality] :db.cardinality/one)
+-                                              (assoc-in [:logseq.property.class/extends :db/cardinality] :db.cardinality/one)))
++                  _ (uploaded/stale-schema! conn :logseq.property.class/properties :logseq.property.class/extends)
+                   _ (set! (.-env self) #js {"HEALTH_TAG_PROPERTIES"
+                                             (pairs-json [{:tag "zz Novel" :property "zz author"}
+                                                          {:tag "zz Novel" :property "zz rating"}])})
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_graph_schema_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_graph_schema_test.cljs
+index 6b0590b..2df0ad5 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_graph_schema_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_graph_schema_test.cljs
+@@ -11,8 +11,8 @@
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.semantic :as semantic]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+@@ -396,10 +396,10 @@
+   ;; closed-value-property held at cardinality one in the open conn's schema (the app's schema drift):
+   ;; extends, properties, used-by-tags and each choice's usage-count are read from datoms.
+   (async done
+-    (let [request! #'uploaded/request!
+-          signed @#'uploaded/signed]
+-      (-> (p/let [{:keys [self]} (#'uploaded/uploaded-graph)
+-                  conn (#'uploaded/open! self)
++    (let [request! uploaded/request!
++          signed uploaded/signed]
++      (-> (p/let [{:keys [self]} (uploaded/uploaded-graph)
++                  conn (uploaded/open! self)
+                   created (fn [r] (assert (= 201 (:status r)) (pr-str r)) r)
+                   ok (fn [r] (assert (= 200 (:status r)) (pr-str r)) r)
+                   colour (p/let [r (request! self "POST" "/semantic/properties"
+@@ -418,10 +418,8 @@
+                   _ (p/doseq [id [a b]]
+                       (p/let [r (request! self "PUT" (str "/semantic/blocks/" id "/properties/" (js/encodeURIComponent colour))
+                                           {:value "Red"} signed)] (ok r)))
+-                  _ (d/reset-schema! conn (-> (d/schema @conn)
+-                                              (assoc-in [:logseq.property.class/properties :db/cardinality] :db.cardinality/one)
+-                                              (assoc-in [:logseq.property.class/extends :db/cardinality] :db.cardinality/one)
+-                                              (assoc-in [:block/closed-value-property :db/cardinality] :db.cardinality/one)))
++                  _ (uploaded/stale-schema! conn :logseq.property.class/properties :logseq.property.class/extends
++                                            :block/closed-value-property)
+                   response (request! self "GET" "/semantic/schema" nil signed)
+                   tags (by-title (get-in response [:body :tags]))
+                   props (by-title (get-in response [:body :properties]))]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
+index 2f144db..6f537a9 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_index_health_test.cljs
+@@ -1,9 +1,9 @@
+ (ns logseq.db-sync.semantic-index-health-test
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
++  (:require [cljs.test :refer [async deftest is]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.build :as sqlite-build]
+@@ -11,24 +11,6 @@
+             [logseq.outliner.pipeline :as outliner-pipeline]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- select-sql? [sql]
+-  (string/starts-with? (-> sql string/trim string/lower-case) "select"))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (select-sql? sql-str)
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- semantic-json-request [path method body]
+   (js/Request. (str "http://localhost" path)
+                (clj->js (cond-> {:method method
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
+index da4b542..03980d4 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_knowledge_index_aliases_test.cljs
+@@ -1,35 +1,17 @@
+ (ns logseq.db-sync.semantic-knowledge-index-aliases-test
+   "listKnowledgeIndex lists each entry's aliases: the titles of its visible :block/alias targets,
+   sorted, and [] when there are none. Run through the real handler on a real conn."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is]]
++  (:require [cljs.test :refer [async deftest is]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.sqlite.build :as sqlite-build]
+             [logseq.db.sqlite.export :as sqlite-export]
+             [promesa.core :as p]))
+ 
+-(def sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- select-sql? [sql]
+-  (string/starts-with? (-> sql string/trim string/lower-case) "select"))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [^js stmt (.prepare db sql-str)]
+-                           (if (select-sql? sql-str)
+-                             (.apply (.-all stmt) stmt (to-array args))
+-                             (do (.apply (.-run stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- index! [sql conn query]
+   (storage/init-schema! sql)
+   (let [self #js {:sql sql :conn conn :schema-ready true}
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs
+index 275fe13..3afd1c5 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_query_block_test.cljs
+@@ -34,8 +34,8 @@
+             [datascript.core :as d]
+             [datascript.impl.entity :as de]
+             [logseq.common.util :as common-util]
+-            [logseq.db-sync.semantic-uploaded-graph-schema-test :as uploaded]
+             [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.db-sync.worker.handler.datalog :as datalog]
+             [logseq.db-sync.worker.handler.semantic :as semantic]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+@@ -816,10 +816,10 @@
+ ;;   expected: (= (query-block "" book-query) (held conn id))  actual: {:title "```query\n...", :tags #{} ...}
+ (deftest query-upload-path-test
+   (async done
+-    (#'uploaded/with-uploaded
++    (uploaded/with-uploaded
+      done
+      (fn [{:keys [conn self]}]
+-       (p/let [[page-id] (#'uploaded/notes-page! self)
++       (p/let [[page-id] (uploaded/notes-page! self)
+                id (random-uuid)
+                response (request! self "POST" "/semantic/block-trees"
+                                   {:target-id page-id :blocks [{:uuid (str id) :title book-fence}]})]
+@@ -1639,10 +1639,10 @@
+ ;; guard reads the marker and the holder from datoms, so it works there too.
+ (deftest update-guard-upload-path-test
+   (async done
+-    (#'uploaded/with-uploaded
++    (uploaded/with-uploaded
+      done
+      (fn [{:keys [conn self]}]
+-       (p/let [[page-id] (#'uploaded/notes-page! self)
++       (p/let [[page-id] (uploaded/notes-page! self)
+                id (random-uuid)
+                response (request! self "POST" "/semantic/block-trees"
+                                   {:target-id page-id :blocks [{:uuid (str id) :title "zq U" :query book-query}]})
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_stranded_stamp_choice_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_stranded_stamp_choice_test.cljs
+index 2c29382..454b6f2 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_stranded_stamp_choice_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_stranded_stamp_choice_test.cljs
+@@ -4,23 +4,25 @@
+   empty owner (\"held by a choice of  ()\"), and no repair was offered. Two kinds of stranded owner:
+   one whose datoms were all retracted (the choice's ref dangles), and one that is left without a
+   :db/ident or a title (a nameless property). Each graph is uploaded from the app and opened by the
+-  real handler, as in semantic-uploaded-graph-schema-test, whose helpers this reuses."
++  real handler, through the shared fixture logseq.db-sync.test-uploaded-graph, and the stamp helpers
++  of semantic-uploaded-graph-schema-test."
+   (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.semantic-uploaded-graph-schema-test :as u]
++            [logseq.db-sync.test-uploaded-graph :as uploaded]
+             [logseq.outliner.property :as outliner-property]
+             [promesa.core :as p]))
+ 
+ (def ^:private by-ident :user.property/claude-editedBy)
+ (def ^:private choice-uuid #uuid "3072a652-18e8-4dcb-bb37-e1aa38c8e3e9")
+ 
+-(def ^:private request! @#'u/request!)
+-(def ^:private with-uploaded @#'u/with-uploaded)
+-(def ^:private notes-page! @#'u/notes-page!)
++(def ^:private request! uploaded/request!)
++(def ^:private with-uploaded uploaded/with-uploaded)
++(def ^:private notes-page! uploaded/notes-page!)
+ (def ^:private owner-idents @#'u/owner-idents)
+ (def ^:private stamps @#'u/stamps)
+-(def ^:private signed @#'u/signed)
++(def ^:private signed uploaded/signed)
+ (def ^:private stamped @#'u/stamped)
+ 
+ (defn- retract-all!
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs
+index c8c97ac..17735cc 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_sync_status_test.cljs
+@@ -7,20 +7,18 @@
+   presence atom's sockets, which the DO constructor rebuilds from socket attachments after a wake;
+   it names no user and no block. Graphs here sit on a real SQLite store (better-sqlite3), so tx_log
+   and sync_meta are the ones the handler writes, and every call goes through handle-http."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.checksum :as sync-checksum]
+             [logseq.db-sync.common :as common]
+             [logseq.db-sync.index :as index]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [seeded-graph uploaded-graph]]
+             [logseq.db-sync.worker.dispatch :as dispatch]
+             [logseq.db-sync.worker.handler.index :as index-handler]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.presence :as presence]
+-            [logseq.db.frontend.schema :as db-schema]
+-            [logseq.db.sqlite.create-graph :as sqlite-create-graph]
+             [promesa.core :as p]))
+ 
+ ;; ---------------------------------------------------------------------------------------------
+@@ -40,15 +38,6 @@
+                            "cognito:username" (:username user)
+                            "email" (:email user)})))
+ 
+-(defn- memory-sql []
+-  (let [db (new sqlite3 ":memory:" nil)]
+-    #js {:transaction (fn [f] ((.transaction db f)))
+-         :exec (fn [sql-str & args]
+-                 (let [stmt (.prepare db sql-str)]
+-                   (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                     (.apply (.-all stmt) stmt (to-array args))
+-                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))}))
+-
+ (defn- request!
+   "One semantic API request through the real handler; returns {:status :body :text}. Without
+   `user` it carries no actor header."
+@@ -75,36 +64,6 @@
+     (assert (= status (:status response)) (pr-str response))
+     response))
+ 
+-(defn- seeded-graph
+-  "A graph created on the server (never uploaded), not yet opened: a fresh self on real SQLite."
+-  []
+-  (let [sql (memory-sql)
+-        conn (storage/open-conn sql)]
+-    (d/transact! conn (sqlite-create-graph/build-db-initial-data "{}"))
+-    {:sql sql :self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}}))
+-
+-(defn- upload-rows
+-  "The kvs rows the app uploads for `client`, as <prepare-upload-temp-sqlite! makes them."
+-  [client]
+-  (let [sql (memory-sql)
+-        _ (storage/init-schema! sql)
+-        temp (d/conn-from-datoms [] (d/schema @client) {:storage (storage/new-sqlite-storage sql)})]
+-    (d/transact! temp (mapv (fn [datom] [:db/add (:e datom) (:a datom) (:v datom)]) (d/datoms @client :eavt))
+-                 {:initial-db? true})
+-    (mapv (fn [row] [(aget row "addr") (aget row "content") (aget row "addresses")])
+-          (.exec sql "select addr, content, addresses from kvs order by addr"))))
+-
+-(defn- uploaded-graph
+-  "A graph that arrived through the snapshot upload of a fresh app graph, imported by the real
+-  handler: its kvs rows only, with no tx_log row and no stored checksum."
+-  []
+-  (let [client (d/create-conn db-schema/schema)
+-        _ (d/transact! client (sqlite-create-graph/build-db-initial-data "{}"))
+-        sql (memory-sql)
+-        self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}]
+-    (#'sync-handler/import-snapshot! self (upload-rows client) true)
+-    {:sql sql :self self}))
+-
+ (defn- tx-log-count [sql]
+   (aget (first (.exec sql "select count(*) as n from tx_log")) "n"))
+ 
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
+index 8bf986b..9694557 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
+@@ -7,14 +7,17 @@
+   The app repairs it on every open (frontend.worker.db.fix/check-and-fix-schema!); the server must
+   too, and must read a choice's owners from datoms rather than as an entity set. Each graph here is
+   built through the real path: a client conn, the upload's temp conn on a real SQLite kvs table, the
+-  real sync-handler import of its rows, and the handler opening the graph itself."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  real sync-handler import of its rows, and the handler opening the graph itself (the shared
++  fixture logseq.db-sync.test-uploaded-graph)."
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db-sync.checksum :as sync-checksum]
+             [logseq.db-sync.snapshot :as snapshot]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [memory-sql notes-page! open! request! seeded-graph
++                                                        signed stale-schema! upload-rows uploaded-graph
++                                                        with-uploaded]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db.frontend.schema :as db-schema]
+             [logseq.db.sqlite.create-graph :as sqlite-create-graph]
+@@ -25,74 +28,8 @@
+ (def ^:private at-ident :user.property/claude-editedAt)
+ (def ^:private choice-uuid #uuid "3072a652-18e8-4dcb-bb37-e1aa38c8e3e9")
+ 
+-(def ^:private actor
+-  (js/encodeURIComponent
+-   (js/JSON.stringify #js {"sub" "6f2c1a90-5b1e-4c7a-9d3e-2a1b0c9d8e7f"
+-                           "cognito:username" "Owner" "email" "owner@example.com"})))
+-(def ^:private signed [["x-logseq-sync-actor" actor]])
+ (def ^:private stamped (conj signed ["x-logseq-edit-stamp" "claude"]))
+ 
+-(defn- memory-sql []
+-  (let [db (new sqlite3 ":memory:" nil)]
+-    #js {:transaction (fn [f] ((.transaction db f)))
+-         :exec (fn [sql-str & args]
+-                 (let [stmt (.prepare db sql-str)]
+-                   (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                     (.apply (.-all stmt) stmt (to-array args))
+-                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))}))
+-
+-(defn- request!
+-  "One semantic API request through the real handler; returns {:status :body}."
+-  [self method path body & [headers]]
+-  (p/let [url (str "http://localhost" path (if (string/includes? path "?") "&" "?") "graph-id=graph-1")
+-          js-headers (js/Headers. #js {"content-type" "application/json"})
+-          _ (doseq [[k v] headers] (.append js-headers k v))
+-          response (sync-handler/handle-http
+-                    self
+-                    (js/Request. url (clj->js (cond-> {:method method :headers js-headers}
+-                                                body (assoc :body (js/JSON.stringify (clj->js body)))))))
+-          text (.text response)]
+-    {:status (.-status response)
+-     :body (when (seq text) (try (js->clj (js/JSON.parse text) :keywordize-keys true) (catch :default _ text)))}))
+-
+-(defn- upload-rows
+-  "The kvs rows the app uploads for `client`, made as <prepare-upload-temp-sqlite! makes them."
+-  [client]
+-  (let [sql (memory-sql)
+-        _ (storage/init-schema! sql)
+-        temp (d/conn-from-datoms [] (d/schema @client) {:storage (storage/new-sqlite-storage sql)})]
+-    (d/transact! temp (mapv (fn [datom] [:db/add (:e datom) (:a datom) (:v datom)]) (d/datoms @client :eavt))
+-                 {:initial-db? true})
+-    (mapv (fn [row] [(aget row "addr") (aget row "content") (aget row "addresses")])
+-          (.exec sql "select addr, content, addresses from kvs order by addr"))))
+-
+-(defn- uploaded-graph
+-  "A server whose graph arrived through the snapshot upload of a fresh app graph, imported by the real
+-  handler and not yet opened. `client-setup` runs on the client conn before the upload."
+-  [& [client-setup]]
+-  (let [client (d/create-conn db-schema/schema)
+-        _ (d/transact! client (sqlite-create-graph/build-db-initial-data "{}"))
+-        _ (when client-setup (client-setup client))
+-        sql (memory-sql)
+-        self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}]
+-    (#'sync-handler/import-snapshot! self (upload-rows client) true)
+-    {:client client :sql sql :self self}))
+-
+-(defn- seeded-graph
+-  "A server graph created on the server itself (never uploaded), not yet opened."
+-  []
+-  (let [sql (memory-sql)
+-        conn (storage/open-conn sql)]
+-    (d/transact! conn (sqlite-create-graph/build-db-initial-data "{}"))
+-    {:sql sql :self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}}))
+-
+-(defn- open!
+-  "Opens the graph the way a request does (a read through the real handler) and returns its conn."
+-  [self]
+-  (p/let [response (request! self "GET" "/semantic/pages" nil)]
+-    (is (= 200 (:status response)) (str (:body response)))
+-    (.-conn self)))
+-
+ (defn- schema-drift
+   "The built-in attributes whose schema in `db` differs from db-schema/schema, compared as the app's
+   frontend.worker.db.fix/check-and-fix-schema! compares them."
+@@ -117,38 +54,6 @@
+ 
+ (defn- tx-log-t [sql] (storage/get-t sql))
+ 
+-(defn- stale-schema!
+-  "Puts :block/closed-value-property back at cardinality one in the open conn's schema: a conn whose
+-  schema still drifts. A choice's owners must read the same whatever the schema says."
+-  [conn]
+-  (d/reset-schema! conn (assoc-in (d/schema @conn) [:block/closed-value-property :db/cardinality]
+-                                  :db.cardinality/one)))
+-
+-(defn- with-uploaded
+-  "Runs `run` on an uploaded graph the handler has opened. With `stale?`, runs it a second time on
+-  a fresh uploaded graph whose open conn's schema drifts again (see stale-schema!)."
+-  [done run & {:keys [client-setup stale?]}]
+-  (-> (p/doseq [stale (if stale? [false true] [false])]
+-        (p/let [graph (uploaded-graph client-setup)
+-                conn (open! (:self graph))]
+-          (when stale (stale-schema! conn))
+-          (testing (if stale "on a conn whose schema still drifts" "on the opened conn")
+-            (run (assoc graph :conn conn)))))
+-      (p/catch #(is false (str % (some-> % .-stack))))
+-      (p/finally done)))
+-
+-(defn- notes-page!
+-  "A page (Notes unless `title` is given) with one block, written unflagged through the real handler;
+-  returns [page-uuid block-uuid]."
+-  [self & [title]]
+-  (p/let [page (request! self "POST" "/semantic/pages" {:title (or title "Notes")} signed)
+-          page-id (get-in page [:body :uuid])
+-          a (str (random-uuid))
+-          tree (request! self "POST" "/semantic/block-trees" {:target-id page-id :blocks [{:uuid a :title "A"}]} signed)]
+-    (is (= 201 (:status page)) (str (:body page)))
+-    (is (= 201 (:status tree)) (str (:body tree)))
+-    [page-id a]))
+-
+ (defn- stamps
+   "The editedBy choice's UUID and whether claudeEditedAt is set, on block `block-uuid` (a string)."
+   [db block-uuid]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+index 0db3a8f..1e4d90a 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+@@ -2,12 +2,12 @@
+   "createPage and createTag refuse a title an existing page, tag or property holds; deletePage,
+   deleteTag and deleteProperty refuse to lose references, holders, child tags or values without an
+   acknowledgement, and preview the loss with dry-run."
+-  (:require ["better-sqlite3" :as sqlite3]
+-            [cljs.test :refer [async deftest is testing]]
++  (:require [cljs.test :refer [async deftest is testing]]
+             [clojure.string :as string]
+             [datascript.core :as d]
+             [logseq.db :as ldb]
+             [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.test-uploaded-graph :refer [with-memory-sql-async]]
+             [logseq.db-sync.worker.handler.sync :as sync-handler]
+             [logseq.db-sync.worker.routes.semantic :as semantic-routes]
+             [logseq.db.frontend.entity-util :as entity-util]
+@@ -16,21 +16,6 @@
+             [logseq.outliner.validate :as outliner-validate]
+             [promesa.core :as p]))
+ 
+-(def ^:private sqlite (if (find-ns 'nbb.core) (aget sqlite3 "default") sqlite3))
+-
+-(defn- with-memory-sql-async [f]
+-  (let [db (new sqlite ":memory:" nil)
+-        sql #js {:_db db
+-                 :transaction (fn [f] ((.transaction db f)))
+-                 :exec (fn [sql-str & args]
+-                         (let [stmt (.prepare db sql-str)]
+-                           (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
+-                             (.apply (.-all ^js stmt) stmt (to-array args))
+-                             (do (.apply (.-run ^js stmt) stmt (to-array args)) nil))))
+-                 :close (fn [] (.close db))}]
+-    (-> (f sql)
+-        (p/finally #(.close sql)))))
+-
+ (defn- semantic-json-request [path method body]
+   (js/Request. (str "http://localhost" path)
+                (clj->js (cond-> {:method method
+diff --git a/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs b/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs
+new file mode 100644
+index 0000000..537cc16
+--- /dev/null
++++ b/deps/db-sync/test/logseq/db_sync/test_uploaded_graph.cljs
+@@ -0,0 +1,133 @@
++(ns logseq.db-sync.test-uploaded-graph
++  "Shared fixture for tests that need a graph first synced from the app. Such a graph arrives through
++  the snapshot upload, and its stored datascript schema is the app's, not db-schema/schema:
++  frontend.worker.sync.upload/<prepare-upload-temp-sqlite! makes a temp conn with the client's schema
++  and re-adds every datom with {:initial-db? true}, so a built-in property entity's
++  [eid :db/cardinality :db.cardinality/one] datom overwrites a many attribute's cardinality (such as
++  :block/closed-value-property's). storage/open-conn restores that schema as stored, and the
++  handler's open repairs it (storage/repair-schema!). A graph made by the server's own create-conn
++  has the right schema and hides this, so a read or write that touches a many attribute is tested
++  on a graph built here too: a client conn, the upload's temp conn on a real SQLite kvs table, the
++  real sync-handler import of its rows, and the handler opening the graph itself."
++  (:require ["better-sqlite3" :as sqlite3]
++            [cljs.test :refer [is testing]]
++            [clojure.string :as string]
++            [datascript.core :as d]
++            [logseq.db-sync.storage :as storage]
++            [logseq.db-sync.worker.handler.sync :as sync-handler]
++            [logseq.db.frontend.schema :as db-schema]
++            [logseq.db.sqlite.create-graph :as sqlite-create-graph]
++            [promesa.core :as p]))
++
++(def actor
++  (js/encodeURIComponent
++   (js/JSON.stringify #js {"sub" "6f2c1a90-5b1e-4c7a-9d3e-2a1b0c9d8e7f"
++                           "cognito:username" "Owner" "email" "owner@example.com"})))
++(def signed [["x-logseq-sync-actor" actor]])
++
++(defn memory-sql
++  "A real SQLite store in memory (better-sqlite3), shaped as the DO's sql. (.close sql) closes it."
++  []
++  (let [db (new sqlite3 ":memory:" nil)]
++    #js {:transaction (fn [f] ((.transaction db f)))
++         :exec (fn [sql-str & args]
++                 (let [^js stmt (.prepare db sql-str)]
++                   (if (string/starts-with? (-> sql-str string/trim string/lower-case) "select")
++                     (.apply (.-all stmt) stmt (to-array args))
++                     (do (.apply (.-run stmt) stmt (to-array args)) nil))))
++         :close (fn [] (.close db))}))
++
++(defn with-memory-sql-async
++  "Calls (f sql) with a fresh memory-sql store, and closes the store once the promise f returns
++  settles."
++  [f]
++  (let [sql (memory-sql)]
++    (-> (f sql)
++        (p/finally #(.close sql)))))
++
++(defn request!
++  "One semantic API request through the real handler; returns {:status :body}."
++  [self method path body & [headers]]
++  (p/let [url (str "http://localhost" path (if (string/includes? path "?") "&" "?") "graph-id=graph-1")
++          js-headers (js/Headers. #js {"content-type" "application/json"})
++          _ (doseq [[k v] headers] (.append js-headers k v))
++          response (sync-handler/handle-http
++                    self
++                    (js/Request. url (clj->js (cond-> {:method method :headers js-headers}
++                                                body (assoc :body (js/JSON.stringify (clj->js body)))))))
++          text (.text response)]
++    {:status (.-status response)
++     :body (when (seq text) (try (js->clj (js/JSON.parse text) :keywordize-keys true) (catch :default _ text)))}))
++
++(defn upload-rows
++  "The kvs rows the app uploads for `client`, made as <prepare-upload-temp-sqlite! makes them."
++  [client]
++  (let [sql (memory-sql)
++        _ (storage/init-schema! sql)
++        temp (d/conn-from-datoms [] (d/schema @client) {:storage (storage/new-sqlite-storage sql)})]
++    (d/transact! temp (mapv (fn [datom] [:db/add (:e datom) (:a datom) (:v datom)]) (d/datoms @client :eavt))
++                 {:initial-db? true})
++    (mapv (fn [row] [(aget row "addr") (aget row "content") (aget row "addresses")])
++          (.exec sql "select addr, content, addresses from kvs order by addr"))))
++
++(defn uploaded-graph
++  "A server whose graph arrived through the snapshot upload of a fresh app graph, imported by the real
++  handler and not yet opened: its kvs rows only, with no tx_log row and no stored checksum.
++  `client-setup` runs on the client conn before the upload."
++  [& [client-setup]]
++  (let [client (d/create-conn db-schema/schema)
++        _ (d/transact! client (sqlite-create-graph/build-db-initial-data "{}"))
++        _ (when client-setup (client-setup client))
++        sql (memory-sql)
++        self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}]
++    (#'sync-handler/import-snapshot! self (upload-rows client) true)
++    {:client client :sql sql :self self}))
++
++(defn seeded-graph
++  "A server graph created on the server itself (never uploaded), not yet opened."
++  []
++  (let [sql (memory-sql)
++        conn (storage/open-conn sql)]
++    (d/transact! conn (sqlite-create-graph/build-db-initial-data "{}"))
++    {:sql sql :self #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}}))
++
++(defn open!
++  "Opens the graph the way a request does (a read through the real handler) and returns its conn."
++  [^js self]
++  (p/let [response (request! self "GET" "/semantic/pages" nil)]
++    (is (= 200 (:status response)) (str (:body response)))
++    (.-conn self)))
++
++(defn stale-schema!
++  "Puts `attrs` (by default :block/closed-value-property) back at cardinality one in the open conn's
++  schema: a conn whose schema still drifts, as before the open repairs it. A read of a many
++  attribute must answer the same whatever the schema says."
++  [conn & attrs]
++  (d/reset-schema! conn (reduce (fn [schema attr] (assoc-in schema [attr :db/cardinality] :db.cardinality/one))
++                                (d/schema @conn)
++                                (or (seq attrs) [:block/closed-value-property]))))
++
++(defn with-uploaded
++  "Runs `run` on an uploaded graph the handler has opened. With `stale?`, runs it a second time on
++  a fresh uploaded graph whose open conn's schema drifts again (see stale-schema!)."
++  [done run & {:keys [client-setup stale?]}]
++  (-> (p/doseq [stale (if stale? [false true] [false])]
++        (p/let [graph (uploaded-graph client-setup)
++                conn (open! (:self graph))]
++          (when stale (stale-schema! conn))
++          (testing (if stale "on a conn whose schema still drifts" "on the opened conn")
++            (run (assoc graph :conn conn)))))
++      (p/catch #(is false (str % (some-> % .-stack))))
++      (p/finally done)))
++
++(defn notes-page!
++  "A page (Notes unless `title` is given) with one block, written unflagged through the real handler;
++  returns [page-uuid block-uuid]."
++  [self & [title]]
++  (p/let [page (request! self "POST" "/semantic/pages" {:title (or title "Notes")} signed)
++          page-id (get-in page [:body :uuid])
++          a (str (random-uuid))
++          tree (request! self "POST" "/semantic/block-trees" {:target-id page-id :blocks [{:uuid a :title "A"}]} signed)]
++    (is (= 201 (:status page)) (str (:body page)))
++    (is (= 201 (:status tree)) (str (:body tree)))
++    [page-id a]))

@@ -1,0 +1,99 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/storage.cljs b/deps/db-sync/src/logseq/db_sync/storage.cljs
+index f1edc3d..0b772c3 100644
+--- a/deps/db-sync/src/logseq/db_sync/storage.cljs
++++ b/deps/db-sync/src/logseq/db_sync/storage.cljs
+@@ -220,26 +220,25 @@
+           db-schema/schema)))
+ 
+ (def snapshot-uploading-meta-key
+-  "The sync_meta key the snapshot upload sets to true while it imports a graph's rows, and back to
+-  false when it finishes (worker.handler.sync). repair-schema! reads it, so both use this one key."
++  "The sync_meta key the snapshot upload sets to true when a reset request starts and back to false
++  when the finishing request ends (worker.handler.sync). The reset's own reset-import! deletes
++  sync_meta, so the flag does not survive the first request's import."
+   :snapshot-uploading?)
+ 
+ (defn repair-schema!
+   "Restores the built-in attributes' schema on an opened `conn`, as the app does on every open. A
+   graph uploaded from the app keeps the app's stored schema, where the upload's re-added datoms can
+   leave a many attribute (:block/closed-value-property) at cardinality one. Compares in memory and
+-  transacts (one logged tx) only when something differs. Skipped while a snapshot upload is still
+-  importing rows, since the graph is incomplete then. The upload's reset clears that flag, so an
+-  open between the upload's requests can still meet a partly imported graph: a repair that fails
+-  there is skipped, and the open answers as it would without the repair. The next open after the
+-  upload finishes repairs."
+-  [sql conn]
+-  (when-not (= "true" (str (get-meta sql snapshot-uploading-meta-key)))
+-    (when-let [diffs (seq (schema-drift @conn))]
+-      (try
+-        (d/transact! conn (vec diffs))
+-        (catch :default e
+-          (js/console.warn "schema repair skipped:" (ex-message e))))))
++  transacts (one logged tx) only when something differs. An open between a snapshot upload's
++  requests can meet a partly imported graph, where the transact fails: the repair is skipped, writes
++  nothing, and the open answers as it would without the repair. The next open after the upload
++  finishes repairs."
++  [_sql conn]
++  (when-let [diffs (seq (schema-drift @conn))]
++    (try
++      (d/transact! conn (vec diffs))
++      (catch :default e
++        (js/console.warn "schema repair skipped:" (ex-message e)))))
+   conn)
+ 
+ (defn open-conn
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
+index 9694557..f3e2afe 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_uploaded_graph_schema_test.cljs
+@@ -183,6 +183,50 @@
+           (p/catch #(is false (str % (some-> % .-stack))))
+           (p/finally done)))))
+ 
++;; The upload's own reset (reset-import!) deletes sync_meta, so the snapshot-uploading flag the reset
++;; request sets is gone before any row is imported, and an open between the upload's requests always
++;; tries the repair. What keeps that open safe is the repair's catch, at every point of the upload.
++(deftest an-open-at-any-point-of-an-upload-answers-test
++  ;; Class sweep over where the upload is split. While rows are missing the repair fails, is
++  ;; skipped and writes nothing. Once every row is in but the finishing request hasn't come, the
++  ;; repair succeeds early, which is the same tx the first open after the upload would write. Either
++  ;; way the finishing request succeeds and the graph opens whole, with the schema repaired.
++  (async done
++    (-> (p/with-redefs [sync-handler/<set-graph-ready-for-use! (fn [& _] (p/resolved true))]
++          (p/doseq [fraction [0.02 0.25 0.5 0.75 0.98 1]]
++            (let [client (d/create-conn db-schema/schema)
++                  _ (d/transact! client (sqlite-create-graph/build-db-initial-data "{}"))
++                  checksum (sync-checksum/recompute-checksum @client)
++                  rows (upload-rows client)
++                  [part1 part2] (split-at (int (* fraction (count rows))) rows)
++                  sql (memory-sql)
++                  self #js {:sql sql :conn nil :schema-ready false :env #js {"DB" nil "TIMEZONE" "UTC"}}]
++              (testing (str "split at " fraction " of " (count rows) " rows")
++                (p/let [first-part (upload-request! self part1 true false nil)
++                        flag (storage/get-meta sql storage/snapshot-uploading-meta-key)
++                        t-before (tx-log-t sql)
++                        opened (try (sync-handler/current-checksum self) :opened
++                                    (catch :default e (str "open failed: " (ex-message e))))
++                        t-after-open (tx-log-t sql)
++                        _ (set! (.-conn self) nil)
++                        second-part (upload-request! self part2 false true checksum)
++                        after #js {:sql sql :conn nil :schema-ready false :env #js {"TIMEZONE" "UTC"}}
++                        after-checksum (sync-handler/current-checksum after)]
++                  (is (= 200 (:status first-part)) (str first-part))
++                  (is (nil? flag) "the reset request's flag is gone once its rows are imported")
++                  (is (= :opened opened) "an open between the upload's requests answers")
++                  (if (seq part2)
++                    (is (= t-before t-after-open) "an open of a partly imported graph writes nothing")
++                    (is (= (inc t-before) t-after-open) "an open of a whole graph repairs it before the upload finishes"))
++                  (is (= 200 (:status second-part)) (str second-part))
++                  (is (= checksum after-checksum) "the graph's checksum is the one the upload sent")
++                  (is (= (count (d/datoms @client :eavt)) (count (d/datoms @(.-conn after) :eavt)))
++                      "the graph opens whole")
++                  (is (= :db.cardinality/many (cardinality @(.-conn after) :block/closed-value-property))
++                      "the schema is repaired"))))))
++        (p/catch #(is false (str % (some-> % .-stack))))
++        (p/finally done))))
++
+ ;; ---------------------------------------------------------------------------------------------
+ ;; Edit stamps on an uploaded graph
+ 

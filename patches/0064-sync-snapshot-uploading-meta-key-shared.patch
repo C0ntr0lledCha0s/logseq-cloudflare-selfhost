@@ -1,0 +1,62 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/storage.cljs b/deps/db-sync/src/logseq/db_sync/storage.cljs
+index 8ccfc2e..f1edc3d 100644
+--- a/deps/db-sync/src/logseq/db_sync/storage.cljs
++++ b/deps/db-sync/src/logseq/db_sync/storage.cljs
+@@ -219,6 +219,11 @@
+                 (assoc v :db/ident k))))
+           db-schema/schema)))
+ 
++(def snapshot-uploading-meta-key
++  "The sync_meta key the snapshot upload sets to true while it imports a graph's rows, and back to
++  false when it finishes (worker.handler.sync). repair-schema! reads it, so both use this one key."
++  :snapshot-uploading?)
++
+ (defn repair-schema!
+   "Restores the built-in attributes' schema on an opened `conn`, as the app does on every open. A
+   graph uploaded from the app keeps the app's stored schema, where the upload's re-added datoms can
+@@ -229,7 +234,7 @@
+   there is skipped, and the open answers as it would without the repair. The next open after the
+   upload finishes repairs."
+   [sql conn]
+-  (when-not (= "true" (str (get-meta sql :snapshot-uploading?)))
++  (when-not (= "true" (str (get-meta sql snapshot-uploading-meta-key)))
+     (when-let [diffs (seq (schema-drift @conn))]
+       (try
+         (d/transact! conn (vec diffs))
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/sync.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/sync.cljs
+index e272555..1879280 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/sync.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/sync.cljs
+@@ -23,7 +23,6 @@
+ ;; (def ^:private snapshot-cache-control "private, max-age=300")
+ (def ^:private snapshot-content-type "application/transit+json")
+ (def ^:private snapshot-content-encoding "gzip")
+-(def ^:private snapshot-uploading-meta-key :snapshot-uploading?)
+ (def ^:private large-tx-min-items 500)
+ (def ^:private large-tx-max-chunk-items 500)
+ ;; 10m
+@@ -66,7 +65,7 @@
+ 
+ (defn snapshot-upload-finished? [^js self]
+   (ensure-schema! self)
+-  (not= "true" (storage/get-meta (.-sql self) snapshot-uploading-meta-key)))
++  (not= "true" (storage/get-meta (.-sql self) storage/snapshot-uploading-meta-key)))
+ 
+ (defn <ready-for-sync?
+   [^js self graph-id]
+@@ -912,13 +911,13 @@
+           (p/catch
+            (p/let [_ (ensure-schema! self)
+                    _ (when reset?
+-                       (storage/set-meta! (.-sql self) snapshot-uploading-meta-key true))
++                       (storage/set-meta! (.-sql self) storage/snapshot-uploading-meta-key true))
+                    _ (when reset?
+                        (<set-graph-ready-for-use! self graph-id false))
+                    stream (maybe-decompress-stream stream encoding)
+                    count (import-snapshot-stream! self stream reset?)
+                    _ (when finished?
+-                       (storage/set-meta! (.-sql self) snapshot-uploading-meta-key false))
++                       (storage/set-meta! (.-sql self) storage/snapshot-uploading-meta-key false))
+                    _ (when finished?
+                        (when (seq checksum-param)
+                          (storage/set-initial-checksum! (.-sql self) checksum-param)))
