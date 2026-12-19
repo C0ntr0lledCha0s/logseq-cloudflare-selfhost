@@ -246,7 +246,7 @@ describe("get_sync_status", () => {
     const index = new FakeVectorIndex();
     const indexEnv = { ...env, SYNC: both } as Env;
     const runOnce = async () => {
-      await runIndexer({ env: indexEnv, graphs: new GraphStore(env.DB, env.GRAPH_TOKEN_KEY), store: new SemanticStore(env.DB), bindings: { embedder: new FakeEmbedder(), index, maxVectors: 10_000 } });
+      await runIndexer({ env: indexEnv, graphs: new GraphStore(env.DB, env.GRAPH_TOKEN_KEY), store: new SemanticStore(env.DB), bindings: { embedder: new FakeEmbedder(), index, maxVectors: 10_000, dailySectionBlocks: 4_000 } });
       await env.DB.exec("UPDATE semantic_state SET lease_until = 0");
     };
     const answer = async () => {

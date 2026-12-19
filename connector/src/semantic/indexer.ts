@@ -3,7 +3,6 @@ import type { GraphStore } from "../graphs";
 import { SyncError, SyncStoppedError, syncFetch } from "../sync";
 import {
   DAILY_EMBED_CHUNKS,
-  DAILY_SECTION_BLOCKS,
   DIMENSIONS,
   LEASE_MS,
   ORPHAN_BATCH,
@@ -30,8 +29,11 @@ import { type IndexState, ORPHANED_ERROR, type PageRefusal, type SectionCommit, 
 
 /** The section step's error while the day's chunks are spent; it clears on the first run it doesn't block. */
 export const DAILY_BUDGET_ERROR = "daily embedding budget reached; continues after 00:00 UTC";
-/** The section step's error once the day's block rows are written (DAILY_SECTION_BLOCKS). */
+/** The section step's error once the day's block rows are written (`bindings.dailySectionBlocks`). */
 export const DAILY_BLOCKS_ERROR = "daily section write budget reached; continues after 00:00 UTC";
+/** The section step's error while that budget is 0. */
+export const SECTIONS_PAUSED_ERROR =
+  "section writes are paused: connector.semanticSearch.dailySectionBlocks is 0; set it above 0 and deploy to carry on (README 11.11)";
 
 /** A failed Workers AI or Vectorize call: recorded on the graph and retried by the next run. */
 export class BindingError extends Error {
@@ -125,7 +127,7 @@ interface SectionResult {
 
 /** A state the section step set that a feed page carries over: `full`, or a daily budget's error. */
 function heldBySectionStep(state: IndexState): boolean {
-  return state.status === "full" || (state.status === "building" && (state.error === DAILY_BUDGET_ERROR || state.error === DAILY_BLOCKS_ERROR));
+  return state.status === "full" || (state.status === "building" && (state.error === DAILY_BUDGET_ERROR || state.error === DAILY_BLOCKS_ERROR || state.error === SECTIONS_PAUSED_ERROR));
 }
 
 /**
@@ -348,7 +350,11 @@ class Run {
       const pageBlocks =
         retiredIds.length +
         [...changed, ...restamped].reduce((n, b) => n + b.c.members.filter((uuid) => sectionOf.get(uuid) !== b.vectorId).length, 0);
-      if (pageBlocks > 0 && inputs.blocksToday + blocks + pageBlocks > DAILY_SECTION_BLOCKS) {
+      // The day's first page is taken even when it alone passes the budget (a 3,000-row page being
+      // rebuilt writes up to 6,000), or it would wait for ever. A budget of 0 takes none.
+      const written = inputs.blocksToday + blocks;
+      const budget = bindings.dailySectionBlocks;
+      if (pageBlocks > 0 && (budget === 0 || (written > 0 && written + pageBlocks > budget))) {
         stop = "blocks";
         break;
       }
@@ -407,7 +413,7 @@ class Run {
     result.sections = taken.length;
     result.refused = refusals.length;
     if (stop === "budget") return this.settle(result, "building", DAILY_BUDGET_ERROR);
-    if (stop === "blocks") return this.settle(result, "building", DAILY_BLOCKS_ERROR);
+    if (stop === "blocks") return this.settle(result, "building", bindings.dailySectionBlocks === 0 ? SECTIONS_PAUSED_ERROR : DAILY_BLOCKS_ERROR);
     if (fullError !== null) return this.settle(result, "full", fullError);
     const ready = state.cursor === null && (await store.pendingReady(graphId));
     return this.settle(result, ready ? "ready" : "building", null);

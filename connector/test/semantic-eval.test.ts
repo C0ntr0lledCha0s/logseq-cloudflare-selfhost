@@ -169,7 +169,7 @@ describe("semantic search evaluation", () => {
     }
     const deps = { env: evalEnv(), graphs: new GraphStore(env.DB, env.GRAPH_TOKEN_KEY), store: new SemanticStore(env.DB) };
     for (let i = 0; i < 5; i++) {
-      await runIndexer({ ...deps, bindings: { embedder, index, maxVectors: 1000 } });
+      await runIndexer({ ...deps, bindings: { embedder, index, maxVectors: 1000, dailySectionBlocks: 4_000 } });
       await env.DB.exec("UPDATE semantic_state SET lease_until = 0");
     }
     expect((await deps.store.state(GRAPH_ID))?.status).toBe("ready");

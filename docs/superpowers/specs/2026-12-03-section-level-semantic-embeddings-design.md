@@ -263,6 +263,8 @@ About 100 changed blocks on about 15–25 pages: about 25–75 chunk embeddings 
 
 **Daily block-write budget (as built, LC-146).** The section step counts the block rows it writes (a block's section id set, a retired row deleted) in `semantic_state.blocks_today`, beside `embeds_today`, and stops for the day at `DAILY_SECTION_BLOCKS` = 4,000 across graphs with status `building` and `daily section write budget reached; continues after 00:00 UTC`. A page that writes no block row (an edit inside a built section) is never held. So a day's section writes are about 20k rows: the deploy day is about 53k + 20k, and the rebuild of 10,580 blocks takes three UTC days instead of one, with search answering from the old block vectors for pages still waiting. The deploy no longer needs a time window.
 
+**The budget is a setting (owner, 2026-12-19).** `connector.semanticSearch.dailySectionBlocks` in `config/settings.json` (rendered as the var `SEMANTIC_DAILY_SECTION_BLOCKS`; `DAILY_SECTION_BLOCKS` is the default when it is left out) lets the owner pace a rebuild. 0 pauses it: no page that writes a block row is taken, the graph reads `building` with `section writes are paused: …`, search answers from the retired vectors, and an edit inside a built section still goes through. Any number above 0 works, because a page that alone passes the budget is taken as the day's first. Without that rule a page being rebuilt with more than 2,000 rows (up to 6,000 block rows for a 3,000-row page) would never have fitted the 4,000 default. `semantic_index_status` shows the number in use as `index.daily-section-blocks`.
+
 Neurons, with the count above: 1.30M characters is about 325k tokens, about 600 neurons for the whole rebuild, as estimated.
 
 ### 5.5 CPU

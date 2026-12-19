@@ -24,7 +24,9 @@ export const DAILY_EMBED_CHUNKS = 4_000;
  * block vector's row deleted. Each costs 2 to 3 D1 rows written with its indexes, so a rebuilt block
  * costs 4 to 5 and a day's section writes stay near 20k of the Free plan's 100k (LC-146: migration 0010
  * alone writes about 53k, and an unbounded rebuild of 10.6k blocks added as much again in the same
- * day). Above SECTION_PAGE_ROWS, so any page that is not refused fits a new day.
+ * day). This is the default: connector.semanticSearch.dailySectionBlocks in config/settings.json
+ * overrides it (SEMANTIC_DAILY_SECTION_BLOCKS), and 0 there pauses section writes. A page that alone
+ * writes more than the budget is taken as the day's first, so no budget above 0 holds a page for ever.
  */
 export const DAILY_SECTION_BLOCKS = 4_000;
 /** Pages with more indexed blocks than this are refused rather than sectioned (shared with the section builder). */
@@ -92,6 +94,8 @@ export interface SemanticBindings {
   embedder: Embedder;
   index: VectorIndex;
   maxVectors: number;
+  /** Block rows the section step may write a UTC day across graphs; 0 pauses it. */
+  dailySectionBlocks: number;
 }
 
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
@@ -116,7 +120,8 @@ export function workersAiEmbedder(ai: Ai): Embedder {
 
 /**
  * Semantic search's bindings, or null when it is off (none of AI, VECTORIZE and
- * SEMANTIC_MAX_VECTORS set). Throws `ConfigError` when only some are set or the cap is malformed,
+ * SEMANTIC_MAX_VECTORS set). Throws `ConfigError` when only some are set, or the cap or the optional
+ * SEMANTIC_DAILY_SECTION_BLOCKS is malformed,
  * so a half-rendered deploy fails closed like a missing secret.
  */
 export function semanticBindings(env: Env): SemanticBindings | null {
@@ -128,9 +133,14 @@ export function semanticBindings(env: Env): SemanticBindings | null {
   if (!POSITIVE_INTEGER.test(env.SEMANTIC_MAX_VECTORS)) {
     throw new ConfigError("SEMANTIC_MAX_VECTORS must be a positive integer");
   }
+  const daily = env.SEMANTIC_DAILY_SECTION_BLOCKS;
+  if (daily !== undefined && daily !== "0" && !POSITIVE_INTEGER.test(daily)) {
+    throw new ConfigError("SEMANTIC_DAILY_SECTION_BLOCKS must be 0 (paused) or a positive integer");
+  }
   return {
     embedder: workersAiEmbedder(env.AI),
     index: env.VECTORIZE,
     maxVectors: Number(env.SEMANTIC_MAX_VECTORS),
+    dailySectionBlocks: daily === undefined ? DAILY_SECTION_BLOCKS : Number(daily),
   };
 }

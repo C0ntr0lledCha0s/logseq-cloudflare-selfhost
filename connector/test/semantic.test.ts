@@ -29,7 +29,7 @@ import {
   workersAiEmbedder,
 } from "../src/semantic/config";
 import { documentText, parseFeedPage, toDocument, vectorId } from "../src/semantic/document";
-import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, runIndexer } from "../src/semantic/indexer";
+import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, SECTIONS_PAUSED_ERROR, runIndexer } from "../src/semantic/indexer";
 import {
   type MemoryOptions,
   type RankingSignal,
@@ -82,8 +82,8 @@ function semanticStore(): SemanticStore {
   return new SemanticStore(env.DB);
 }
 
-function bindings(maxVectors = 10_000): SemanticBindings {
-  return { embedder, index, maxVectors };
+function bindings(maxVectors = 10_000, dailySectionBlocks = DAILY_SECTION_BLOCKS): SemanticBindings {
+  return { embedder, index, maxVectors, dailySectionBlocks };
 }
 
 function testEnv(overrides: Partial<Env> = {}): Env {
@@ -91,14 +91,19 @@ function testEnv(overrides: Partial<Env> = {}): Env {
 }
 
 /** The env a deploy with semantic search renders: AI, VECTORIZE and the cap, backed by the fakes. */
-function semanticEnv(maxVectors = "10000"): Env {
+function semanticEnv(maxVectors = "10000", dailySectionBlocks?: string): Env {
   const ai = {
     run: async (_model: string, input: { text: string[] }) => ({
       shape: [input.text.length, DIMENSIONS],
       data: await embedder.embed(input.text),
     }),
   } as unknown as Ai;
-  return testEnv({ AI: ai, VECTORIZE: index as unknown as Vectorize, SEMANTIC_MAX_VECTORS: maxVectors });
+  return testEnv({
+    AI: ai,
+    VECTORIZE: index as unknown as Vectorize,
+    SEMANTIC_MAX_VECTORS: maxVectors,
+    ...(dailySectionBlocks === undefined ? {} : { SEMANTIC_DAILY_SECTION_BLOCKS: dailySectionBlocks }),
+  });
 }
 
 function run(maxVectors?: number, e: Env = testEnv()) {
@@ -345,6 +350,15 @@ describe("configuration", () => {
     expect(() => semanticBindings(testEnv({ VECTORIZE: {} as Vectorize, AI: {} as Ai }))).toThrow(/together/);
     expect(() => semanticBindings(semanticEnv("0"))).toThrow(/positive integer/);
     expect(() => semanticBindings(semanticEnv("1e3"))).toThrow(/positive integer/);
+  });
+
+  it("takes the daily section-write budget from SEMANTIC_DAILY_SECTION_BLOCKS: the default without it, 0 to pause, and a config error for anything else", () => {
+    expect(semanticBindings(semanticEnv())?.dailySectionBlocks).toBe(DAILY_SECTION_BLOCKS);
+    expect(semanticBindings(semanticEnv("10000", "0"))?.dailySectionBlocks).toBe(0);
+    expect(semanticBindings(semanticEnv("10000", "1500"))?.dailySectionBlocks).toBe(1500);
+    for (const bad of ["", "-1", "1.5", "1e3", "04", "many"]) {
+      expect(() => semanticBindings(semanticEnv("10000", bad)), bad).toThrow("SEMANTIC_DAILY_SECTION_BLOCKS must be 0 (paused) or a positive integer");
+    }
   });
 
   it("answers 500 to every request when the bindings are only half there", async () => {
@@ -802,7 +816,8 @@ const SEMANTIC_INDEX_STATUS_PIN = {
     "vectors": 0,
     "stored-blocks": 0,
     "stored-vectors": 0,
-    "max-vectors": 5000
+    "max-vectors": 5000,
+    "daily-section-blocks": 4000
   }
 }`,
   ready: `{
@@ -822,7 +837,8 @@ const SEMANTIC_INDEX_STATUS_PIN = {
     "vectors": 1,
     "stored-blocks": 2,
     "stored-vectors": 1,
-    "max-vectors": 5000
+    "max-vectors": 5000,
+    "daily-section-blocks": 4000
   }
 }`,
 };
@@ -925,7 +941,7 @@ describe("tools", () => {
       "indexed-blocks": 2,
       "listing-in-progress": null,
       error: null,
-      index: { model: "@cf/baai/bge-small-en-v1.5", dimensions: 384, "expected-dimensions": 384, vectors: 1, "stored-blocks": 2, "max-vectors": 5000 },
+      index: { model: "@cf/baai/bge-small-en-v1.5", dimensions: 384, "expected-dimensions": 384, vectors: 1, "stored-blocks": 2, "max-vectors": 5000, "daily-section-blocks": 4000 },
     });
     expect(typeof status["indexed-at"]).toBe("string");
   });
@@ -2448,8 +2464,8 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
   }
 
   /** A run with the given clock and cap, through the real indexer. */
-  function runAt(at: number, maxVectors = 10_000, store = semanticStore()) {
-    return runIndexer({ env: testEnv(), graphs: graphs(), store, bindings: bindings(maxVectors), now: () => at });
+  function runAt(at: number, maxVectors = 10_000, store = semanticStore(), dailySectionBlocks?: number) {
+    return runIndexer({ env: testEnv(), graphs: graphs(), store, bindings: bindings(maxVectors, dailySectionBlocks), now: () => at });
   }
 
   async function drain(graphId = WORK_ID, maxRuns = 40): Promise<number> {
@@ -2923,6 +2939,56 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(next?.blocks_today).toBe(10);
     });
 
+    // The budget is a setting (connector.semanticSearch.dailySectionBlocks), so the owner can slow a
+    // rebuild, speed it up, or pause it with 0.
+    it("a budget of 0 pauses the rebuild with its own error: no block row is written, search answers from the retired vectors, and a budget above 0 carries on", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const drain = async (budget: number) => {
+        for (let i = 0; i < 4; i++) {
+          await expireLeases();
+          await runAt(today, 10_000, semanticStore(), budget);
+        }
+      };
+      const seeded = await seed0008Era(WORK_ID, [{ title: "zz Era A", texts: Array.from({ length: 5 }, (_, i) => `zz a block ${i}`) }]);
+      await drain(0);
+      expect(await dirtyRows()).toEqual([{ page_uuid: seeded[0].pageId, refused: null }]);
+      expect(await retiredRows()).toEqual(seeded.map((r) => r.vectorId).sort());
+      const counted = await env.DB.prepare("SELECT blocks_today FROM semantic_state WHERE graph_id = ?").bind(WORK_ID).first<{ blocks_today: number }>();
+      expect(counted?.blocks_today).toBe(0);
+      expect(embedder.calls).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "building", error: SECTIONS_PAUSED_ERROR });
+      const paused = semanticEnv("10000", "0");
+      const body = JSON.parse((await callTool(paused, "semantic_search", { graph: "work", q: "a block 3", limit: 50 })).text);
+      expect(body.results.map((r: { uuid: string }) => r.uuid)).toContain(seeded[3].uuid);
+      const status = JSON.parse((await callTool(paused, "semantic_index_status", { graph: "work" })).text);
+      expect(status).toMatchObject({ status: "building", error: SECTIONS_PAUSED_ERROR, index: { "daily-section-blocks": 0 } });
+
+      await drain(1);
+      expect(await dirtyRows()).toEqual([]);
+      expect(await retiredRows()).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+    });
+
+    it("a page that alone writes more block rows than the budget is taken as the day's first, so no budget above 0 holds a page for ever", async () => {
+      const today = Date.UTC(2026, 11, 18, 12);
+      const texts = (p: string) => Array.from({ length: 5 }, (_, i) => `zz ${p} block ${i}`);
+      const seeded = await seed0008Era(WORK_ID, [{ title: "zz Era A", texts: texts("a") }, { title: "zz Era B", texts: texts("b") }]);
+      const pages = [...new Set(seeded.map((r) => r.pageId))].sort();
+      const drain = async (at: number) => {
+        for (let i = 0; i < 4; i++) {
+          await expireLeases();
+          await runAt(at, 10_000, semanticStore(), 4);
+        }
+      };
+      // Each page writes 10 block rows against a budget of 4: one page a day.
+      await drain(today);
+      expect(await dirtyRows()).toEqual([{ page_uuid: pages[1], refused: null }]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "building", error: DAILY_BLOCKS_ERROR });
+      await drain(today + DAY_MS);
+      expect(await dirtyRows()).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+    });
+
     it("an edit inside a built section counts no block rows: only rows whose section id changes are written", async () => {
       const today = Date.UTC(2026, 11, 18, 12);
       const day = new Date(today).toISOString().slice(0, 10);
@@ -2944,6 +3010,15 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       }
       expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
       expect(await read()).toBe(DAILY_SECTION_BLOCKS);
+      // The same while section writes are paused.
+      work.edit(first, "zz first note, edited again");
+      const embedsBefore = embedder.calls.length;
+      for (let i = 0; i < 3; i++) {
+        await expireLeases();
+        await runAt(today, 10_000, semanticStore(), 0);
+      }
+      expect(embedder.calls.length).toBe(embedsBefore + 1);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
     });
 
     it("stops at the daily budget with the visible error and status building; yesterday's count is ignored; clears the next day", async () => {

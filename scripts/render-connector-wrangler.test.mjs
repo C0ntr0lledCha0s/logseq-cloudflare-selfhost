@@ -126,6 +126,7 @@ test("semantic search off renders no AI, Vectorize, indexer cron or cap", () => 
   for (const key of ["ai", "vectorize"]) assert.equal(out[key], undefined, key);
   assert.deepEqual(out.triggers, { crons: [KB_INDEX_CRON] });
   assert.equal(out.vars?.SEMANTIC_MAX_VECTORS, undefined);
+  assert.equal(out.vars?.SEMANTIC_DAILY_SECTION_BLOCKS, undefined);
 });
 
 test("semantic search on adds the AI and Vectorize bindings, the cron and the cap", () => {
@@ -135,6 +136,7 @@ test("semantic search on adds the AI and Vectorize bindings, the cron and the ca
   assert.deepEqual(out.triggers, { crons: [KB_INDEX_CRON, SEMANTIC_CRON] });
   assert.equal(SEMANTIC_CRON, "* * * * *");
   assert.equal(out.vars.SEMANTIC_MAX_VECTORS, "13000");
+  assert.equal(out.vars.SEMANTIC_DAILY_SECTION_BLOCKS, "4000");
   // The rest of the config is as with it off.
   assert.deepEqual(out.d1_databases, render().d1_databases);
   assert.deepEqual(out.services, render().services);
@@ -146,6 +148,7 @@ test("semantic search keeps template vars and refuses a template that sets the c
     OTHER: "x",
     AUDIT_RETENTION_DAYS: "90",
     SEMANTIC_MAX_VECTORS: "13000",
+    SEMANTIC_DAILY_SECTION_BLOCKS: "4000",
   });
   assert.throws(
     () => render({ template: `{ "vars": { "SEMANTIC_MAX_VECTORS": "1" } }`, semanticSearch: true }),
@@ -180,6 +183,31 @@ test("semantic search on needs its settings, with a positive integer cap", () =>
   }
   // Off, the settings are not read.
   assert.doesNotThrow(() => render({ settings: { ...settings, connector: { ...connector, semanticSearch: undefined } } }));
+});
+
+test("the daily section-write budget is optional, 0 pauses the rebuild, and anything else must be a whole number", () => {
+  const connector = settings.connector;
+  const withBudget = (dailySectionBlocks) =>
+    render({
+      semanticSearch: true,
+      settings: { ...settings, connector: { ...connector, semanticSearch: { ...connector.semanticSearch, dailySectionBlocks } } },
+    });
+  // Left out, the var is not rendered and the connector uses its own default.
+  assert.equal(withBudget(undefined).vars.SEMANTIC_DAILY_SECTION_BLOCKS, undefined);
+  assert.equal(withBudget(0).vars.SEMANTIC_DAILY_SECTION_BLOCKS, "0");
+  assert.equal(withBudget(1500).vars.SEMANTIC_DAILY_SECTION_BLOCKS, "1500");
+  for (const bad of [-1, 1.5, "4000", null, true]) {
+    assert.throws(() => withBudget(bad), /dailySectionBlocks must be 0 \(paused\) or a positive integer/, String(bad));
+  }
+  assert.throws(
+    () => render({ template: `{ "vars": { "SEMANTIC_DAILY_SECTION_BLOCKS": "1" } }`, semanticSearch: true }),
+    /must not set SEMANTIC_DAILY_SECTION_BLOCKS/,
+  );
+});
+
+test("the committed daily section-write budget stays inside the Free plan's rows written", () => {
+  // About 5 D1 rows written a block (semantic.test.ts pins 4 to 5.2), against 100k a day for the account.
+  assert.ok(settings.connector.semanticSearch.dailySectionBlocks * 5 <= 50_000);
 });
 
 test("semanticSearch must be a boolean", () => {

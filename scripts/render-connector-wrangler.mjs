@@ -74,7 +74,7 @@ function stripTrailingCommas(text) {
 
 /**
  * The deploy config, with AUDIT_RETENTION_DAYS from `connector.auditRetentionDays`. With `semanticSearch` true it adds the Workers AI and Vectorize bindings, the
- * indexer's cron and the SEMANTIC_MAX_VECTORS cap; with false, none of them, so the connector has no
+ * indexer's cron, the SEMANTIC_MAX_VECTORS cap and, when set, SEMANTIC_DAILY_SECTION_BLOCKS; with false, none of them, so the connector has no
  * semantic tools and no cron.
  */
 export function renderConnectorWrangler({ template, settings, hostname, tofuOutputs, semanticSearch }) {
@@ -130,6 +130,16 @@ export function renderConnectorWrangler({ template, settings, hostname, tofuOutp
     ];
     cfg.triggers.crons.push(SEMANTIC_CRON);
     cfg.vars = { ...cfg.vars, SEMANTIC_MAX_VECTORS: String(maxVectors) };
+    // Optional: block rows the section step writes a UTC day (0 pauses it). Left out, the connector
+    // uses DAILY_SECTION_BLOCKS in connector/src/semantic/config.ts.
+    if (cfg.vars && "SEMANTIC_DAILY_SECTION_BLOCKS" in cfg.vars) throw new Error("the template must not set SEMANTIC_DAILY_SECTION_BLOCKS");
+    const dailyBlocks = semantic.dailySectionBlocks;
+    if (dailyBlocks !== undefined) {
+      if (!Number.isSafeInteger(dailyBlocks) || dailyBlocks < 0) {
+        throw new Error("settings.connector.semanticSearch.dailySectionBlocks must be 0 (paused) or a positive integer");
+      }
+      cfg.vars = { ...cfg.vars, SEMANTIC_DAILY_SECTION_BLOCKS: String(dailyBlocks) };
+    }
   }
 
   return `${JSON.stringify(cfg, null, 2)}\n`;
