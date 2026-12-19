@@ -125,6 +125,6 @@ Only when the owner asks.
 
 ## 5. Privacy
 
-- Content tagged Private never comes back through the connector. Don't try to reach it another way.
+- Page, block, backlink, reference and tag-object reads and both searches leave out content tagged Private (or a tag extending it) and everything on or under it; a Private page or block reads as not found. A visible block's text can still name a Private page it links. Don't try to reach Private content another way.
 - End-to-end encrypted graphs refuse titles and queries; say so rather than guessing.
 - Don't copy personal data, financial details or anything the owner marks confidential into notes unless they ask.
