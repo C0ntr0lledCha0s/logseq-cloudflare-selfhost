@@ -109,12 +109,14 @@ const ACCESS_CHECK = "access = 'read' OR access = 'write-no-delete' OR access = 
  * the schema table, so they grow with every later migration's tables, indexes and triggers: here they
  * run on a database with every migration applied, 0010 included (15 more schema rows: 3 tables, their
  * 3 automatic primary-key indexes, 5 indexes and 4 triggers). The other three do not depend on them.
+ * The workerd that miniflare 5.20261216.0 runs meters the two schema statements a little lower than
+ * the one the header was measured on (26/0 and 81/11 on 0008's schema).
  */
 const MIGRATION_0008_COST: [number, number][] = [
   [1, 4], // CREATE TABLE service_tokens_new
   [2, 6], // INSERT ... SELECT: each row and its primary-key and name index entries
-  [42, 0], // DROP TABLE service_tokens: 27 on 0008's schema, plus one per later schema row
-  [145, 19], // ALTER TABLE ... RENAME: schema rows rewritten (86/12 on 0008's schema)
+  [41, 0], // DROP TABLE service_tokens: 26 on 0008's schema, plus one per later schema row
+  [140, 18], // ALTER TABLE ... RENAME: schema rows rewritten (81/11 on 0008's schema)
   [6, 3], // CREATE UNIQUE INDEX service_tokens_hash
 ];
 

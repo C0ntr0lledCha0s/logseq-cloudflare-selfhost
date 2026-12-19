@@ -52,6 +52,13 @@ jobs:
           npm ci
           npm test
 
+      # Known advisories in either lockfile, high or critical. A failure here is usually a new advisory
+      # rather than this change: refresh the lockfile (npm audit fix) or take Dependabot's PR.
+      - name: Audit dependencies
+        run: |
+          npm audit --audit-level=high
+          npm --prefix connector audit --audit-level=high
+
       - name: Fetch patched upstream
         run: |
           scripts/fetch-upstream.sh .upstream "$UPSTREAM_REF_INPUT"
