@@ -904,7 +904,7 @@ describe("refusals keep the pages their read found", () => {
   });
 });
 
-describe("Private content (LC-145, patch 0064)", () => {
+describe("Private content (LC-145, patch 0067)", () => {
   // Reads leave Private content out, but writes and deletes still reach it, so a snapshot read that
   // can't see all of what the write overwrites or removes refuses the call, naming the entry.
   // semantic_private_reads_test (outlines-say-when-private-blocks-are-left-out) pins that the server
@@ -1014,7 +1014,7 @@ describe("Private content (LC-145, patch 0064)", () => {
     }
   });
 
-  it("PRIVATE_OMITTED is the key patch 0064's outline reads document, so the delete refusal reads what the server sends", () => {
+  it("PRIVATE_OMITTED is the key patch 0067's outline reads document, so the delete refusal reads what the server sends", () => {
     // semantic_private_reads_test pins that the server sets :private-omitted; the vendored route
     // descriptions come from the same patch, so a rename on either side fails here.
     expect(PRIVATE_OMITTED).toBe("private-omitted");
@@ -1290,7 +1290,7 @@ describe("contract", () => {
     // r2-correctness-3: refresh_refs with apply rewrote a Private block's title and echoed its text,
     // but the documented exceptions named only inserts, moves and tag or property deletes. The list is
     // derived from SNAPSHOT_PLAN, so a write that can't be refused for Private content must be named.
-    // Patch 0064's reads that leave Private content out, so a write whose snapshot reads with one of them
+    // Patch 0067's reads that leave Private content out, so a write whose snapshot reads with one of them
     // is refused when its target reads as not found. Every other source runs no Private check.
     const privateFiltering = new Set(["getBlocks", "getPage", "getPageOutline"]);
     const unchecked = Object.entries(SNAPSHOT_PLAN)

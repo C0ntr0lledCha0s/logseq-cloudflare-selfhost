@@ -3,7 +3,7 @@ title: Contract wording that says content is protected must list exactly which c
 area: connector
 tags: [contract, private, server-instructions, connector-help, wording, snapshot-plan]
 seen:
-  - 2026-12-19 – LC-145, patch 0064 (r2-correctness-3 reworded twice and still open after the targeted re-check)
+  - 2026-12-19 – LC-145, patch 0067 (r2-correctness-3 reworded twice and still open after the targeted re-check)
 promoted_to: []
 ---
 

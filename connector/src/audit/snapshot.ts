@@ -8,7 +8,7 @@ import { type GraphAccess, graphFetch } from "../tools/semantic";
  * something, `audited()` reads it with one GET through the same graph token and stores the server's
  * JSON as the row's `before`: `{source, truncated?, e2ee?, error?, data}`. A block or page delete must
  * keep its whole subtree, so one that can't be read in full (Private blocks under it included) is
- * refused, naming the entry. Reads leave Private content out (patch 0064) but writes reach it, so an
+ * refused, naming the entry. Reads leave Private content out (patch 0067) but writes reach it, so an
  * overwrite of a block the read doesn't return, or of a page getPage answers 404 for, is refused too,
  * and so is one naming more blocks than getBlocks reads (100); any other write keeps a cut-down snapshot or the read's error and goes ahead. Dry runs keep nothing, and only a delete's dry run reads (to be refused as the real call would be).
  */
@@ -23,7 +23,7 @@ export const SNAPSHOT_MAX_BYTES = 100 * 1024;
 const SNAPSHOT_MAX_LABEL = `${SNAPSHOT_MAX_BYTES / 1024} KB`;
 /**
  * The key an outline (getPageOutline, getBlocks view=outline) sets, true, when a Private block sits
- * anywhere under its page or root block (patch 0064). The outline leaves such blocks out, but a
+ * anywhere under its page or root block (patch 0067). The outline leaves such blocks out, but a
  * delete still removes them.
  */
 export const PRIVATE_OMITTED = "private-omitted";
@@ -299,7 +299,7 @@ const OVERWRITE_UNKEPT = ", so what the write would overwrite can't be kept; not
 
 /**
  * Refuses a block write when the read didn't return a block it names: getBlocks hides Private blocks
- * (patch 0064) and blocks under a deleted (Recycle bin) or hidden ancestor, which the write still
+ * (patch 0067) and blocks under a deleted (Recycle bin) or hidden ancestor, which the write still
  * finds, so a delete would remove and an overwrite would change what the snapshot can't keep.
  */
 function checkFound(read: Read, outcome = "; nothing was deleted"): void {

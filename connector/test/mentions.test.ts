@@ -323,7 +323,7 @@ describe("get_mention in the contract", () => {
   });
 
   it("says a Private mention is refused as not found (LC-145), in the description and connector_help", async () => {
-    // getBlocks lists Private ids under missing (patch 0064), so get_mention refuses them as not found.
+    // getBlocks lists Private ids under missing (patch 0067), so get_mention refuses them as not found.
     const tool = (await rpc(testEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "get_mention");
     for (const [where, text] of [["description", tool.description as string], ["connector_help", MENTION_HELP]]) {
       expect(text, where).toMatch(/a mention on a Private page,? or under a Private block,? is refused as not found/i);

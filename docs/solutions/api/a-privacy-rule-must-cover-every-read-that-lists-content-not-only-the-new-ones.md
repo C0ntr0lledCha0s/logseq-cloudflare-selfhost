@@ -4,7 +4,7 @@ area: api
 tags: [private, search, read-path, privacy, datalog, backlinks, get-block, list-tasks]
 seen:
   - 2026-12-18 – LC-141 (raised 2026-11-30)
-  - 2026-12-19 – LC-145, patch 0064 (the follow-up sweep; review found four more leaking reads)
+  - 2026-12-19 – LC-145, patch 0067 (the follow-up sweep; review found four more leaking reads)
 promoted_to: ["REVIEW.md"]
 ---
 
@@ -20,9 +20,9 @@ The Private rule (`datalog/private-ids`, patch 0039) was written for `datalogQue
 
 `patches/0063-semantic-search-leaves-out-private-content.patch` adds `datalog/private-pred`, a memoised per-request `private?` built on `named-queries/private-fn`, which answers as `(contains? (private-ids db) e)` does without building the whole set. `search-results` drops every match it marks private. The check runs only on titles that matched, after the cheap type and hidden filters, and walks up each match's parent and page edges once per request, so its cost follows the matches, not the graph. The regression test (`semantic_search_private_test.cljs`) seeds a Private page, a page with a tag extending Private, a Private block with a child and grandchild, and a recycled page, through the real handler, and failed on all five assertions before the fix.
 
-## Second occurrence: LC-145 (patch 0064)
+## Second occurrence: LC-145 (patch 0067)
 
-The "still to check" list above was real. A repro through the real handlers failed 12 of 13 assertions: `getPageBacklinks`, `listPageReferences`, `listTagObjects`, `getBlock`, `getBlocks`, `getPageOutline`, `getPage`, `listPageBlocks` and `listPages` all answered 200 with Private text. The list was incomplete, though: review then found `listTasks` and `list_favorites` still returning Private tasks, a visible block's node property whose value is a Private block (the value's full text comes back), `refreshRefs` previews (before and after text, and title resolution), `suggest_links` echoing a dropped page's title, and a visible block whose text links `[[Private page]]`. Patch 0064 adds `find-readable-entity` (`find-visible-entity` minus `private?`) so by-UUID reads answer 404 as hidden, not 403, and puts `private?` in `indexed-reference-response` before `take` so cursors and totals stay right.
+The "still to check" list above was real. A repro through the real handlers failed 12 of 13 assertions: `getPageBacklinks`, `listPageReferences`, `listTagObjects`, `getBlock`, `getBlocks`, `getPageOutline`, `getPage`, `listPageBlocks` and `listPages` all answered 200 with Private text. The list was incomplete, though: review then found `listTasks` and `list_favorites` still returning Private tasks, a visible block's node property whose value is a Private block (the value's full text comes back), `refreshRefs` previews (before and after text, and title resolution), `suggest_links` echoing a dropped page's title, and a visible block whose text links `[[Private page]]`. Patch 0067 adds `find-readable-entity` (`find-visible-entity` minus `private?`) so by-UUID reads answer 404 as hidden, not 403, and puts `private?` in `indexed-reference-response` before `take` so cursors and totals stay right.
 
 The fix also changed what the connector can do. A pre-read that goes through `getBlocks` now lists a Private id as missing, so `delete_block` and `delete_page` on Private content are refused with a "hidden, in the Recycle bin or not found" error that does not say Private, and `suggest_links` reports a page made Private as "deleted". A read filter silently changes every caller that uses a read as a pre-check (audit snapshots, verify read-backs), so grep the connector for callers of each filtered route.
 
