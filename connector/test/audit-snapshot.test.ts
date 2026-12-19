@@ -1,10 +1,13 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import committedManifest from "../tools-manifest.json";
+import openapi from "../vendor/openapi.json";
 import { AuditLog } from "../src/audit/log";
 import { PRIVATE_OMITTED, SNAPSHOT_MAX_BYTES, SNAPSHOT_PLAN, snapshotClassFor } from "../src/audit/snapshot";
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
+import { SKILL_FILES } from "../src/skill/generated";
+import { SERVER_INSTRUCTIONS } from "../src/tools/handwritten";
 import outline from "./fixtures/audit/get-blocks-outline.json";
 import outlineTruncated from "./fixtures/audit/get-blocks-outline-truncated.json";
 import summary from "./fixtures/audit/get-blocks-summary.json";
@@ -392,15 +395,38 @@ describe("pre-reads", () => {
     }
   });
 
-  it("over 100 blocks: the first 100 are read, and the snapshot says it is truncated", async () => {
+  it("over 100 blocks: refused naming the first block past 100, nothing read or sent; exactly 100 go ahead", async () => {
+    // getBlocks reads 100 ids, so a block past the 100th could be Private (reads leave it out) and
+    // nothing it overwrites could be kept. Every write that can name more than 100 blocks: the 101st
+    // distinct UUID is named, by its index in the call. batch_update_blocks and the deletes take at
+    // most 100 by their schemas.
     const many = Array.from({ length: 101 }, (_, i) => `aaaaaaaa-0000-4000-8000-${String(i).padStart(12, "0")}`);
-    serve(echoBlocks);
+    const past = (at: string) =>
+      `${at}: ${many[100]} is past the 100 blocks a write's snapshot can read, so what the write would overwrite can't be kept; nothing was changed. Split the call into parts of at most 100 blocks`;
     const moves = [many.slice(0, 51), many.slice(51)].map((ids) => ({ "block-ids": ids, "target-id": J5, position: "last-child" }));
-    const { row } = await audited("batch_move_blocks", { body: { moves } });
+    const set = (ids: string[]) => ids.map((id) => ({ "block-id": id, "property-id": "Venue", value: "Hall" }));
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["batch_move_blocks", { body: { moves } }, past("moves[1].block-ids[49]")],
+      ["move_blocks", { body: { "block-ids": many, "target-id": J5, position: "last-child" } }, past("entry 100")],
+      ["batch_set_block_property", { body: { entries: set(many) } }, past("entry 100")],
+      ["batch_delete_block_property", { body: { entries: many.map((id) => ({ "block-id": id, "property-id": "Venue" })) } }, past("entry 100")],
+    ];
+    for (const [name, args, error] of cases) {
+      syncCalls = [];
+      serve(echoBlocks);
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(syncCalls, name).toEqual([]);
+    }
+    // The control: 100 blocks are read in one GET and the write goes ahead, its snapshot whole.
+    syncCalls = [];
+    serve(echoBlocks);
+    const { row } = await audited("batch_set_block_property", { body: { entries: set(many.slice(0, 100)) } });
     expect(row.status).toBe("ok");
     expect(gets()).toHaveLength(1);
     expect(gets()[0].ids).toBe(many.slice(0, 100).join(","));
-    expect(before(row)).toMatchObject({ source: "getBlocks", truncated: true });
+    expect(before(row).truncated).toBeUndefined();
   });
 
   it("a non-delete snapshot over the cap is cut down to the blocks' summaries, marked truncated", async () => {
@@ -937,7 +963,8 @@ describe("Private content (LC-145, patch 0064)", () => {
       ["batch_set_block_property", PRE_READS.batch_set_block_property.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
       ["batch_delete_block_property", PRE_READS.batch_delete_block_property.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1)],
       ["move_blocks", PRE_READS.move_blocks.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
-      ["batch_move_blocks", PRE_READS.batch_move_blocks.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1)],
+      // batch_move_blocks names the move and the id's place in it.
+      ["batch_move_blocks", PRE_READS.batch_move_blocks.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1).replace("entry 1", "moves[1].block-ids[0]")],
       // The entry that sets properties on B1 is the call's third.
       ["batch_insert_block_trees", PRE_READS.batch_insert_block_trees.args, { blocks: [], missing: [B1] }, unread(2, B1)],
       // With a page named by title that sets properties too, the blocks read is checked the same way.
@@ -956,6 +983,46 @@ describe("Private content (LC-145, patch 0064)", () => {
       expect(row, name).toMatchObject({ status: "refused", error, before: null });
       expect(writes(), name).toEqual([]);
     }
+  });
+
+  it("batch_move_blocks names the refused block by its move and its place in that move's block-ids", async () => {
+    // block-ids flatten across moves for the read; the refusal names moves[i].block-ids[j], not the
+    // flattened position, so the entry it names is one the call has.
+    const unread = (at: string, id: string) =>
+      `${at}: ${id} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+    const move = (ids: string[]) => ({ "block-ids": ids, "target-id": J5, position: "last-child" });
+    const cases: [Record<string, unknown>[], string[], string][] = [
+      [[move([B1, B2]), move([B3])], [B3], unread("moves[1].block-ids[0]", B3)],
+      [[move([B1]), move([B2, B3])], [B3], unread("moves[1].block-ids[1]", B3)],
+      [[move([B1, B2]), move([B3])], [B2], unread("moves[0].block-ids[1]", B2)],
+      // A block named twice is read once, under its first place.
+      [[move([B1]), move([B2]), move([B2])], [B2], unread("moves[1].block-ids[0]", B2)],
+    ];
+    for (const [moves, missing, error] of cases) {
+      syncCalls = [];
+      serve((path, url) =>
+        path === "/blocks"
+          ? Response.json({
+              blocks: (url.searchParams.get("ids") ?? "").split(",").filter((id) => !missing.includes(id)).map((uuid) => ({ uuid, title: "x" })),
+              missing,
+            })
+          : fixtures(path, url),
+      );
+      const { result } = await audited("batch_move_blocks", { body: { moves } });
+      expect(result, error).toEqual({ isError: true, text: error });
+      expect(writes(), error).toEqual([]);
+    }
+  });
+
+  it("PRIVATE_OMITTED is the key patch 0064's outline reads document, so the delete refusal reads what the server sends", () => {
+    // semantic_private_reads_test pins that the server sets :private-omitted; the vendored route
+    // descriptions come from the same patch, so a rename on either side fails here.
+    expect(PRIVATE_OMITTED).toBe("private-omitted");
+    const described = (id: string) =>
+      Object.values((openapi as any).paths as Record<string, Record<string, any>>)
+        .flatMap((ops) => Object.values(ops))
+        .find((op) => op?.operationId === id)?.description as string | undefined;
+    for (const id of ["getPageOutline", "getBlocks"]) expect(described(id), id).toContain(`${PRIVATE_OMITTED}: true`);
   });
 
   it("an overwrite of a page its getPage read answers 404 for is refused; other failures still go ahead", async () => {
@@ -1179,6 +1246,41 @@ describe("refresh_refs snapshot size", () => {
 });
 
 describe("contract", () => {
+  it("Private: the instructions, connector_help and skill say what is refused and what still reaches Private content", async () => {
+    // r2-correctness-3: a promise that every write changing Private content is refused overclaims;
+    // inserts and moves into Private content and tag or property deletes still reach it.
+    const help = (await call("connector_help", {})).text;
+    const skill = Object.values(SKILL_FILES).join("\n");
+    for (const [where, text] of [
+      ["instructions", SERVER_INSTRUCTIONS],
+      ["connector_help", help],
+      ["skill", skill],
+    ] as const) {
+      expect(text, where).not.toMatch(/writes and deletes that would change Private content are refused/i);
+      expect(text, where).toMatch(/inserts into Private content, moves into it and tag or property deletes still reach it/i);
+      expect(text, where).toMatch(/tagging something Private can't be undone through the connector/i);
+    }
+    expect(help).toContain("A batch_insert_block_trees entry with properties on a Private page or block, by title, date or UUID, is refused by the server, naming the entry");
+    expect(help).toContain("is past the 100 blocks a write's snapshot can read");
+    expect(help).toContain("batch_move_blocks names moves[i].block-ids[j]");
+    // The tools that can add a Private tag say it can't be undone here.
+    const e = testEnv();
+    const request = new Request("https://mcp.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const ctx = createExecutionContext();
+    const res = await mcpHandler(e, ctx)(request, e, ctx);
+    await waitOnExecutionContext(ctx);
+    const text = await res.text();
+    const json = text.includes("data: ") ? JSON.parse(text.split("\n").find((l) => l.startsWith("data: "))!.slice(6)) : JSON.parse(text);
+    const described = new Map<string, string>(json.result.tools.map((t: { name: string; description: string }) => [t.name, t.description]));
+    for (const name of ["set_block_property", "batch_set_block_property", "batch_insert_block_trees"]) {
+      expect(described.get(name), name).toMatch(/Tagging something Private can't be undone through the connector/);
+    }
+  });
+
   it("connector_help says what the log keeps and that a delete too large to snapshot is refused", async () => {
     const help = (await call("connector_help", {})).text;
     expect(help).toContain("Before an update, move, property change or delete, what it overwrote is kept in the log");
