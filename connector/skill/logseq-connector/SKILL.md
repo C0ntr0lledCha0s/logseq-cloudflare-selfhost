@@ -125,6 +125,6 @@ Only when the owner asks.
 
 ## 5. Privacy
 
-- Page, block, backlink, reference and tag-object reads and both searches leave out content tagged Private (or a tag extending it) and everything on or under it; a Private page or block reads as not found. A visible block's text can still name a Private page it links. Don't try to reach Private content another way.
+- Page, block, backlink, reference and tag-object reads and both searches leave out content tagged Private (or a tag extending it) and everything on or under it; a Private page or block reads as not found. A visible block's text can still name a Private page it links. Writes and deletes that would change Private content are refused, because the audit log can't keep what they overwrite: a delete of a visible block or page with Private blocks under it, and an update, move or property write on a block or page that reads as not found. Don't try to reach Private content another way; the owner changes it in Logseq.
 - End-to-end encrypted graphs refuse titles and queries; say so rather than guessing.
 - Don't copy personal data, financial details or anything the owner marks confidential into notes unless they ask.

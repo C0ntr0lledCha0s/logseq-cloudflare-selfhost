@@ -2,7 +2,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import committedManifest from "../tools-manifest.json";
 import { AuditLog } from "../src/audit/log";
-import { SNAPSHOT_MAX_BYTES, SNAPSHOT_PLAN, snapshotClassFor } from "../src/audit/snapshot";
+import { PRIVATE_OMITTED, SNAPSHOT_MAX_BYTES, SNAPSHOT_PLAN, snapshotClassFor } from "../src/audit/snapshot";
 import { GraphStore } from "../src/graphs";
 import { mcpHandler } from "../src/mcp";
 import outline from "./fixtures/audit/get-blocks-outline.json";
@@ -150,6 +150,13 @@ function gets(): SyncCall[] {
 /** A fake sync server: `get` answers GETs by path, every other request answers `write`. */
 function serve(get: (path: string, url: URL) => Response, write: () => Response = () => Response.json({ ok: true })): void {
   syncHandler = (request, url) => (request.method === "GET" ? get(url.pathname.slice(GRAPH.length), url) : write());
+}
+
+/** getBlocks' summaries for every id a read asks for (a block for each, none missing). */
+function echoBlocks(path: string, url: URL): Response {
+  if (path !== "/blocks") return fixtures(path, url);
+  const ids = (url.searchParams.get("ids") ?? "").split(",");
+  return Response.json({ blocks: ids.map((uuid) => ({ ...summary.blocks[0], uuid })), missing: [] });
 }
 
 /** One answer for each pre-read path, for tools that read before they write. */
@@ -337,7 +344,7 @@ describe("pre-reads", () => {
     ];
     for (const [args, ids] of cases) {
       syncCalls = [];
-      serve(fixtures);
+      serve(echoBlocks);
       const { row } = await audited("batch_move_blocks", args);
       expect(row.status).toBe("ok");
       expect(gets().map((c) => c.ids)).toEqual([ids]);
@@ -387,7 +394,7 @@ describe("pre-reads", () => {
 
   it("over 100 blocks: the first 100 are read, and the snapshot says it is truncated", async () => {
     const many = Array.from({ length: 101 }, (_, i) => `aaaaaaaa-0000-4000-8000-${String(i).padStart(12, "0")}`);
-    serve(fixtures);
+    serve(echoBlocks);
     const moves = [many.slice(0, 51), many.slice(51)].map((ids) => ({ "block-ids": ids, "target-id": J5, position: "last-child" }));
     const { row } = await audited("batch_move_blocks", { body: { moves } });
     expect(row.status).toBe("ok");
@@ -454,7 +461,11 @@ describe("pre-reads", () => {
         ],
       },
     };
-    serve((path, url) => (path === "/pages/Brand%20new" ? Response.json({ error: "page not found: Brand new" }, { status: 404 }) : fixtures(path, url)));
+    // getBlocks answers both UUIDs (a missing one would refuse the call).
+    const blocksRead = { blocks: [summary.blocks[0], { ...summary.blocks[0], uuid: J5, kind: "journal", title: "Nov 5th, 2026" }], missing: [] };
+    serve((path, url) =>
+      path === "/pages/Brand%20new" ? Response.json({ error: "page not found: Brand new" }, { status: 404 }) : path === "/blocks" ? Response.json(blocksRead) : fixtures(path, url),
+    );
     const { result, row } = await audited("batch_insert_block_trees", args);
     expect(result.isError, result.text).toBe(false);
     expect(row.status).toBe("ok");
@@ -467,7 +478,7 @@ describe("pre-reads", () => {
     expect(writes()).toHaveLength(1);
     expect(before(row)).toEqual({
       source: "getBlocks",
-      data: summary,
+      data: blocksRead,
       pages: [
         { page: "Meeting", source: "getPage", data: page },
         { page: "2026-11-05", source: "getPage", data: page },
@@ -714,7 +725,7 @@ describe("delete snapshots", () => {
   it("a UUID the read lists as missing (hidden, in the Recycle bin or gone) refuses the delete, naming the entry", async () => {
     // getBlocks hides a block under a deleted or hidden ancestor, but the delete still finds it, so
     // a delete of what can't be read is refused, as a page's 404 is.
-    const message = (i: number, id: string) => `entry ${i}: ${id} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`;
+    const message = (i: number, id: string) => `entry ${i}: ${id} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`;
     const cases: [string, Record<string, unknown>, unknown, string][] = [
       ["delete_blocks", { body: { "block-ids": [B1, B3] } }, { blocks: [outline.blocks[0]], missing: [B3] }, message(1, B3)],
       ["delete_block", { "block-id": B1 }, { blocks: [], missing: [B1] }, message(0, B1)],
@@ -867,6 +878,108 @@ describe("refusals keep the pages their read found", () => {
   });
 });
 
+describe("Private content (LC-145, patch 0064)", () => {
+  // Reads leave Private content out, but writes and deletes still reach it, so a snapshot read that
+  // can't see all of what the write overwrites or removes refuses the call, naming the entry.
+  // semantic_private_reads_test (outlines-say-when-private-blocks-are-left-out) pins that the server
+  // sets PRIVATE_OMITTED on an outline with a Private block anywhere under its page or root block.
+  const privateDelete = (i: number, id: string) =>
+    `entry ${i}: ${id} has Private blocks under it, which reads leave out, so its snapshot can't be whole; nothing was deleted`;
+
+  it("a delete whose outline left Private blocks out is refused naming the entry, dry run too, nothing sent", async () => {
+    const flagged = (block: (typeof outline.blocks)[number]) => ({ ...block, [PRIVATE_OMITTED]: true });
+    const cases: [string, Record<string, unknown>, unknown, string][] = [
+      ["delete_block", { "block-id": B1 }, { blocks: [flagged(outline.blocks[0])], missing: [] }, privateDelete(0, B1)],
+      // The second block carries the flag: it is the one named.
+      ["delete_blocks", PRE_READS.delete_blocks.args, { blocks: [outline.blocks[0], flagged(outline.blocks[1])], missing: [] }, privateDelete(1, B2)],
+      ["delete_blocks", { body: { "block-ids": [B1, B2], "dry-run": true } }, { blocks: [outline.blocks[0], flagged(outline.blocks[1])], missing: [] }, privateDelete(1, B2)],
+      ["delete_page", { "page-id": J5 }, { ...pageOutline, [PRIVATE_OMITTED]: true }, privateDelete(0, J5)],
+      ["delete_page", { "page-id": J5, "dry-run": true }, { ...pageOutline, [PRIVATE_OMITTED]: true }, privateDelete(0, J5)],
+    ];
+    for (const [name, args, response, error] of cases) {
+      syncCalls = [];
+      serve(() => Response.json(response));
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+    // The same outlines without the flag go ahead (the control).
+    for (const [name, args, response] of [
+      ["delete_block", { "block-id": B1 }, { blocks: [outline.blocks[0]], missing: [] }],
+      ["delete_page", { "page-id": J5 }, pageOutline],
+    ] as const) {
+      syncCalls = [];
+      serve(() => Response.json(response));
+      const { result } = await audited(name, args);
+      expect(result.isError, `${name}: ${result.text}`).toBe(false);
+      expect(writes(), name).toHaveLength(1);
+    }
+  });
+
+  it("a block a delete names that reads as missing is refused as maybe Private", async () => {
+    syncCalls = [];
+    serve(() => Response.json({ blocks: [], missing: [B1] }));
+    const { result } = await audited("delete_block", { "block-id": B1 });
+    expect(result.text).toBe(`entry 0: ${B1} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`);
+  });
+
+  it("an overwrite of a block the read lists as missing is refused naming the entry, for every getBlocks write", async () => {
+    // Each write that reads getBlocks' summaries before it overwrites: the last id it names reads as
+    // missing (Private, say), so nothing it would overwrite could be kept.
+    const unread = (i: number, id: string) =>
+      `entry ${i}: ${id} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+    const cases: [string, Record<string, unknown>, unknown, string][] = [
+      ["update_block", PRE_READS.update_block.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["batch_update_blocks", PRE_READS.batch_update_blocks.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      ["set_block_property", PRE_READS.set_block_property.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["delete_block_property", PRE_READS.delete_block_property.args, { blocks: [], missing: [B1] }, unread(0, B1)],
+      ["batch_set_block_property", PRE_READS.batch_set_block_property.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      ["batch_delete_block_property", PRE_READS.batch_delete_block_property.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1)],
+      ["move_blocks", PRE_READS.move_blocks.args, { blocks: [summary.blocks[0]], missing: [B2] }, unread(1, B2)],
+      ["batch_move_blocks", PRE_READS.batch_move_blocks.args, { blocks: [summary.blocks[1]], missing: [B1] }, unread(1, B1)],
+      // The entry that sets properties on B1 is the call's third.
+      ["batch_insert_block_trees", PRE_READS.batch_insert_block_trees.args, { blocks: [], missing: [B1] }, unread(2, B1)],
+      // With a page named by title that sets properties too, the blocks read is checked the same way.
+      [
+        "batch_insert_block_trees",
+        { body: { entries: [{ page: "Meeting", properties: { Venue: "Hall" } }, { "target-id": B2, properties: { Venue: "Library" } }] } },
+        { blocks: [], missing: [B2] },
+        unread(1, B2),
+      ],
+    ];
+    for (const [name, args, response, error] of cases) {
+      syncCalls = [];
+      serve((path, url) => (path === "/blocks" ? Response.json(response) : fixtures(path, url)));
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+  });
+
+  it("an overwrite of a page its getPage read answers 404 for is refused; other failures still go ahead", async () => {
+    for (const name of ["update_page", "promote_page_to_tag"] as const) {
+      syncCalls = [];
+      serve(() => Response.json({ error: "not found" }, { status: 404 }));
+      const { result, row } = await audited(name, PRE_READS[name].args);
+      const error = `entry 0: ${J5} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+      expect(result, name).toEqual({ isError: true, text: error });
+      expect(row, name).toMatchObject({ status: "refused", error, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+    // A page named by title for batch_insert_block_trees may not exist yet (the insert creates it),
+    // and tags and properties aren't Private-filtered, so their 404s are kept as the snapshot's error.
+    for (const name of ["update_tag", "update_property"] as const) {
+      syncCalls = [];
+      serve(() => Response.json({ error: "not found" }, { status: 404 }));
+      const { result, row } = await audited(name, PRE_READS[name].args);
+      expect(result.isError, name).toBe(false);
+      expect(before(row), name).toMatchObject({ error: "sync server error (HTTP 404): not found" });
+    }
+  });
+});
+
 describe("set_page_favorite (patch 0038)", () => {
   it("add and remove each read the whole favourites list first, with one GET of /favorites, and store it", async () => {
     for (const favorite of [true, false]) {
@@ -940,7 +1053,7 @@ describe("reorder_favorites (patch 0038)", () => {
 describe("dry runs of deletes", () => {
   it("a delete dry run is refused as the real call would be, and keeps no snapshot", async () => {
     const truncated = `entry 1: ${B2} has more descendants than the 2,000-block snapshot budget; delete it in parts`;
-    const missing = `entry 1: ${B3} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`;
+    const missing = `entry 1: ${B3} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`;
     const cases: [string, Record<string, unknown>, () => Response, RegExp | string][] = [
       ["delete_blocks", { body: { "block-ids": [B1, B2], "dry-run": true } }, () => Response.json(outlineTruncated), truncated],
       ["delete_blocks", { body: { "block-ids": [B1, B3], "dry-run": true } }, () => Response.json({ blocks: [outline.blocks[0]], missing: [B3] }), missing],
@@ -1016,7 +1129,7 @@ describe("delete_blank_blocks (patch 0056)", () => {
     serve(() => Response.json({ blocks: [summary.blocks[0]], missing: [B3] }));
     const { result, row } = await audited("delete_blank_blocks", apply([B1, B3]));
     expect(result.isError).toBe(true);
-    expect(result.text).toBe(`entry 1: ${B3} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`);
+    expect(result.text).toBe(`entry 1: ${B3} can't be read (Private, hidden, in the Recycle bin or not found); nothing was deleted`);
     expect(row).toMatchObject({ status: "refused", before: null });
     expect(writes()).toEqual([]);
   });
@@ -1072,7 +1185,9 @@ describe("contract", () => {
     expect(help).toContain(
       "A block or page delete whose subtree is over 2,000 blocks or 100 KB is refused, naming the entry (entry 1: <uuid> has more descendants than the 2,000-block snapshot budget; delete it in parts); delete it in parts",
     );
-    expect(help).toContain("or that it can't read (hidden, in the Recycle bin or not found)");
+    expect(help).toContain("or that it can't read (Private, hidden, in the Recycle bin or not found)");
+    expect(help).toContain("a block or page delete is refused when Private blocks sit under it");
+    expect(help).toContain("so what the write would overwrite can't be kept; nothing was changed");
     expect(help).toContain("A tag or property delete keeps only the definition, not the values or tags it removes from each node");
     expect(help).toContain("A call refused for its input's shape (Input validation error) never reaches the graph and is not logged");
     expect(help).toContain("audit snapshot failed: …; nothing was deleted");

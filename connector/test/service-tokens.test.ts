@@ -745,13 +745,22 @@ function graphStore(db: D1Database = env.DB): GraphStore {
   return new GraphStore(db, env.GRAPH_TOKEN_KEY);
 }
 
+/**
+ * A getBlocks answer's blocks: one for each id asked for, so an overwrite's snapshot read finds what
+ * it names (an id a read leaves out refuses the write).
+ */
+function blocksAsked(url: string): { uuid: string; title: string }[] {
+  const ids = new URL(url).searchParams.get("ids");
+  return ids ? ids.split(",").map((uuid) => ({ uuid, title: "a" })) : [];
+}
+
 /** The test env with a SYNC stub that counts calls (answering an empty page or block), and semantic search on. */
 function scopeEnv(overrides: Partial<Env> = {}): Env {
   const sync = {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       syncCalls.push({ method: request.method, url: request.url });
-      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: [], missing: [] });
+      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: blocksAsked(request.url), missing: [] });
     },
   } as unknown as Fetcher;
   // AI and VECTORIZE only need to exist for semantic_search and semantic_index_status to be registered.
@@ -1173,7 +1182,7 @@ function httpEnv(overrides: Partial<Env> = {}): Env {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       httpSync.push({ method: request.method, url: request.url, stamp: request.headers.get("x-logseq-edit-stamp") });
-      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: [], missing: [] });
+      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: blocksAsked(request.url), missing: [] });
     },
   } as unknown as Fetcher;
   // AI and VECTORIZE only need to exist for the semantic tools to be registered.
