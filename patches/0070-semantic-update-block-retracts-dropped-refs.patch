@@ -1,8 +1,8 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-index 6bf4e74..911c451 100644
+index 6bf4e74..66bbaaa 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-@@ -3438,6 +3438,33 @@
+@@ -3438,9 +3438,37 @@
               (do (broadcast-change! self)
                   (http/json-response nil (with-context-or-unavailable body read) 201)))))))))
  
@@ -35,8 +35,23 @@ index 6bf4e74..911c451 100644
 +
  (defn- refresh-candidates
    "Body blocks (not pages or property values) of `page`, or of the whole graph, whose stored title
-   could hold an unresolved `#tag` or `[[link]]`, as [eid title] in eid order."
-@@ -3465,18 +3492,22 @@
+-  could hold an unresolved `#tag` or `[[link]]`, as [eid title] in eid order."
++  could hold an unresolved `#tag` or `[[link]]`, or that hold any ref (one an earlier title edit
++  left may be stale whatever the title holds now, LC-117), as [eid title] in eid order."
+   [db page]
+   (->> (if page
+          (d/datoms db :avet :block/page (:db/id page))
+@@ -3450,7 +3478,8 @@
+        (keep (fn [e]
+                (let [title (:v (first (d/datoms db :eavt e :block/title)))]
+                  (when (and (string? title)
+-                            (or (string/includes? title "#") (string/includes? title "[[")))
++                            (or (string/includes? title "#") (string/includes? title "[[")
++                                (seq (d/datoms db :eavt e :block/refs))))
+                    [e title]))))
+        (sort-by first)))
+ 
+@@ -3465,18 +3494,27 @@
          existing (set (map :db/id (:block/tags block)))
          added (->> (:block/tags prepared)
                     (map #(d/entity db %))
@@ -62,11 +77,16 @@ index 6bf4e74..911c451 100644
 +                            :before (show title)
 +                            :after (show (:block/title prepared))
 +                            :tags (mapv :block/title added)}
-+                     (seq dropped) (assoc :refs-dropped (mapv :block/title dropped)))}))))
++                     ;; A page, tag or property by its name; a block by its uuid only, as its
++                     ;; title is content the call doesn't change.
++                     (seq dropped) (assoc :refs-dropped
++                                          (mapv #(cond-> {:uuid (str (:block/uuid %))}
++                                                   (:block/name %) (assoc :title (:block/title %)))
++                                                dropped)))}))))
  
  (defn- refresh-refs
    "Re-runs write-time title handling on blocks already in the graph, so inline tags resolve and
-@@ -3495,12 +3526,12 @@
+@@ -3495,12 +3533,12 @@
        (atomic-write! conn creator false :save-block
                       (fn [tx-conn]
                         (doseq [{:keys [e title]} changes]
@@ -85,7 +105,7 @@ index 6bf4e74..911c451 100644
      (cond-> {:applied (boolean apply?) :changed (mapv :response changes)}
        truncated? (assoc :truncated true))))
  
-@@ -3570,6 +3601,8 @@
+@@ -3570,6 +3608,8 @@
      (outliner-core/save-block! tx-conn
                                 (assoc prepared :block/uuid (:block/uuid block))
                                 :encrypted-title? e2ee? :encrypted-name (:name body))
@@ -95,7 +115,7 @@ index 6bf4e74..911c451 100644
                         given))
      ;; A Claude-made query is stored as sent and stays Clojure code.
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
-index d9efca3..2030198 100644
+index d9efca3..50dae42 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 @@ -220,12 +220,12 @@
@@ -109,7 +129,7 @@ index d9efca3..2030198 100644
     "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree."]
 -   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text and the tags it gains, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
 -   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note
-+   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved, and a ref the block's title no longer holds (one an earlier title edit left behind) is dropped, listed under the block's refs-dropped. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text, the tags it gains and any refs-dropped, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
++   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved, and a ref the block's title no longer holds (one an earlier title edit left behind) is dropped, listed under the block's refs-dropped as uuid and title for a page, tag or property, and as uuid only for a block, whose text is not echoed. Every block holding a ref is checked, whatever its title holds now (plain text, a ((uuid)) only, code), and a ref its tags or property values justify stays. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text, the tags it gains and any refs-dropped, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
 +   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. The block's references follow its new title: a [[link]], #tag, ((uuid)) block ref or embed the new title drops is removed from its refs, so the page it named no longer lists the block among its backlinks, while refs from the block's tags and property values stay (a code or math title holds no refs, so all of the old title's go; an E2EE title keeps them all). " heading-note
                                                 " To remove a block's heading, delete logseq.property/heading with deleteBlockProperty."
                                                 " A page's, tag's or property's title is a name, not block text: a title for one starting with # to ###### and whitespace is refused with 400 naming the title, and nothing changes. "
@@ -134,10 +154,10 @@ index fad4718..df62dc9 100644
  
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
 new file mode 100644
-index 0000000..4f118b5
+index 0000000..8e567ca
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,442 @@
 +(ns logseq.db-sync.semantic-update-block-refs-test
 +  "A title update must retract the content refs the new title drops (LC-117). The handler passes
 +  the refs of the new title to outliner save-block!, which only adds to the cardinality-many
@@ -480,7 +500,9 @@ index 0000000..4f118b5
 +                _ (d/transact! conn [[:db/add [:block/uuid (uuid id)] :block/refs [:block/uuid (uuid example)]]])
 +                response (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview")]
 +          (is (false? (:applied response)))
-+          (is (= [["Example"]] (map :refs-dropped (filter #(= id (:uuid %)) (:changed response)))) (pr-str response))
++          (is (= [[{:uuid example :title "Example"}]]
++                 (map :refs-dropped (filter #(= id (:uuid %)) (:changed response))))
++              (pr-str response))
 +          (is (= #{"Elsewhere" "Example"} (ref-titles conn id)) "nothing written"))))))
 +
 +;; The app's pipeline computes no refs for a reaction; neither does a server write.
@@ -495,6 +517,89 @@ index 0000000..4f118b5
 +                response (request! self "PATCH" (str "/semantic/blocks/" id) {:title "plain text"})]
 +          (is (= 200 (:status response)) (pr-str response))
 +          (is (contains? (ref-titles conn id) "Example")))))))
++
++(defn- stale-ref!
++  "Adds a :block/refs datom from block `id` to entity `target`, as a title update made before LC-117
++  left it."
++  [conn id target]
++  (d/transact! conn [[:db/add [:block/uuid (uuid id)] :block/refs [:block/uuid (uuid target)]]]))
++
++;; refreshRefs must find a stale ref whatever the block's title now holds, not only on a title
++;; holding # or [[: the LC-117 state itself is a link edited down to plain text. Before the fix the
++;; plain, ((uuid))-only and code blocks were never scanned, e.g.
++;;   expected: #{}  actual: #{"Example"}
++(deftest refresh-refs-repairs-stale-refs-whatever-the-title-holds-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example target]}]
++        (p/let [plain (block! self notes "plain text")
++                dparen (block! self notes (str "see ((" target "))"))
++                link (block! self notes "now [[Elsewhere]]")
++                tag (block! self notes "x #Topic")
++                code (block! self notes "plain")
++                _ (ok! (request! self "PATCH" (str "/semantic/blocks/" code) {:title "x = 1" :display-type "code"})
++                       200 "code")
++                cases [[plain #{}] [dparen #{"Target"}] [link #{"Elsewhere"}] [tag #{"Topic"}] [code #{}]]
++                _ (doseq [[id] cases] (stale-ref! conn id example))
++                preview (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes}) 200 "preview")
++                listed (into {} (map (juxt :uuid :refs-dropped)) (:changed preview))
++                _ (doseq [[id] cases]
++                    (is (= [{:uuid example :title "Example"}] (get listed id)) (str id " " (pr-str preview))))
++                response (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes :apply true}) 200 "apply")
++                backlinks (ok! (request! self "GET" (str "/semantic/pages/" example "/backlinks") nil) 200 "backlinks")]
++          (is (true? (:applied response)))
++          (doseq [[id expected] cases]
++            (is (= expected (ref-titles conn id)) id)
++            (is (not (string/includes? (pr-str backlinks) id)) (str id " still a backlink"))))))))
++
++;; refs-dropped names a page, tag or property by its uuid and title, and a block by its uuid only: a
++;; block's title is its content, which the call does not change and must not echo. Before the fix
++;; the block's whole text came back as a bare string, e.g.
++;;   actual: ["Salary for Sam is 90k, do not share"]
++(deftest refresh-refs-dropped-names-each-target-by-uuid-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes for-client]}]
++        (p/let [secret (block! self notes "Salary for Sam is 90k, do not share")
++                area-id (str (d/q '[:find ?u . :where [?e :block/name "area"] [?e :block/uuid ?u]] @conn))
++                property (str (:block/uuid (d/entity @conn (keyword for-client))))
++                cases [["a block" secret nil]
++                       ["a tag" area-id "Area"]
++                       ["a property" property "forClient"]]
++                ids (p/all (map (fn [_] (block! self notes "now [[Elsewhere]]")) cases))
++                _ (doseq [[id [_ target]] (map vector ids cases)] (stale-ref! conn id target))
++                preview (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes}) 200 "preview")
++                listed (into {} (map (juxt :uuid :refs-dropped)) (:changed preview))]
++          (is (not= "" area-id) "the Area tag")
++          (is (not= "" property) "the forClient property")
++          (doseq [[id [label target title]] (map vector ids cases)]
++            (is (= [(cond-> {:uuid target} title (assoc :title title))] (get listed id)) label))
++          (is (not (string/includes? (pr-str preview) "Salary")) "a block's text never comes back"))))))
++
++;; Controls: refs the block's tags and property values justify are not stale, so a plain-text block
++;; holding only those is not listed and keeps them; a plain block with no refs is not listed either.
++(deftest refresh-refs-leaves-justified-refs-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes for-client]}]
++        (p/let [tagged (block! self notes "plain tagged")
++                _ (ok! (request! self "POST" "/semantic/block-properties/batch-set"
++                                 {:entries [{:block-id tagged :property-id "block/tags" :value ["Area"]}]})
++                       200 "tag")
++                _ (app-refs! conn tagged)
++                valued (block! self notes "plain valued")
++                _ (ok! (request! self "PUT" (str "/semantic/blocks/" valued "/properties/" (js/encodeURIComponent for-client))
++                                 {:value "Example"})
++                       200 "property")
++                _ (app-refs! conn valued)
++                bare (block! self notes "plain bare")
++                before (into {} (map (juxt identity #(ref-titles conn %))) [tagged valued bare])
++                response (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes :apply true}) 200 "apply")]
++          (is (contains? (before tagged) "Area") (pr-str before))
++          (is (contains? (before valued) "Example") (pr-str before))
++          (is (= [] (:changed response)) (pr-str response))
++          (doseq [id [tagged valued bare]]
++            (is (= (before id) (ref-titles conn id)) id)))))))
 diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
 index 322089d..bbee154 100644
 --- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
