@@ -4,7 +4,8 @@ area: connector
 tags: [contract, private, server-instructions, connector-help, wording, snapshot-plan]
 seen:
   - 2026-12-19 – LC-145, patch 0067 (r2-correctness-3 reworded twice and still open after the targeted re-check)
-promoted_to: []
+  - 2026-12-20 – LC-118, patch 0071: the createPage 409, tool text and README told Claude to clear `hide?` with `delete_block_property`, which the connector always refuses (its `getBlocks` pre-read leaves hidden pages out); the first wording said no tool could, also wrong until probed. Advice in an error text is contract wording too: try the suggested call through the connector
+promoted_to: ["REVIEW.md"]
 ---
 
 ## Symptom
