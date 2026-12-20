@@ -1,0 +1,226 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index fb99828..14a8e36 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -2836,6 +2836,23 @@
+                       holders)}
+      409)))
+ 
++(defn- hidden-title-holder-response
++  "409 for createPage when the outliner would hand back `holder`, a page Logseq keeps out of view
++  (a built-in page such as Recycle, or one hidden with hide?) that is not in the Recycle bin: a
++  201 would name a page no read shows (LC-118)."
++  [title holder]
++  (http/json-response
++   nil
++   {:error (str "title \"" title "\" is held by hidden " (title-holder-kind holder) " \"" (:block/title holder)
++                "\" (" (:block/uuid holder) "), which Logseq keeps out of view (a built-in page, or one"
++                " hidden with hide?); nothing was created. No API tool shows a hidden page again, so"
++                " choose another title.")
++    :existing [{:uuid (uuid-string (:block/uuid holder))
++                :kind (title-holder-kind holder)
++                :title (:block/title holder)
++                :hidden true}]}
++   409))
++
+ ;; Readable write context (patch 0028): what a write touched, named for a reader by its page title,
+ ;; breadcrumb and a snippet, beside its UUID. The block-changes feed shares feed-text and
+ ;; feed-ancestors; item 28's audit log is meant to reuse block-context. Delete context is taken from
+@@ -3359,12 +3376,23 @@
+         (seq holders) (title-taken-response (:title body) holders)
+         :else
+         (rejecting
+-         #(let [[title page-id] (title-character-rejection
+-                                 (:title body)
+-                                 (fn [] (authored-write! conn creator outliner-page/create! (:title body)
+-                                                         {:encrypted-title? e2ee? :encrypted-name (:name body)})))]
+-            (broadcast-change! self)
+-            (http/json-response nil {:uuid (str page-id) :kind "page" :title title} 201)))))
++         #(let [options {:encrypted-title? e2ee? :encrypted-name (:name body)}
++                ;; The outliner's pure create, run first to see which branch it takes (LC-118):
++                ;; a page it hands back as it is (no tx-data) and that is hidden is refused, and a
++                ;; recycled page it restores is flagged in the 201.
++                planned (title-character-rejection
++                         (:title body) (fn [] (outliner-page/create db (:title body) options)))
++                existing (some->> (:page-uuid planned) (vector :block/uuid) (d/entity db))]
++            (if (and existing (empty? (:tx-data planned)) (entity-util/hidden? existing))
++              (hidden-title-holder-response (:title body) existing)
++              (let [restored? (and existing (entity-util/recycled? existing))
++                    [title page-id] (title-character-rejection
++                                     (:title body)
++                                     (fn [] (authored-write! conn creator outliner-page/create! (:title body) options)))]
++                (broadcast-change! self)
++                (http/json-response nil (cond-> {:uuid (str page-id) :kind "page" :title title}
++                                          restored? (assoc :restored true))
++                                    201)))))))
+ 
+     :semantic/pages-blocks
+     (with-readable-page db e2ee? "page-id" (:page-id path-params)
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+index 190ad70..c752e6b 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+@@ -198,7 +198,7 @@
+ (def ^:private operation-docs
+   {"listGraphs" ["List available graphs" "Returns cursor-paginated graphs available to the authenticated user, including E2EE-encrypted graphs flagged with graph-e2ee. Use the optional exact name filter to resolve a graph name to its UUID."]
+    "listPages" ["List pages" "Returns a cursor-paginated list of page blocks in the graph. Private pages (tagged with a class titled Private, any case, or a class extending one) are left out."]
+-   "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. Not checked on E2EE graphs, whose names are ciphertext."]
++   "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. The 409 for a title in use and the character checks are not made on E2EE graphs, whose names are ciphertext. A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. On any graph, a title held by a page Logseq keeps hidden that is not in the Recycle bin (a built-in page such as Recycle, or a page hidden with hide?) is refused with 409 and nothing is written: the error names the hidden page's title and UUID, its existing entry has hidden: true, and since no API tool shows a hidden page again, choose another title."]
+    "listPageBlocks" ["List a page's blocks" "Returns a cursor-paginated list of the page's top-level blocks, including each selected block's descendant tree. Titles are stored text: a heading's level is not in them (getBlock or getPageOutline shows it). Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404, by UUID, title or journal date, as a hidden page does. A visible block's text still shows the title of a Private page it links."]
+    "getPageOutline" ["Read a page as an outline" "Returns a page with its tags and property values, plus its block tree as a markdown outline: page and block references appear as [[titles]] instead of UUIDs, task status as [Status], a heading as its markdown prefix (## Section), a code block as a ```lang fence, a math block as $$…$$ and a quote block as > lines (none with a heading prefix), and other block property values (user and library properties, and built-ins the editor shows such as Priority and Deadline) as indented key:: value lines. A large page can be read in parts: depth expands only that many levels and names each block it folds with its UUID and descendant count, root reads one block's subtree, and limit or max-chars end the outline after a whole top-level block with a next-cursor to pass as cursor. Past the 2,000-block budget the outline stops after the last whole top-level block and answers truncated with a next-cursor. uuids, properties and queries make it leaner: each line's ((uuid)), only the property lines named, and Query blocks as one line. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404 and a Private root answers 400, as hidden ones do; the outline leaves out each Private block and everything under it, and folded counts leave them out too. When a Private block sits anywhere under the page (or the root block), the response adds private-omitted: true, however much of the outline the call reads, so a caller can tell the outline isn't the whole page. A visible block's text still shows the title of a Private page it links. Unavailable for E2EE graphs."]
+    "listPageReferences" ["List references to a page" "Returns a cursor-paginated flat list of blocks and pages that reference the addressed page. Results are not recursively expanded. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404."]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs
+new file mode 100644
+index 0000000..c608a67
+--- /dev/null
++++ b/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs
+@@ -0,0 +1,122 @@
++(ns logseq.db-sync.semantic-create-page-hidden-holder-test
++  "createPage on a title that only a hidden page holds (LC-118). title-holders drops every hidden
++  holder, so the 409 never fires, and the outliner's create hands back an existing top-level page,
++  a journal or a recycled page by :block/name. For a hidden page that is not in the Recycle bin
++  (the built-in Recycle, $$$favorites and $$$views pages, or any page with hide?) it writes nothing
++  and the handler answered 201 with that page's uuid, as though a visible page now existed: a GET
++  on the uuid answers 404 straight after. Such a title is refused with a 409 that names the hidden
++  page and its uuid, and nothing is written. A page in the Recycle bin is still restored, as
++  documented, and the 201 says so with restored: true."
++  (:require [cljs.test :refer [async deftest is testing]]
++            [clojure.string :as string]
++            [datascript.core :as d]
++            [logseq.common.config :as common-config]
++            [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.worker.handler.sync :as sync-handler]
++            [logseq.db.frontend.entity-util :as entity-util]
++            [logseq.db.sqlite.export :as sqlite-export]
++            [promesa.core :as p]))
++
++(defn- request!
++  "One semantic API request through the real handler; returns [status body]."
++  [self method path body]
++  (p/let [url (str "http://localhost/semantic" path "?graph-id=graph-1")
++          response (sync-handler/handle-http
++                    self
++                    (js/Request. url (clj->js (cond-> {:method method
++                                                       :headers {"content-type" "application/json"}}
++                                                body (assoc :body (js/JSON.stringify (clj->js body)))))))
++          text (.text response)]
++    [(.-status response)
++     (when (seq text)
++       (try (js->clj (js/JSON.parse text) :keywordize-keys true)
++            (catch :default _ text)))]))
++
++(defn- snapshot
++  "What a refused call must leave unchanged: the graph's last tx and its datom count."
++  [conn]
++  {:max-tx (:max-tx @conn) :datoms (count (d/datoms @conn :eavt))})
++
++(defn- entity [conn id] (d/entity @conn [:block/uuid (if (string? id) (uuid id) id)]))
++
++(defn- with-graph [done run]
++  (-> (p/let [conn (sqlite-export/create-conn)
++              self #js {:conn conn :sql (test-sql/make-sql) :schema-ready true}]
++        (run {:conn conn :call (partial request! self)}))
++      (p/catch #(is false (str %)))
++      (p/finally done)))
++
++(defn- hide! [conn id]
++  (d/transact! conn [[:db/add [:block/uuid (uuid id)] :logseq.property/hide? true]]))
++
++(defn- refused-for-hidden!
++  "POSTs /pages with `title` and checks the refusal: a 409 whose error names the hidden holder's
++  title and uuid, an existing[] entry for it marked hidden, nothing written, and the holder still
++  hidden."
++  [conn call title holder-uuid holder-title]
++  (p/let [before (snapshot conn)
++          [status body] (call "POST" "/pages" {:title title})]
++    (testing (str "POST /pages " (pr-str title))
++      (is (= 409 status) (pr-str [status body]))
++      (is (string/includes? (str (:error body)) (str "\"" holder-title "\"")) (pr-str body))
++      (is (string/includes? (str (:error body)) (str holder-uuid)) (pr-str body))
++      (is (some #(and (= (str holder-uuid) (:uuid %)) (true? (:hidden %))) (:existing body))
++          (pr-str body))
++      (is (= before (snapshot conn)) "nothing is written")
++      (is (entity-util/hidden? (entity conn holder-uuid)) "the holder is still hidden"))))
++
++(deftest create-page-refuses-a-title-held-by-a-built-in-hidden-page-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn call]}]
++        (p/doseq [page-name [common-config/recycle-page-name
++                             common-config/favorites-page-name
++                             common-config/views-page-name]]
++          (let [holder (some->> (d/datoms @conn :avet :block/name (string/lower-case page-name))
++                             first :e (d/entity @conn))]
++            (is (some? holder) (str page-name " is in the initial data"))
++            (is (and (entity-util/hidden? holder) (not (entity-util/recycled? holder)))
++                (str page-name " is hidden, not recycled"))
++            (refused-for-hidden! conn call page-name (:block/uuid holder) (:block/title holder))))))))
++
++(deftest create-page-refuses-a-title-held-by-a-hide-page-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn call]}]
++        (p/let [[created-status hidden] (call "POST" "/pages" {:title "Hidden Page"})
++                _ (is (= 201 created-status))
++                _ (hide! conn (:uuid hidden))
++                [get-status _] (call "GET" (str "/pages/" (:uuid hidden)) nil)
++                _ (is (= 404 get-status) "the hidden page doesn't read")]
++          (p/doseq [title ["Hidden Page" "hidden page" "  HIDDEN PAGE "]]
++            (refused-for-hidden! conn call title (:uuid hidden) "Hidden Page")))))))
++
++(deftest create-page-refuses-a-title-held-by-a-hidden-journal-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn call]}]
++        (p/let [[created-status journal] (call "POST" "/pages" {:title "Dec 20th, 2026"})
++                _ (is (= 201 created-status) (pr-str journal))
++                _ (is (some? (:block/journal-day (entity conn (:uuid journal)))) "the title made a journal")
++                _ (hide! conn (:uuid journal))]
++          (refused-for-hidden! conn call "Dec 20th, 2026" (:uuid journal) "Dec 20th, 2026"))))))
++
++(deftest create-page-restores-a-recycled-page-and-says-so-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn call]}]
++        (p/let [[_ recycled] (call "POST" "/pages" {:title "Recycled Page"})
++                [delete-status _] (call "DELETE" (str "/pages/" (:uuid recycled)) nil)
++                _ (is (= 200 delete-status))
++                _ (is (entity-util/recycled? (entity conn (:uuid recycled))) "the page is in the Recycle bin")
++                [status body] (call "POST" "/pages" {:title "recycled page"})
++                [get-status _] (call "GET" (str "/pages/" (:uuid recycled)) nil)
++                [fresh-status fresh] (call "POST" "/pages" {:title "Fresh Page"})]
++          (testing "a recycled page is restored under its own uuid, and the 201 says so"
++            (is (= [201 (:uuid recycled) true] [status (:uuid body) (:restored body)]) (pr-str body))
++            (is (not (entity-util/hidden? (entity conn (:uuid recycled)))))
++            (is (nil? (:logseq.property/deleted-at (entity conn (:uuid recycled)))))
++            (is (= 200 get-status)))
++          (testing "a new page is not marked restored"
++            (is (= 201 fresh-status))
++            (is (not (contains? fresh :restored)) (pr-str fresh))))))))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+index 1e4d90a..1594a04 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
+@@ -270,8 +270,8 @@
+               (is (entity-util/hidden? (entity conn (:uuid hashed)))))
+             (testing "a recycled tag is not restored by createPage, so its title is still checked"
+               (is (= [400 "title: a page title can't include \"/\" (zq/tagged)"] [tag-status (:error tag-body)])))
+-            (testing "a hidden page that is not in the Recycle bin is the outliner's existing page, so \"/\" is not checked"
+-              (is (= [201 (:uuid hidden)] [hidden-status (:uuid hidden-body)]) (pr-str hidden-body)))
++            (testing "a hidden page that is not in the Recycle bin is the outliner's existing page, so \"/\" is not checked; createPage refuses it as hidden (LC-118)"
++              (is (= [409 (:uuid hidden)] [hidden-status (:uuid (first (:existing hidden-body)))]) (pr-str hidden-body)))
+             (testing "a title no recycled page holds is still refused"
+               (is (= [400 "title: a page title can't include \"/\" (zq/never)"] [new-status (:error new-body)])))))))))
+ 
+diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+index b08e888..7d18b01 100644
+--- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
++++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+@@ -41,6 +41,7 @@
+             [logseq.db-sync.semantic-signals-view-test]
+             [logseq.db-sync.semantic-knowledge-index-aliases-test]
+             [logseq.db-sync.semantic-display-type-test]
++            [logseq.db-sync.semantic-create-page-hidden-holder-test]
+             [logseq.db-sync.semantic-favorites-test]
+             [logseq.db-sync.semantic-datalog-query-test]
+             [logseq.db-sync.semantic-delete-property-value-test]

@@ -1739,7 +1739,19 @@ describe("hand-written tools", () => {
     );
     const help = (await callTool("connector_help", {})).text;
     expect(help).toContain(
-      'create_page refuses with a 400 a title holding "/" or "#", which Logseq doesn\'t allow in a page title, and names the character and the title; a "/" is fine in a journal title the graph\'s journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and a page in the Recycle bin is restored under its own title, "/" included.',
+      'create_page refuses with a 400 a title holding "/" or "#", which Logseq doesn\'t allow in a page title, and names the character and the title; a "/" is fine in a journal title the graph\'s journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and a page in the Recycle bin is restored under its own title and UUID, "/" included, with restored: true in the answer.',
+    );
+  });
+
+  it("create_page and connector_help say a title held by a hidden page is refused and a recycled one is restored with restored: true (LC-118)", async () => {
+    const tools = await listTools();
+    const create = tools.find((t) => t.name === "create_page");
+    expect(create.description).toContain(
+      "A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. On any graph, a title held by a page Logseq keeps hidden that is not in the Recycle bin (a built-in page such as Recycle, or a page hidden with hide?) is refused with 409 and nothing is written: the error names the hidden page's title and UUID, its existing entry has hidden: true, and since no API tool shows a hidden page again, choose another title.",
+    );
+    const help = (await callTool("connector_help", {})).text;
+    expect(help).toContain(
+      "create_page refuses with a 409 a title held by a page Logseq keeps hidden that isn't in the Recycle bin (a built-in page such as Recycle, or a page hidden with hide?), naming that page and its UUID with hidden: true in existing; no tool shows a hidden page again, so choose another title.",
     );
   });
 
