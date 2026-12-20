@@ -1,0 +1,1104 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/graph_insights.cljs b/deps/db-sync/src/logseq/db_sync/worker/graph_insights.cljs
+index 5caba9c..b62d60a 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/graph_insights.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/graph_insights.cljs
+@@ -142,11 +142,13 @@
+ 
+ (defn page-summary
+   "The text after `prefix` in the page's first top-level block, with links shown as titles; nil
+-  when that block does not start with `prefix` or has nothing after it."
+-  [db page prefix]
++  when that block does not start with `prefix` or has nothing after it, or, given `private?`
++  (datalog/private-pred, LC-145), when that block is Private."
++  [db page prefix & [private?]]
+   (when-let [block (summary-block db page prefix)]
+-    (let [title (:block/title (d/entity db block))]
+-      (string/trim (if (string/starts-with? title prefix) (subs title (count prefix)) title)))))
++    (when-not (and private? (private? block))
++      (let [title (:block/title (d/entity db block))]
++        (string/trim (if (string/starts-with? title prefix) (subs title (count prefix)) title))))))
+ 
+ (def ^:private structural-classes #{:logseq.class/Page :logseq.class/Root})
+ 
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index 9d575b6..5a534b6 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -316,9 +316,10 @@
+ (defn- indexed-reference-response
+   ([db url response-key attribute target-id]
+    (indexed-reference-response db url response-key attribute target-id {}))
+-  ([db url response-key attribute target-id {:keys [entity-filter response-fn]
++  ([db url response-key attribute target-id {:keys [entity-filter response-fn private?]
+                                               :or {entity-filter (constantly true)
+-                                                   response-fn block-response}}]
++                                                   response-fn block-response
++                                                   private? (constantly false)}}]
+   (let [{:keys [limit raw-cursor cursor]} (pagination-options url)
+         time-filters (time-filter-options url)
+         cursor-e (when (= "entity-id" (first cursor))
+@@ -331,6 +332,9 @@
+       (let [datoms (cond->> (d/datoms db :avet attribute target-id)
+                      cursor-e (drop-while #(<= (:e %) cursor-e))
+                      true (remove #(entity-util/hidden? (d/entity db (:e %))))
++                     ;; LC-145: Private holders go before take, so a page and its cursor hold only
++                     ;; what the read may show.
++                     true (remove #(private? (:e %)))
+                      true (filter #(after-time-filters? (d/entity db (:e %)) time-filters))
+                      true (filter #(entity-filter (d/entity db (:e %)))))
+             selected (vec (take (inc limit) datoms))
+@@ -350,6 +354,14 @@
+   (when-let [entity (find-entity db id)]
+     (when-not (entity-util/hidden? entity) entity)))
+ 
++(defn- find-readable-entity
++  "What a read by UUID may show (LC-145): find-visible-entity, minus Private content. `private?` is
++  datalog/private-pred, built once per request. A Private entity reads as not found, as a hidden one
++  does, so the read does not confirm it exists."
++  [db private? id]
++  (when-let [entity (find-visible-entity db id)]
++    (when-not (private? (:db/id entity)) entity)))
++
+ (declare find-tag)
+ 
+ (defn- find-visible-tag
+@@ -381,16 +393,21 @@
+    {:block/parent [:db/id :block/uuid]}
+    {:block/page [:db/id :block/uuid]}])
+ 
+-(defn- page-block-tree [db root]
++(defn- page-block-tree [db root private?]
+   (let [blocks (->> (ldb/get-block-and-children db (:block/uuid root))
+-                    (remove #(entity-util/hidden? (d/entity db (:db/id %)))))]
++                    (remove #(entity-util/hidden? (d/entity db (:db/id %))))
++                    (remove #(private? (:db/id %))))]
+     (some->> blocks
+              (map #(d/pull db page-block-pull-keys (:db/id %)))
+              (otree/non-consecutive-blocks->vec-tree)
+              first
+              block-response)))
+ 
+-(defn- paginated-page-blocks-response [db page url]
++(defn- paginated-page-blocks-response
++  "listPageBlocks' page of root block trees. LC-145: Private roots, and Private blocks under a root,
++  are left out; `private?` is the request's datalog/private-pred, built here when not given."
++  ([db page url] (paginated-page-blocks-response db page url (datalog/private-pred db)))
++  ([db page url private?]
+   (let [{:keys [limit raw-cursor cursor]} (pagination-options url)
+         time-filters (time-filter-options url)]
+     (cond
+@@ -399,14 +416,14 @@
+       (:invalid? time-filters) (http/bad-request "invalid time filter")
+       :else
+       (let [{roots :items next-cursor :next-cursor}
+-            (paginate (filter #(after-time-filters? % time-filters)
++            (paginate (filter #(and (after-time-filters? % time-filters) (not (private? (:db/id %))))
+                               (page-root-blocks db page))
+                       limit
+                       cursor)]
+         (http/json-response
+          nil
+-         (cond-> {:blocks (mapv #(page-block-tree db %) roots)}
+-           next-cursor (assoc :next-cursor next-cursor)))))))
++         (cond-> {:blocks (mapv #(page-block-tree db % private?) roots)}
++           next-cursor (assoc :next-cursor next-cursor))))))))
+ 
+ ;; getPageOutline renders a page's whole block tree as a markdown outline with id refs resolved
+ ;; to titles, so an agent can read a page in one call.
+@@ -441,15 +458,25 @@
+                nil)]
+     (some->> text (#(string/split % #"\n" -1)) (string/join (str "\n" continuation)))))
+ 
+-(defn- outline-children [db entity]
++(defn- outline-children
++  "`entity`'s child blocks an outline shows: not hidden and, given `private?` (LC-145), not Private."
++  [db entity & [private?]]
+   (->> (:block/_parent entity)
+        (remove entity-util/hidden?)
++       (remove #(and private? (private? (:db/id %))))
+        (sort-by :block/order)))
+ 
+ (defn- outline-descendant-count
+   "How many visible blocks sit under `entity`, at any depth."
+-  [db entity]
+-  (reduce + 0 (map #(inc (outline-descendant-count db %)) (outline-children db entity))))
++  [db entity & [private?]]
++  (reduce + 0 (map #(inc (outline-descendant-count db % private?)) (outline-children db entity private?))))
++
++(defn- private-under?
++  "Whether a Private block (`private?`, datalog/private-pred) sits anywhere under `entity`, a page or
++  a block, hidden or not. An outline leaves such blocks out, but a delete of `entity` still removes
++  them, so the audit log's before-snapshot must know its outline isn't the whole subtree (LC-145)."
++  [entity private?]
++  (boolean (some #(or (private? (:db/id %)) (private-under? % private?)) (:block/_parent entity))))
+ 
+ (defn- outline-cursor-key [block]
+   [(str (:block/order block)) (str (:block/uuid block))])
+@@ -462,7 +489,7 @@
+   top-level block (or root child), and `cursor` resumes after the last one returned. A page of the
+   outline always holds at least one such block, so paging moves on however small max-chars is."
+   ([db page max-blocks] (page-outline db page max-blocks {}))
+-  ([db page max-blocks {:keys [depth root limit cursor max-chars uuids? keep-property? query-line?]}]
++  ([db page max-blocks {:keys [depth root limit cursor max-chars uuids? keep-property? query-line? private?]}]
+    (let [n (volatile! 0)
+          omitted (volatile! 0)
+          truncated? (volatile! false)
+@@ -477,9 +504,9 @@
+                           typed (outline-typed-text block title (str indent "  "))
+                           ;; A typed block has no heading (patch 0037).
+                           heading (when-not typed (outline-heading-level block))
+-                          children (outline-children db block)
++                          children (outline-children db block private?)
+                           fold? (and (not line-only?) depth (seq children) (>= (+ level (if root 0 1)) depth))
+-                          hidden (when fold? (outline-descendant-count db block))
++                          hidden (when fold? (outline-descendant-count db block private?))
+                           query? (and query-line? (some? (:logseq.property/query block)))
+                           ;; LC-136: uuids ends the line with the block's uuid; a folded block then
+                           ;; gives only its count, and otherwise names its uuid in the fold.
+@@ -502,7 +529,7 @@
+                           (reduce (fn [lines child] (render lines child (inc level) budget)) lines children))))))
+          container (or root page)
+          base (if root 1 0)
+-         units (cond->> (outline-children db container)
++         units (cond->> (outline-children db container private?)
+                  cursor (drop-while #(not (pos? (compare (outline-cursor-key %) cursor)))))
+          budget (volatile! max-blocks)
+          head (if (and root (nil? cursor)) (render [] root 0 (volatile! 1) true) [])
+@@ -533,6 +560,7 @@
+               :block-count @n
+               :truncated @truncated?}
+        depth (assoc :omitted-blocks @omitted)
++       (and private? (private-under? container private?)) (assoc :private-omitted true)
+        (and (:more? result) (:last result)) (assoc :next-cursor (encode-cursor (outline-cursor-key (:last result))))))))
+ 
+ (defn- non-blank-string? [v]
+@@ -830,8 +858,9 @@
+       :else (let [v (js/parseInt raw 10)] (if (<= lo v hi) v ::invalid)))))
+ 
+ (defn- outline-options
+-  "getPageOutline's paging options from the query (LC-135), or {:error message} naming the parameter."
+-  [db page url]
++  "getPageOutline's paging options from the query (LC-135), or {:error message} naming the parameter.
++  A Private root (LC-145, `private?` is datalog/private-pred) is not found, as a hidden one is."
++  [db page url private?]
+   (let [params (.-searchParams url)
+         depth (outline-int-param url "depth" 1 50)
+         limit (outline-int-param url "limit" 1 200)
+@@ -847,7 +876,7 @@
+       (= ::invalid max-chars) {:error "max-chars: must be a whole number from 100 to 1000000"}
+       (and raw-cursor (nil? cursor)) {:error "cursor: not a cursor this outline gave; pass a next-cursor from the same page and root, or leave it out"}
+       (and raw-root (nil? root-uuid)) {:error (str "root: not a block UUID: " raw-root)}
+-      (and raw-root (or (nil? root) (entity-util/hidden? root) (page? root)
++      (and raw-root (or (nil? root) (entity-util/hidden? root) (private? (:db/id root)) (page? root)
+                         (not= (:db/id page) (:db/id (:block/page root)))))
+       {:error (str "root: no visible block " raw-root " on this page")}
+       :else
+@@ -872,6 +901,7 @@
+           unknown {:error (str "properties: no property " (pr-str unknown))}
+           :else
+           {:depth depth :limit limit :max-chars max-chars :cursor cursor :root root
++           :private? private?
+            :uuids? (= "true" raw-uuids)
+            :query-line? (= "line" raw-queries)
+            :keep-property? (cond
+@@ -2839,8 +2869,10 @@
+ (defn- resolve-page-selector
+   "What `selector` names, as {:ok entity}, or a refusal {:status :error} naming `field` (with
+   :candidates on a 409). A UUID, or anything but a non-blank string, goes to `find` as before, and
+-  {:ok nil} means it found nothing. On an E2EE graph titles are ciphertext, so only UUIDs resolve."
+-  [db selector field {:keys [e2ee? find]}]
++  {:ok nil} means it found nothing. On an E2EE graph titles are ciphertext, so only UUIDs resolve.
++  Given `private?` (a read, LC-145), a title or journal date leaves out Private pages, so they are
++  neither resolved nor named as candidates."
++  [db selector field {:keys [e2ee? find private?]}]
+   (cond
+     (or (not (non-blank-string? selector)) (parse-uuid selector)) {:ok (find db selector)}
+     e2ee? {:status 400
+@@ -2848,7 +2880,9 @@
+     :else
+     (let [day (iso-journal-day selector)
+           journals (when day (visible-pages db (map :e (d/datoms db :avet :block/journal-day day))))
+-          found (vec (distinct (concat journals (titled-pages db selector))))]
++          found (cond->> (distinct (concat journals (titled-pages db selector)))
++                  private? (remove #(private? (:db/id %)))
++                  true vec)]
+       (case (count found)
+         1 {:ok (first found)}
+         0 {:status 404
+@@ -2871,6 +2905,15 @@
+   (let [selected (resolve-page-selector db selector field {:e2ee? e2ee? :find find})]
+     (if (:error selected) (selector-refusal selected) (f (:ok selected)))))
+ 
++(defn- with-readable-page
++  "with-page-selector for a read (LC-145): (f page private?), where `private?` is one request's
++  datalog/private-pred and a Private page, by UUID, title or journal date, reads as not found (nil)."
++  [db e2ee? field selector f]
++  (let [private? (datalog/private-pred db)
++        selected (resolve-page-selector db selector field {:e2ee? e2ee? :private? private?
++                                                           :find #(find-readable-entity %1 private? %2)})]
++    (if (:error selected) (selector-refusal selected) (f (:ok selected) private?))))
++
+ ;; A target-label names a write's target for a reader, "Page > parent > ... > block", and the write
+ ;; checks it against the real target before it changes anything: a guard, never a way to find the
+ ;; target. The first segment is the page title, ignoring case. The rest match, from the last one
+@@ -3199,7 +3242,8 @@
+ (defn- handle-pages [{:keys [^js self request ^js url conn db handler path-params e2ee? creator] :as context}]
+   (case handler
+     :semantic/pages-list
+-    (paginated-response url :blocks (list-pages db) block-response)
++    (let [private? (datalog/private-pred db)]
++      (paginated-response url :blocks (remove #(private? (:db/id %)) (list-pages db)) block-response))
+ 
+     :semantic/pages-create
+     (p/let [body (body-clj request)
+@@ -3218,22 +3262,22 @@
+             (http/json-response nil {:uuid (str page-id) :kind "page" :title title} 201)))))
+ 
+     :semantic/pages-blocks
+-    (with-page-selector db e2ee? "page-id" (:page-id path-params) find-visible-entity
+-      (fn [page]
++    (with-readable-page db e2ee? "page-id" (:page-id path-params)
++      (fn [page private?]
+         (if page
+           (if-not (page? page)
+             (http/bad-request "block is not a page")
+-            (paginated-page-blocks-response db page url))
++            (paginated-page-blocks-response db page url private?))
+           (http/not-found))))
+ 
+     :semantic/pages-outline
+-    (with-page-selector db e2ee? "page-id" (:page-id path-params) find-visible-entity
+-      (fn [page]
++    (with-readable-page db e2ee? "page-id" (:page-id path-params)
++      (fn [page private?]
+         (if page
+           (cond
+             (not (page? page)) (http/bad-request "block is not a page")
+             e2ee? (http/error-response "page outlines are unavailable for E2EE graphs" 409)
+-            :else (let [{:keys [error] :as options} (outline-options db page url)]
++            :else (let [{:keys [error] :as options} (outline-options db page url private?)]
+                     (if error
+                       (http/bad-request error)
+                       (http/json-response nil (merge (block-detail-response db page)
+@@ -3241,15 +3285,15 @@
+           (http/not-found))))
+ 
+     :semantic/pages-references
+-    (with-page-selector db e2ee? "page-id" (:page-id path-params) find-visible-entity
+-      (fn [page]
++    (with-readable-page db e2ee? "page-id" (:page-id path-params)
++      (fn [page private?]
+         (if (page? page)
+-          (indexed-reference-response db url :references :block/refs (:db/id page))
++          (indexed-reference-response db url :references :block/refs (:db/id page) {:private? private?})
+           (http/not-found))))
+ 
+     :semantic/pages-get
+-    (with-page-selector db e2ee? "page-id" (:page-id path-params) find-visible-entity
+-      (fn [page]
++    (with-readable-page db e2ee? "page-id" (:page-id path-params)
++      (fn [page _]
+         (if (page? page) (http/json-response nil (block-detail-response db page)) (http/not-found))))
+ 
+     :semantic/pages-update
+@@ -3559,7 +3603,7 @@
+   (case handler
+ 
+     :semantic/blocks-get
+-    (if-let [block (find-visible-entity db (:block-id path-params))]
++    (if-let [block (find-readable-entity db (datalog/private-pred db) (:block-id path-params))]
+       (http/json-response nil (block-detail-response db block))
+       (http/not-found))
+ 
+@@ -4050,7 +4094,7 @@
+     :semantic/tags-objects
+     (if-let [tag (find-visible-entity db (:tag-id path-params))]
+       (if (tag? tag)
+-        (indexed-reference-response db url :objects :block/tags (:db/id tag))
++        (indexed-reference-response db url :objects :block/tags (:db/id tag) {:private? (datalog/private-pred db)})
+         (http/not-found))
+       (http/not-found))
+ 
+@@ -4149,7 +4193,9 @@
+                      (= (:db/id priority-choice) (:db/id (:logseq.property/priority entity))))
+                  (or (nil? content)
+                      (string/includes? (string/lower-case (or (:block/title entity) "")) content))))
+-          :response-fn task-response})))
++          :response-fn task-response
++          ;; LC-145: Private tasks are left out, as listTagObjects leaves them out.
++          :private? (datalog/private-pred db)})))
+ 
+     :semantic/tasks-create
+     (p/let [body (body-clj request)]
+@@ -5287,7 +5333,8 @@
+     (when (property? entity) entity)))
+ 
+ (defn- bulk-read-response [db ids view & [property]]
+-  (let [entities (map #(find-visible-entity db %) ids)
++  (let [private? (datalog/private-pred db)
++        entities (map #(find-readable-entity db private? %) ids)
+         found (remove nil? entities)
+         blocks (case view
+                  "signals"
+@@ -5296,7 +5343,7 @@
+                  "outline"
+                  ;; One outline budget for the whole response, as for a single page.
+                  (:blocks (reduce (fn [{:keys [budget] :as result} entity]
+-                                    (let [outline (page-outline db entity budget)]
++                                    (let [outline (page-outline db entity budget {:private? private?})]
+                                       (-> result
+                                           (update :budget - (:block-count outline))
+                                           (update :blocks conj (merge (block-detail-response db entity) outline)))))
+@@ -5427,8 +5474,10 @@
+ (defn- insert-entry
+   "One batch insert entry resolved against `db`: {:entry resolved :kept kept} (prepare-tree's kept
+   fences) or {:error reason}. `added` maps an insert-entry-key to the tags earlier entries give
+-  that target."
+-  [db e2ee? convert? added index entry]
++  that target. `private?` is the request's datalog/private-pred: reads leave Private content out
++  (LC-145), so the audit log can't keep what properties on it would overwrite, and an entry that
++  sets properties on a Private page or block is refused."
++  [db e2ee? convert? private? added index entry]
+   (let [prefix (str "entries[" index "]")
+         selected (when (contains? entry :target-id)
+                    (resolve-page-selector db (:target-id entry) "target-id" {:e2ee? e2ee? :find find-entity}))
+@@ -5451,6 +5500,10 @@
+                 (str page " is a " (block-kind existing-page) ", not a page"))
+         error (or error
+                   (cond
++                    (and (contains? entry :properties) (some-> (or target existing-page) :db/id private?))
++                    (str (if target (:target-id entry) page)
++                         " can't be read (Private, hidden, in the Recycle bin or not found), so what its properties"
++                         " would overwrite can't be kept; nothing was changed")
+                     (not (contains? #{nil "append" "prepend"} (:position entry)))
+                     "position must be append or prepend"
+                     (not (or (contains? entry :blocks) (contains? entry :properties)))
+@@ -5517,31 +5570,32 @@
+   (if-not (and (sequential? entries) (<= 1 (count entries) max-batch-size))
+     {:error (str "entries must be an array of 1 to " max-batch-size " entries")}
+     (binding [*final-tags* (final-tags db (insert-tag-writes db e2ee? entries))]
+-     (-> (reduce (fn [{:keys [uuids added] :as result} [index entry]]
+-                  (let [{:keys [error] :as resolved} (if (map? entry)
+-                                                       (insert-entry db e2ee? convert? added index entry)
+-                                                       {:error (str "entries[" index "]: must be an object")})
+-                        {:keys [key properties]} (:entry resolved)
+-                        entry-uuids (tree-uuids (:blocks entry))]
+-                    (cond
+-                      error (reduced (select-keys resolved [:error :status :candidates]))
+-                      (some uuids entry-uuids)
+-                      (reduced {:error (str "entries[" index "]: a block uuid is used more than once in the batch")})
+-                      :else (-> result
+-                                (update :entries conj (dissoc (:entry resolved) :key))
+-                                (update :kept into (:kept resolved))
+-                                (update :uuids into entry-uuids)
+-                                (update-in [:added key] (fnil into [])
+-                                           (mapcat (fn [[ident value]] (when (= :block/tags ident) (tag-ids value)))
+-                                                   properties))))))
+-                {:entries [] :kept [] :uuids #{} :added {}}
+-                (map-indexed vector entries))
+-        (dissoc :added)
+-        (as-> resolved
+-          ;; lang needs display-type code, judged on each target's type once every entry has applied.
+-          (if-let [error (and (:entries resolved) (lang-error (insert-display-writes (:entries resolved))))]
+-            {:error error}
+-            resolved))))))
++     (let [private? (datalog/private-pred db)]
++      (-> (reduce (fn [{:keys [uuids added] :as result} [index entry]]
++                   (let [{:keys [error] :as resolved} (if (map? entry)
++                                                        (insert-entry db e2ee? convert? private? added index entry)
++                                                        {:error (str "entries[" index "]: must be an object")})
++                         {:keys [key properties]} (:entry resolved)
++                         entry-uuids (tree-uuids (:blocks entry))]
++                     (cond
++                       error (reduced (select-keys resolved [:error :status :candidates]))
++                       (some uuids entry-uuids)
++                       (reduced {:error (str "entries[" index "]: a block uuid is used more than once in the batch")})
++                       :else (-> result
++                                 (update :entries conj (dissoc (:entry resolved) :key))
++                                 (update :kept into (:kept resolved))
++                                 (update :uuids into entry-uuids)
++                                 (update-in [:added key] (fnil into [])
++                                            (mapcat (fn [[ident value]] (when (= :block/tags ident) (tag-ids value)))
++                                                    properties))))))
++                 {:entries [] :kept [] :uuids #{} :added {}}
++                 (map-indexed vector entries))
++         (dissoc :added)
++         (as-> resolved
++           ;; lang needs display-type code, judged on each target's type once every entry has applied.
++           (if-let [error (and (:entries resolved) (lang-error (insert-display-writes (:entries resolved))))]
++             {:error error}
++             resolved)))))))
+ 
+ (defn- insert-entries!
+   "Applies resolved insert entries in order. A `page` entry uses the page that names (insert-page), or creates it."
+@@ -6036,9 +6090,29 @@
+   {:count (count entities)
+    :items (mapv response-fn (take limit entities))})
+ 
+-(defn- page-backlinks-response [db page limit]
++(defn- readable-page-usage
++  "graph-insights/page-usage minus Private holders (LC-145, `private?` is datalog/private-pred) in
++  every group, with :total recounted as the distinct holders left, as page-usage's total counts them.
++  getPageBacklinks' groups and listKnowledgeIndex's reference-count both read it, so they agree."
++  [db page ref-properties private?]
++  (let [readable? #(not (private? (:db/id %)))
++        usage (graph-insights/page-usage db page ref-properties)
++        references (filter readable? (:references usage))
++        tagged (filter readable? (:tagged usage))
++        property-values (filter (comp readable? :holder) (:property-values usage))
++        other (filter readable? (:other usage))]
++    {:references references
++     :tagged tagged
++     :property-values property-values
++     :other other
++     :total (count (into #{} (map :db/id) (concat references tagged (map :holder property-values) other)))}))
++
++(defn- page-backlinks-response
++  "getPageBacklinks' groups. LC-145: Private holders (`private?`, datalog/private-pred) are left out
++  of every group, and total counts the distinct holders left (readable-page-usage)."
++  [db page limit private?]
+   (let [{:keys [references tagged property-values other total]}
+-        (graph-insights/page-usage db page (graph-insights/ref-property-idents db))]
++        (readable-page-usage db page (graph-insights/ref-property-idents db) private?)]
+     {:page (page-ref-response page)
+      :total total
+      :references (usage-group (recent-first references) limit holder-response)
+@@ -6394,14 +6468,16 @@
+        sort
+        vec))
+ 
+-(defn- knowledge-index-entry [db {:keys [ref-properties lineage prefix] :as options} page]
+-  (let [summary (graph-insights/page-summary db page prefix)]
++(defn- knowledge-index-entry [db {:keys [ref-properties lineage prefix private?] :as options} page]
++  ;; LC-145: a Private first block is no summary, as getPageOutline leaves it out.
++  (let [summary (graph-insights/page-summary db page prefix private?)]
+     (cond-> {:uuid (uuid-string (:block/uuid page))
+              :title (:block/title page)
+              :aliases (knowledge-index-aliases db options page)
+              :tags (mapv tag-response (graph-insights/page-tags db page))
+              :classes (mapv :block/title (graph-insights/page-classes db lineage page))
+-             :reference-count (:total (graph-insights/page-usage db page ref-properties))
++             ;; LC-145: getPageBacklinks' total, Private holders left out.
++             :reference-count (:total (readable-page-usage db page ref-properties private?))
+              :created-at (:block/created-at page)
+              :updated-at (:block/updated-at page)}
+       summary (assoc :summary summary))))
+@@ -6417,10 +6493,10 @@
+       :else
+       (case handler
+         :semantic/pages-backlinks
+-        (with-page-selector db e2ee? "page-id" (:page-id path-params) find-visible-entity
+-          (fn [page]
++        (with-readable-page db e2ee? "page-id" (:page-id path-params)
++          (fn [page private?]
+             (if (entity-util/page? page)
+-              (http/json-response nil (page-backlinks-response db page limit))
++              (http/json-response nil (page-backlinks-response db page limit private?))
+               (http/not-found))))
+ 
+         :semantic/graph-health
+@@ -6452,6 +6528,7 @@
+         (let [excluded (set (map string/lower-case (comma-list url "exclude-tags")))
+               lineage (graph-insights/class-lineage-fn db)
+               options {:ref-properties (graph-insights/ref-property-idents db)
++                       :private? (datalog/private-pred db)
+                        :lineage lineage
+                        :excluded excluded
+                        :prefix prefix}
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+index d9efca3..2cd3ff6 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+@@ -197,19 +197,19 @@
+ 
+ (def ^:private operation-docs
+   {"listGraphs" ["List available graphs" "Returns cursor-paginated graphs available to the authenticated user, including E2EE-encrypted graphs flagged with graph-e2ee. Use the optional exact name filter to resolve a graph name to its UUID."]
+-   "listPages" ["List pages" "Returns a cursor-paginated list of page blocks in the graph."]
++   "listPages" ["List pages" "Returns a cursor-paginated list of page blocks in the graph. Private pages (tagged with a class titled Private, any case, or a class extending one) are left out."]
+    "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. Not checked on E2EE graphs, whose names are ciphertext."]
+-   "listPageBlocks" ["List a page's blocks" "Returns a cursor-paginated list of the page's top-level blocks, including each selected block's descendant tree. Titles are stored text: a heading's level is not in them (getBlock or getPageOutline shows it)."]
+-   "getPageOutline" ["Read a page as an outline" "Returns a page with its tags and property values, plus its block tree as a markdown outline: page and block references appear as [[titles]] instead of UUIDs, task status as [Status], a heading as its markdown prefix (## Section), a code block as a ```lang fence, a math block as $$…$$ and a quote block as > lines (none with a heading prefix), and other block property values (user and library properties, and built-ins the editor shows such as Priority and Deadline) as indented key:: value lines. A large page can be read in parts: depth expands only that many levels and names each block it folds with its UUID and descendant count, root reads one block's subtree, and limit or max-chars end the outline after a whole top-level block with a next-cursor to pass as cursor. Past the 2,000-block budget the outline stops after the last whole top-level block and answers truncated with a next-cursor. uuids, properties and queries make it leaner: each line's ((uuid)), only the property lines named, and Query blocks as one line. Unavailable for E2EE graphs."]
+-   "listPageReferences" ["List references to a page" "Returns a cursor-paginated flat list of blocks and pages that reference the addressed page. Results are not recursively expanded."]
+-   "getPageBacklinks" ["Show how a page is used" "Returns everything that points at a page, tag or property, grouped by relation with a complete count for each: references (blocks and pages whose text links it), tagged (objects tagged with it), property-values (entities with a property whose value is it, or whose text value links it, each with that property) and other (references Logseq records for other reasons, such as using it as a property key). Each group lists at most limit items, most recently updated first; total counts distinct entities. Use listPageReferences or listTagObjects to page through a whole group. Unavailable for E2EE graphs."]
++   "listPageBlocks" ["List a page's blocks" "Returns a cursor-paginated list of the page's top-level blocks, including each selected block's descendant tree. Titles are stored text: a heading's level is not in them (getBlock or getPageOutline shows it). Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404, by UUID, title or journal date, as a hidden page does. A visible block's text still shows the title of a Private page it links."]
++   "getPageOutline" ["Read a page as an outline" "Returns a page with its tags and property values, plus its block tree as a markdown outline: page and block references appear as [[titles]] instead of UUIDs, task status as [Status], a heading as its markdown prefix (## Section), a code block as a ```lang fence, a math block as $$…$$ and a quote block as > lines (none with a heading prefix), and other block property values (user and library properties, and built-ins the editor shows such as Priority and Deadline) as indented key:: value lines. A large page can be read in parts: depth expands only that many levels and names each block it folds with its UUID and descendant count, root reads one block's subtree, and limit or max-chars end the outline after a whole top-level block with a next-cursor to pass as cursor. Past the 2,000-block budget the outline stops after the last whole top-level block and answers truncated with a next-cursor. uuids, properties and queries make it leaner: each line's ((uuid)), only the property lines named, and Query blocks as one line. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404 and a Private root answers 400, as hidden ones do; the outline leaves out each Private block and everything under it, and folded counts leave them out too. When a Private block sits anywhere under the page (or the root block), the response adds private-omitted: true, however much of the outline the call reads, so a caller can tell the outline isn't the whole page. A visible block's text still shows the title of a Private page it links. Unavailable for E2EE graphs."]
++   "listPageReferences" ["List references to a page" "Returns a cursor-paginated flat list of blocks and pages that reference the addressed page. Results are not recursively expanded. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404."]
++   "getPageBacklinks" ["Show how a page is used" "Returns everything that points at a page, tag or property, grouped by relation with a complete count for each: references (blocks and pages whose text links it), tagged (objects tagged with it), property-values (entities with a property whose value is it, or whose text value links it, each with that property) and other (references Logseq records for other reasons, such as using it as a property key). Each group lists at most limit items, most recently updated first; total counts distinct entities. Use listPageReferences or listTagObjects to page through a whole group. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. Private holders are left out of every group and of total, and a Private page answers 404. Unavailable for E2EE graphs."]
+    "getSyncStatus" ["Read a graph's sync status" "Returns where the graph's sync log stands, how big the graph is and how many clients are connected, in one read that writes nothing. t is the latest sync transaction; last-written-at (ISO) and last-op (the outliner operation, such as delete-blocks) are those of the transaction at t, both null when the log holds no row for t. checksum is the checksum as stored, never recomputed, null when none is stored. page-count is the pages and journals listPages lists, and block-count counts the blocks on those pages, property value blocks included, so it can be higher than listPageBlocks shows; neither counts hidden pages, the Recycle bin or Private content (anything tagged Private or a tag extending it, and everything on or under it). On an E2EE graph tag titles are encrypted, so Private can't be recognised and the counts may include it: counts-include-private is then true, as is e2ee. clients holds counts only, from the app's live connections (WebSockets; API calls are not connections): connected (connections that identified a user), users (distinct users), own (the caller's connections), others (connected minus own; own and others are null when the request names no caller) and editing (connections reporting a block being edited). It names no user, email, device or block, and presence carries no device or client kind."]
+    "getGraphHealth" ["Check graph health" "Runs graph-health checks for a periodic review and returns, per check, a complete count and the first limit items in title order (mismatched-choice-values in holder order): orphan-tags (user tags nothing is tagged with and no tag extends), orphan-properties (user properties without any value), duplicate-titles (pages, journals, tags and properties whose titles are equal ignoring case), pages-without-summary (non-journal user pages whose first top-level block does not start with summary-prefix), pages-without-tags (non-journal user pages with no tag) and mismatched-choice-values (values that are not one of their property's own choices: another property's choice with the same title, on a property with choices or on a user property without them, such as a node property, reason another-propertys-choice; something other than a choice, reason not-a-choice; or the property's own choice that the holder's tags do not allow, reason out-of-scope. Values cleared to Logseq's empty placeholder are left out; each item names the holder, the property, the value, the property the value's choice belongs to and the reason) and orphan-choices (choices whose property is gone or has neither an ident nor a title, in value order; each item gives the choice's uuid, value and reason owner-deleted or owner-unnamed; a choice that has lost every reference to its property, as a delete of the property with :db/retractEntity leaves it, can't be told from a block and isn't listed) and broken-refs (blocks and pages whose title refers, as [[uuid]], #[[uuid]] or ((uuid)), to a uuid with no entity, reason missing, or to one in the Recycle bin itself or through its page, reason in-recycle-bin, in holder order; each item names the holder, its page, target-uuid and reason, one per holder and target, and a property value's ref is reported as the block that holds the value; a ref to Private content is not listed, since its target exists, and code holds no refs: a code or math block, an inline code span and a fenced block are not scanned) and missing-tag-properties (objects tagged with a tag, or with a tag that extends it, that hold no value for one of that tag's expected properties or hold Logseq's empty placeholder for it, in holder order; each item names the holder, its page, the tag and the missing properties by ident and title, one per object and tag). missing-tag-properties checks only the expected tag-property pairs: tag-properties, a JSON array of 1 to 50 pairs {\"tag\": …, \"property\": …} (each a UUID, ident or title), or, when it is not given, the stored pairs in the Worker's HEALTH_TAG_PROPERTIES secret, set from the HEALTH_TAG_PROPERTIES GitHub secret or config/settings.json health.expectedTagProperties. Each pair's tag must be a user tag and its property a user property that the tag, or a tag it extends, lists and that has no default value; any other tag-properties pair is refused with 400 naming its entry (tag-properties[N]) and the reason, and nothing is checked. The stored pairs serve every graph on the Worker, so a stored pair that doesn't resolve in this graph is skipped, not refused: skipped names each one by its entry (HEALTH_TAG_PROPERTIES[N]) and reason, and the other pairs are checked. A malformed stored value is refused with 400. The stored pairs are read only when the check runs. With no pairs the check lists nothing and answers a note saying how to give them. Its result names the pairs it checked (pairs, each tag's uuid and title and the property's ident and title) and where they came from (pairs-from: input, settings or none). tag-properties without the missing-tag-properties check is refused. duplicate-values (each value of property that more than one block or page holds, with the holders, in value order) and title-key-mismatch (each holder of property whose title doesn't start with key-prefix and its value as a whole key, so LC-10 isn't the key LC-1; each item names the holder, the value and the expected key) take property, by title, UUID or ident, and title-key-mismatch also key-prefix, such as LC-: they keep an item number unique and in step with the title that shows it. property and key-prefix are each refused without the checks that use them, and each check is refused without them. Private content and the Recycle bin are left out of every check; a tag or property used only by Private objects is in use. created-after and updated-after narrow the two page checks and summary-prefix sets pages-without-summary's prefix; each is refused with 400 unless checks names a check it applies to. A call without checks runs orphan-tags, orphan-properties, mismatched-choice-values and orphan-choices. duplicate-titles, pages-without-summary, pages-without-tags, broken-refs, missing-tag-properties, duplicate-values and title-key-mismatch run only when named in checks: each reads every page, title or tagged object, so on a large graph name one of them per call. To page through one check, pass it alone in checks with its next-cursor. Unavailable for E2EE graphs."]
+-   "listKnowledgeIndex" ["List the knowledge index" "Returns a cursor-paginated index of the non-journal user pages in title order, for building a knowledge-base overview: each page's tags, the classes they extend, its summary (the text after summary-prefix in its first top-level block, links shown as titles), how many entities reference it (as in getPageBacklinks' total), when it was created and last updated, and its aliases (the titles of its alias pages, sorted, leaving out hidden and recycled ones and any an excluded tag leaves out; [] when it has none). Built-in pages are left out, and so are pages tagged with any tag named in exclude-tags or a tag that extends one. Unavailable for E2EE graphs."]
+-   "getPage" ["Get a page" "Returns one page block by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status and Description), without loading its block tree."]
++   "listKnowledgeIndex" ["List the knowledge index" "Returns a cursor-paginated index of the non-journal user pages in title order, for building a knowledge-base overview: each page's tags, the classes they extend, its summary (the text after summary-prefix in its first top-level block, links shown as titles; none when that block is Private), how many entities reference it (as in getPageBacklinks' total, so Private holders are not counted), when it was created and last updated, and its aliases (the titles of its alias pages, sorted, leaving out hidden and recycled ones and any an excluded tag leaves out; [] when it has none). Built-in pages are left out, and so are pages tagged with any tag named in exclude-tags or a tag that extends one. Unavailable for E2EE graphs."]
++   "getPage" ["Get a page" "Returns one page block by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status and Description), without loading its block tree. A Private page (tagged with a class titled Private, any case, or a class extending one) answers 404, by UUID, title or journal date, as a hidden page does."]
+    "updatePage" ["Update a page" "Renames one page identified by its block UUID. A page title is a name, not block text: a title starting with # to ###### and whitespace (# Name) is refused with 400 naming the title, and nothing changes."]
+    "deletePage" ["Delete a page" (str "Deletes one page through Logseq's page deletion rules, including its block tree: the page moves to the Recycle bin and links to it become plain text. Today's journal is the exception, as in the app: its blocks are deleted and the page is kept. " today-note " A journal is refused with 500 while the TIMEZONE setting names an unknown zone. Refuses with 409 and deletes nothing while other blocks or pages reference it (link to it, embed it, alias it or hold it as a property value), unless acknowledge-references is true; the error gives the count. Pass dry-run=true to get the counts without deleting, with the page under affected: its references, its block count (blocks) and the first line of its first three top-level blocks (roots). A delete answers 200 naming the page (affected); on today's journal it also answers truncated: true and the number of blocks deleted (cleared), and its dry run answers truncated: true. A page still there afterwards answers 500 naming it in the error and under not-removed.")]
+-   "getBlocks" ["Get several blocks" "Returns up to 100 blocks or pages by UUID in one call, in the order asked, each with its tags and property values (as getBlock returns them) but no block tree; UUIDs that don't exist are listed under missing. view=outline adds each one's descendants as a markdown outline, as getPageOutline does, sharing one 2000-block budget across the response (unavailable for E2EE graphs). view=signals returns instead, per entity, only what semantic search ranks by and no title or text (so it also answers on E2EE graphs): uuid; updated-at (the entity's own last edit in ms, or null); reference-count (visible entities outside the entity and its own blocks that link, embed, alias or hold it as a property value, as deletePage counts references, stopping at 1000); status (a task's status name such as done or canceled, or null); and property-values, null unless property is given, then that property's values as text on the entity, else on its page, else []. property takes view=signals only (400 property needs view=signals), and an ident, UUID or title that names no visible property answers 400 property not found: <property>."]
++   "getBlocks" ["Get several blocks" "Returns up to 100 blocks or pages by UUID in one call, in the order asked, each with its tags and property values (as getBlock returns them) but no block tree; UUIDs that don't exist are listed under missing. So is Private content (LC-145: anything tagged with a class titled Private, any case, or a class extending one, and every block on such a page or under such a block), as a hidden entity is; view=outline leaves out each Private block and everything under it, and adds private-omitted: true to each entry with a Private block anywhere under it. A visible block's text still shows the title of a Private page it links. view=outline adds each one's descendants as a markdown outline, as getPageOutline does, sharing one 2000-block budget across the response (unavailable for E2EE graphs). view=signals returns instead, per entity, only what semantic search ranks by and no title or text (so it also answers on E2EE graphs): uuid; updated-at (the entity's own last edit in ms, or null); reference-count (visible entities outside the entity and its own blocks that link, embed, alias or hold it as a property value, as deletePage counts references, stopping at 1000); status (a task's status name such as done or canceled, or null); and property-values, null unless property is given, then that property's values as text on the entity, else on its page, else []. property takes view=signals only (400 property needs view=signals), and an ident, UUID or title that names no visible property answers 400 property not found: <property>."]
+    "deleteBlocks" ["Delete several blocks" "Deletes up to 100 blocks, with their descendants, in one transaction: if any UUID is missing or names a page, tag or property, nothing is deleted. dry-run reports the counts without deleting, and gives each named block its references: how many blocks and pages the delete leaves would lose a link, embed or property value pointing into it or a block under it. Each named block's page, breadcrumb, snippet and descendant count are under affected, read before the delete; any block still there afterwards answers 500, naming it in the error and under not-removed."]
+    "deleteBlankBlocks" ["Delete blank blocks on pages"
+                         (str "Deletes the plain blank leaf blocks on 1 to 20 pages, in two steps: a dry run (dry-run true) lists them, and an apply (dry-run false) takes the block-ids the dry run listed. dry-run defaults to false, and an apply without block-ids is refused with 400."
+@@ -222,8 +222,8 @@
+                              " The apply deletes them all in one transaction, answers deleted, the graph's t after the write and, per page in request order, how many it deleted and how many blocks it still holds (remaining-blocks), and answers 500 naming any block still there afterwards.")]
+    "batchUpdateBlocks" ["Update several block titles" "Replaces the titles of up to 100 blocks in one transaction, each entry as updateBlock would change one block: a title starting with # to ###### and a space becomes the block's heading, an unknown #word is stored escaped as \\# (listed under the entry's escaped), display-type and lang make a code, math or quote block whose title is stored verbatim, a text block whose whole title is one fence converts unless convert-fences=false, and only Query blocks Claude made can change. Every entry is checked before anything is written: a refused entry refuses the whole call, naming it (entry 2: invalid block-id or title), and a block may be named by one entry only. Each entry may give a target-label. The answer gives updated, each entry's result as updateBlock answers it (uuid, kind, stored title, escaped, display type, converted or kept) and each block's context under affected. dry-run applies the entries to a throwaway copy of the graph and answers the same, changing nothing. Unavailable for E2EE graphs (409); use updateBlock there."]
+    "batchMoveBlocks" ["Move blocks to several targets" "Applies up to 100 moves in order in one transaction, each like moveBlocks: its blocks go before, after, into the first-child or into the last-child position of its target. A block may be moved by one entry only. If any move is invalid or cannot be applied, none is. Each moved block is named under affected with where it was (from) and is (to). dry-run checks and applies the moves to a throwaway copy of the graph without changing it, and answers the same affected, with to read from that copy."]
+-   "batchInsertBlockTrees" ["Insert block trees into several pages" (str "Applies up to 100 entries in order in one transaction. Each entry addresses a block or page by target-id, or a page by title with page (the page is created when no page has that name), sets the entry's properties on it, and inserts its block trees. Use it to build or fill several pages, with their tags and properties, in one call. " value-notes " Tags an earlier entry gives a page count for the later entries for that page. display-type and lang in an entry's properties are refused on a Query block's query (the block holding its text), which stays Clojure code, and are otherwise judged on the block's type once every entry has applied: lang needs code, and a property limited to the Code, Math or Quote tag judges the block by the type the batch leaves it with. If any entry is invalid, nothing is written. dry-run checks and applies the entries to a throwaway copy of the graph without changing it, and answers each entry's target and blocks as the real call would, with would-create on an entry whose page would be created and count, the blocks it would add. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
+-   "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree."]
++   "batchInsertBlockTrees" ["Insert block trees into several pages" (str "Applies up to 100 entries in order in one transaction. Each entry addresses a block or page by target-id, or a page by title with page (the page is created when no page has that name), sets the entry's properties on it, and inserts its block trees. Use it to build or fill several pages, with their tags and properties, in one call. " value-notes " Tags an earlier entry gives a page count for the later entries for that page. display-type and lang in an entry's properties are refused on a Query block's query (the block holding its text), which stays Clojure code, and are otherwise judged on the block's type once every entry has applied: lang needs code, and a property limited to the Code, Math or Quote tag judges the block by the type the batch leaves it with. An entry with properties whose page or target-id names Private content (tagged with a class titled Private, any case, or a class extending one, or on or under such a page or block), by title, journal date or UUID, is refused with 400 naming the entry: reads leave Private content out, so what the properties would overwrite can't be kept. An entry without properties may still insert blocks into Private content. If any entry is invalid, nothing is written. dry-run checks and applies the entries to a throwaway copy of the graph without changing it, and answers each entry's target and blocks as the real call would, with would-create on an entry whose page would be created and count, the blocks it would add. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
++   "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private block or page answers 404, as a hidden one does, so the read does not confirm it exists. A visible block's text still shows the title of a Private page it links."]
+    "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text and the tags it gains, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
+    "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note
+                                                " To remove a block's heading, delete logseq.property/heading with deleteBlockProperty."
+@@ -240,7 +240,7 @@
+    "batchSetBlockProperty" ["Set block properties in a batch" (str "Atomically adds or replaces multiple typed block-property values in a DB graph after validating every entry. Property IDs are UUIDs or idents; never use legacy file-graph key:: value syntax. " value-notes " Tags an earlier entry gives a block count for the later entries for that block; with isResetExistingValues a list of tags replaces the block's tags and a single tag adds to them; the built-in type tags it holds (Page, Tag, Journal, Property and the like) its Code, Math or Quote tag and a Query block's Query tag are kept, so a page given [\"Food\"] stays a page. logseq.property/query and the Query tag are refused, naming the entry: a Query block is made with the query field on an insert node; a Query block re-sent its own Query tag is a no-op. A URL property given a URL stores it in a value block of the block's own, as the editor does, never another block's value block or a block whose text is the link. " display-type-note " lang is judged on each block's type once every entry has applied, so lang may come before display-type for the same block; warnings name their entry. A display-type entry swaps the block's Code, Math or Quote tag, so a property limited to one of those tags judges the block by the type the batch leaves it with, in any entry order.")]
+    "batchDeleteBlockProperty" ["Delete block properties in a batch" "Atomically removes multiple block-property values after validating every entry. Removing logseq.property.node/display-type makes the block a text block again: its Code, Math or Quote tag and its lang go too. Removing Tags removes the block's own tags and keeps the built-in tags Logseq sets (Page, Journal, Tag, Property, Whiteboard, Asset) and a code, math or quote block's display class and a Query block's Query tag. Removing the Query tag or logseq.property/query from a Query block is refused, naming the entry: delete the block instead. Removing display-type or lang from a Query block's query (the block holding its text) is refused too: it stays Clojure code. An entry with value removes only that value of a many-valued property and keeps the others; once it is gone, repeating that entry answers 400. An entry takes block-id, property-id, value and target-label, and the body takes entries alone: any other field is refused with 400, never read as a whole-property delete. A failing entry refuses the whole batch with 400, naming the entry (entry 1: ...), and nothing is written."]
+    "captureToToday" ["Capture to today's journal" (str "Creates today's journal page when necessary and appends the supplied recursive block trees, with each new block's properties, to its end. " today-note " The response names the journal with page-id and page-title. " value-notes " Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
+-   "listTasks" ["List DB tasks" "Lists cursor-paginated DB Task objects using the Task class index, with optional status, priority, and title-content filters. Use this operation instead of graph search to retrieve tasks."]
++   "listTasks" ["List DB tasks" "Lists cursor-paginated DB Task objects using the Task class index, with optional status, priority, and title-content filters. Use this operation instead of graph search to retrieve tasks. Private tasks are left out (LC-145), as listTagObjects leaves them out: a task tagged with a class titled Private (any case) or a class extending one, and every task on such a page or under such a block."]
+    "createTask" ["Create a DB task" (str "Creates a DB Task object with the Task class and typed status, priority, scheduled, and deadline properties, on page-id or else on today's journal. " today-note " The response names the page with page-id and page-title. Never encode a task as Markdown TODO text. " heading-note)]
+    "promotePageToTag" ["Promote a page to a tag" "Turns an existing page, given by page-id (its UUID or title), into a tag in place, as the app's Convert to tag does: it keeps its UUID, title, blocks, property values, other tags and every reference, gains the Tag class and a unique ident, stops being a page, and extends Root, or the tags given in extends (each by UUID, ident or title, set in the same transaction). Links to it stay page references; they aren't tagged. Afterwards getTag and listTagObjects read it as a tag, and getBlocks with view=outline reads its blocks (getPage and listPageBlocks take pages only). Refuses with 400, writing nothing, a journal, a built-in page or tag, a property, a page in the Recycle bin, a namespaced page (including one in the Library), a whiteboard, an asset or a block, any body field but extends, and an extends entry createTag would refuse (a built-in tag the app hides from its extends picker such as Tag or Page, a page that isn't a tag, or the page itself); with 409 a page that is already a tag (use updateTag) or a title another tag uses, compared ignoring case as Logseq compares page names (existing names that tag); with 404 an id that names no visible page. Each refusal names page-id or the field and the reason. Returns the tag as getTag does, plus promoted: how many blocks it kept and how many entities reference it. Pass dry-run=true to run the same checks and conversion on a throwaway copy of the graph and get the same answer with dry-run: true (what it would extend and the counts, but no ident: the real call generates the tag's ident afresh), with nothing written. Unavailable for E2EE graphs."]
+    "listTags" ["List tags" "Returns a cursor-paginated list of tag entities in the graph."]
+@@ -249,7 +249,7 @@
+    "reorderFavorites" ["Reorder the favourites" "Puts the sidebar's Favorites list in the order page-ids gives. Pass the full list, every favourite once, in the new order: call listFavorites first and reorder what it returns (a page or journal by its UUID or title, a journal also by its YYYY-MM-DD date; a tag, property or block by its UUID). Anything else is refused with one 400 that names every problem, writing nothing: an entry that is not a favourite (or names nothing, or something hidden or in the Recycle bin), an entry that is a duplicate of an earlier one (by UUID or by title), every favourite missing from the list, an entry that isn't a string, and any body field but page-ids and dry-run. As the app does, each favourite slot keeps its place and its order keys are unchanged: the first slots that link a visible page, one per favourite, are re-pointed at the pages they should now hold, so a later duplicate slot that sat among them may now link another page and stays behind its page's slot. Slots that link nothing or a page that is hidden or in the Recycle bin, and the later duplicates after those first slots, are kept as they are, and a slot is never deleted, so a reorder removes nothing. The current order, and an empty list on a graph with no favourites, answer the list and write nothing. Every write is one transaction, read back before it is committed (500, with nothing written, when the list wouldn't be in the order given). Returns the whole list as listFavorites returns it. With dry-run=true in the body the same checks and write run on a throwaway copy of the graph and the same answer comes back with dry-run: true, with nothing written. Unavailable for E2EE graphs (400): the favourites page and its blocks are encrypted."]
+    "createTag" ["Create a tag" "Creates a Logseq tag with the supplied title and, in the same transaction, the tags it extends and its tag properties, and returns the tag with both. Each extends entry is a tag and each properties entry a visible property, by UUID, ident or title; anything else (such as a page with that title), and a built-in tag the app hides from its extends picker (Tag, Page, Journal, Property, Query, Template and the like), is refused, naming the entry, and nothing is created. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names (so #Movie and #movie are the same title); the error names each one's kind, title and UUID, so there is no need to search before creating. An existing page is not converted into a tag: when a page promotePageToTag would accept holds the title, the error says to call promote_page_to_tag with that page's UUID, which turns it into a tag keeping its blocks and references, and its existing entry has promote: true. Not checked on E2EE graphs, whose names are ciphertext."]
+    "getTag" ["Get a tag" "Returns one tag by UUID or ident (as updateTag takes it), with the tags it extends and its tag properties. Answers 404 for an id that names no visible tag."]
+-   "listTagObjects" ["List objects with a tag" "Returns a cursor-paginated flat list of blocks and pages tagged with the addressed tag. Results are not recursively expanded."]
++   "listTagObjects" ["List objects with a tag" "Returns a cursor-paginated flat list of blocks and pages tagged with the addressed tag. Results are not recursively expanded. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. So the private tag and any tag extending it list nothing."]
+    "updateTag" ["Update a tag" "Updates one tag, identified by UUID or ident: its title, the tags it extends, and its tag properties; give at least one. A title starting with # to ###### and whitespace (# Name) is refused with 400 naming the title, as a tag's title is a name, not block text. extends replaces the tags it extends (at least one); a tag can't extend itself, a tag that already extends it (the error names the path) or a built-in tag the app hides from its extends picker (Tag, Page, Journal, Property, Query, Template and the like). properties takes exactly one of add or remove, which change only the properties listed and keep the tag's others, or set, which replaces the tag's own properties and keeps built-in ones; a built-in property can't be removed. Each entry is a tag or a visible property by UUID, ident or title. All changes apply in one transaction, or none when any entry is refused (the error names it). Returns the tag with what it extends and its properties."]
+    "deleteTag" ["Delete a tag" "Deletes one tag through Logseq's page deletion rules: the nodes holding it lose it, its child tags extend Root instead, and links to it become plain text. Refuses with 409 and deletes nothing while it has holders, child tags or other references, unless the matching acknowledge-holders, acknowledge-child-tags and acknowledge-references flags are true; the error gives each count and the flags still needed. Pass dry-run=true to get the counts without deleting."]
+    "listProperties" ["List property definitions" "Returns a cursor-paginated list of property definitions in the graph."]
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_private_reads_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_private_reads_test.cljs
+new file mode 100644
+index 0000000..cc58620
+--- /dev/null
++++ b/deps/db-sync/test/logseq/db_sync/semantic_private_reads_test.cljs
+@@ -0,0 +1,518 @@
++(ns logseq.db-sync.semantic-private-reads-test
++  "Every read leaves out Private content (LC-145), as searchGraph does since LC-141: whatever is
++  tagged with a class titled private (any case) or a class extending one, every block on such a
++  page and every block under such a block. A read by UUID of Private content answers 404, as for a
++  hidden entity, so it does not confirm the entity exists; getBlocks lists such ids under missing.
++
++  The graph is written through the real handler, as semantic_search_private_test seeds it. Tags:
++  private (lower case, to show any case counts), zz Secret (extends it), zz Topic (plain). Pages:
++  zz Plain, zz needle private page (tagged private), zz needle secret page (tagged zz Secret). On zz
++  Plain: a visible block, a visible block linking zz Plain, a visible zz Topic block, a visible block
++  whose zz Rel property is zz Plain, and a Private block with a child and a grandchild. Every Private
++  holder links zz Plain, is tagged zz Topic or has zz Rel set to zz Plain, so each relation a read
++  lists has a Private member. Whether a visible block's link to a Private page shows its title is
++  not asserted here: the linking block is on its own page, zz Linker, which no leak check reads."
++  (:require [cljs.test :refer [async deftest is testing]]
++            [clojure.string :as string]
++            [datascript.core :as d]
++            [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.worker.handler.sync :as sync-handler]
++            [logseq.db.sqlite.export :as sqlite-export]
++            [promesa.core :as p]))
++
++(defn- request!
++  "One semantic API request through the real handler; returns {:status :body}."
++  [self method path body]
++  (p/let [url (str "http://localhost" path (if (string/includes? path "?") "&" "?") "graph-id=graph-1")
++          response (sync-handler/handle-http
++                    self
++                    (js/Request. url (clj->js (cond-> {:method method
++                                                       :headers {"content-type" "application/json"}}
++                                                (some? body) (assoc :body (js/JSON.stringify (clj->js body)))))))
++          text (.text response)]
++    {:status (.-status response)
++     :body (when (seq text)
++             (try (js->clj (js/JSON.parse text) :keywordize-keys true)
++                  (catch :default _ text)))}))
++
++(defn- ok! [response status]
++  (p/let [response response]
++    (assert (= status (:status response)) (pr-str response))
++    response))
++
++(defn- uuid-of [response] (get-in response [:body :uuid]))
++
++(def ^:private private-words
++  "Words only Private titles hold."
++  ["private page" "secret page" "private block" "under a private" "two levels under"])
++
++(defn- leaks
++  "The private words anywhere in a response body."
++  [response]
++  (let [s (pr-str (:body response))]
++    (vec (filter #(string/includes? s %) private-words))))
++
++(defn- shows? [response word]
++  (string/includes? (pr-str (:body response)) word))
++
++(defn- seed-graph []
++  (p/let [conn (sqlite-export/create-conn)
++          self #js {:conn conn :sql (test-sql/make-sql) :schema-ready true}
++          tag! (fn [body] (p/let [r (ok! (request! self "POST" "/semantic/tags" body) 201)] (uuid-of r)))
++          page! (fn [title] (p/let [r (ok! (request! self "POST" "/semantic/pages" {:title title}) 201)] (uuid-of r)))
++          set-property! (fn [id property value]
++                          (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/" (js/encodeURIComponent property))
++                                         {:value value})
++                               200))
++          set-tags! (fn [id titles] (set-property! id "block/tags" titles))
++          insert! (fn [target blocks]
++                    (p/let [r (ok! (request! self "POST" "/semantic/block-trees" {:target-id (str target) :blocks blocks}) 201)]
++                      (get-in r [:body :blocks])))
++          private-tag (tag! {:title "private"})
++          secret-tag (tag! {:title "zz Secret" :extends ["private"]})
++          topic (tag! {:title "zz Topic"})
++          rel (p/let [r (ok! (request! self "POST" "/semantic/properties" {:title "zz Rel" :type "node"}) 201)]
++                (get-in r [:body :ident]))
++          plain (page! "zz Plain")
++          linker-page (page! "zz Linker")
++          private-page (page! "zz needle private page")
++          secret-page (page! "zz needle secret page")
++          _ (set-tags! private-page ["private"])
++          _ (set-tags! secret-page ["zz Secret"])
++          [visible visible-link visible-topic visible-rel private-block]
++          (insert! plain [{:title "zz needle visible block"}
++                          {:title "zz needle visible link [[zz Plain]]"}
++                          {:title "zz needle visible topic"}
++                          {:title "zz needle visible rel"}
++                          {:title "zz needle private block [[zz Plain]]"
++                           :children [{:title "zz needle under a private block [[zz Plain]]"
++                                       :children [{:title "zz needle two levels under [[zz Plain]]"}]}]}])
++          _ (set-tags! (:uuid private-block) ["private"])
++          child (get-in private-block [:children 0])
++          grandchild (get-in child [:children 0])
++          [on-private] (insert! private-page [{:title "zz needle on a private page [[zz Plain]]"}])
++          [on-secret] (insert! secret-page [{:title "zz needle on a secret page [[zz Plain]]"}])
++          _ (insert! linker-page [{:title "zz linker [[zz needle private page]] [[zz needle secret page]]"}])
++          _ (set-tags! (:uuid visible-topic) ["zz Topic"])
++          _ (set-tags! (:uuid child) ["zz Topic"])
++          _ (set-tags! (:uuid on-private) ["zz Topic"])
++          _ (set-tags! (:uuid on-secret) ["zz Topic"])
++          _ (set-property! (:uuid visible-rel) rel [plain])
++          _ (set-property! (:uuid grandchild) rel [plain])
++          _ (set-property! (:uuid on-secret) rel [plain])]
++    {:self self :plain plain :linker-page linker-page :topic topic :rel rel
++     :private-tag private-tag :secret-tag secret-tag
++     :private-page private-page :secret-page secret-page
++     :visible (:uuid visible) :visible-link (:uuid visible-link)
++     :visible-topic (:uuid visible-topic) :visible-rel (:uuid visible-rel)
++     :private-block (:uuid private-block) :child (:uuid child) :grandchild (:uuid grandchild)
++     :on-private (:uuid on-private) :on-secret (:uuid on-secret)}))
++
++(defn- private-ids
++  "Every Private entity: both private pages, a block on each, and the Private block's subtree."
++  [g]
++  (mapv g [:private-page :secret-page :on-private :on-secret :private-block :child :grandchild]))
++
++(defn- run [f]
++  (fn [done]
++    (-> (p/let [g (seed-graph)
++                get! (fn [path] (request! (:self g) "GET" path nil))]
++          (f g get!))
++        (p/catch (fn [e] (is false (str e))))
++        (p/finally done))))
++
++(deftest backlinks-leave-out-private-holders
++  (async done
++    ((run (fn [{:keys [plain topic private-page secret-page visible-link visible-topic visible-rel]} get!]
++            (p/let [of-plain (get! (str "/semantic/pages/" plain "/backlinks?limit=100"))
++                    of-topic (get! (str "/semantic/pages/" topic "/backlinks?limit=100"))
++                    of-private (get! (str "/semantic/pages/" private-page "/backlinks?limit=100"))
++                    of-secret (get! (str "/semantic/pages/" secret-page "/backlinks?limit=100"))]
++              (testing "references and property values of a visible page list only visible holders"
++                (is (= 200 (:status of-plain)))
++                (is (= [] (leaks of-plain)))
++                (is (shows? of-plain visible-link) "the visible link is still listed")
++                (is (shows? of-plain visible-rel) "the visible property holder is still listed")
++                (is (= 2 (get-in of-plain [:body :total])) "total counts only the visible holders"))
++              (testing "objects tagged with a visible tag list only visible ones"
++                (is (= 200 (:status of-topic)))
++                (is (= [] (leaks of-topic)))
++                (is (shows? of-topic visible-topic))
++                (is (= 1 (get-in of-topic [:body :total]))))
++              (testing "a Private page's backlinks answer 404, as for a hidden page"
++                (is (= 404 (:status of-private)))
++                (is (= 404 (:status of-secret)))))))
++     done)))
++
++(deftest references-leave-out-private-blocks
++  (async done
++    ((run (fn [{:keys [plain private-page secret-page visible-link]} get!]
++            (p/let [of-plain (get! (str "/semantic/pages/" plain "/references?limit=100"))
++                    paged (get! (str "/semantic/pages/" plain "/references?limit=1"))
++                    of-private (get! (str "/semantic/pages/" private-page "/references?limit=100"))
++                    of-secret (get! (str "/semantic/pages/" secret-page "/references?limit=100"))]
++              (testing "a visible page's references list only visible blocks"
++                (is (= 200 (:status of-plain)))
++                (is (= [] (leaks of-plain)))
++                (is (= [visible-link] (map :uuid (get-in of-plain [:body :references])))))
++              (testing "paging skips Private blocks, so one page of one is the visible block and the last"
++                (is (= [visible-link] (map :uuid (get-in paged [:body :references]))))
++                (is (nil? (get-in paged [:body :next-cursor]))))
++              (testing "a Private page's references answer 404"
++                (is (= 404 (:status of-private)))
++                (is (= 404 (:status of-secret)))))))
++     done)))
++
++(deftest tag-objects-leave-out-private-objects
++  (async done
++    ((run (fn [{:keys [topic private-tag secret-tag visible-topic]} get!]
++            (p/let [of-topic (get! (str "/semantic/tags/" topic "/objects?limit=100"))
++                    paged (get! (str "/semantic/tags/" topic "/objects?limit=1"))
++                    of-private (get! (str "/semantic/tags/" private-tag "/objects?limit=100"))
++                    of-secret (get! (str "/semantic/tags/" secret-tag "/objects?limit=100"))]
++              (testing "a visible tag's objects are only the visible ones"
++                (is (= 200 (:status of-topic)))
++                (is (= [] (leaks of-topic)))
++                (is (= [visible-topic] (map :uuid (get-in of-topic [:body :objects])))))
++              (testing "paging skips Private objects"
++                (is (= [visible-topic] (map :uuid (get-in paged [:body :objects]))))
++                (is (nil? (get-in paged [:body :next-cursor]))))
++              (testing "the private tag and a tag extending it list nothing Private, refused or empty"
++                (is (= [] (leaks of-private)))
++                (is (= [] (leaks of-secret)))))))
++     done)))
++
++(deftest get-block-answers-404-for-private-content
++  (async done
++    ((run (fn [{:keys [visible] :as g} get!]
++            (p/let [control (get! (str "/semantic/blocks/" visible))
++                    responses (p/all (map #(get! (str "/semantic/blocks/" %)) (private-ids g)))]
++              (is (= 200 (:status control)) "a visible block still reads")
++              (doseq [[id response] (map vector (private-ids g) responses)]
++                (is (= 404 (:status response)) (str "getBlock " id))
++                (is (= [] (leaks response)) (str "getBlock " id))))))
++     done)))
++
++(deftest page-reads-answer-404-for-private-pages
++  (async done
++    ((run (fn [{:keys [plain private-page secret-page]} get!]
++            (p/let [control (p/all (map #(get! (str "/semantic/pages/" plain %)) ["" "/blocks" "/outline"]))
++                    responses (p/all (for [page [private-page secret-page]
++                                           suffix ["" "/blocks" "/outline"]]
++                                       (p/let [r (get! (str "/semantic/pages/" page suffix))]
++                                         [(str page suffix) r])))]
++              (is (= [200 200 200] (map :status control)) "a visible page still reads")
++              (doseq [[path response] responses]
++                (is (= 404 (:status response)) path)
++                (is (= [] (leaks response)) path)))))
++     done)))
++
++(deftest outline-of-a-visible-page-leaves-out-a-private-subtree
++  (async done
++    ((run (fn [{:keys [plain]} get!]
++            (p/let [outline (get! (str "/semantic/pages/" plain "/outline"))
++                    page-blocks (get! (str "/semantic/pages/" plain "/blocks?limit=100"))]
++              (is (= 200 (:status outline)))
++              (is (shows? outline "zz needle visible block") "the visible block is still in the outline")
++              (is (= [] (leaks outline)) "getPageOutline")
++              (is (= [] (leaks page-blocks)) "listPageBlocks"))))
++     done)))
++
++(deftest get-blocks-lists-private-ids-as-missing
++  (async done
++    ((run (fn [{:keys [plain visible] :as g} get!]
++            (p/let [ids (into [visible] (private-ids g))
++                    query (str "ids=" (string/join "," ids))
++                    views (p/all (map (fn [view]
++                                        (p/let [r (get! (str "/semantic/blocks?" query (when view (str "&view=" view))))]
++                                          [(or view "summary") r]))
++                                      [nil "outline" "signals"]))
++                    plain-outline (get! (str "/semantic/blocks?view=outline&ids=" plain))]
++              (doseq [[view response] views]
++                (is (= 200 (:status response)) view)
++                (is (= [] (leaks response)) view)
++                (is (= [visible] (map :uuid (get-in response [:body :blocks]))) view)
++                (is (= (set (private-ids g)) (set (get-in response [:body :missing]))) view))
++              (testing "a visible page's outline view leaves out the Private block's subtree"
++                (is (= [] (leaks plain-outline)))
++                (is (shows? plain-outline "zz needle visible block"))))))
++     done)))
++
++(deftest list-pages-leaves-out-private-pages
++  (async done
++    ((run (fn [{:keys [plain private-page secret-page]} get!]
++            (p/let [pages (get! "/semantic/pages?limit=200")
++                    listed (set (map :uuid (get-in pages [:body :blocks])))]
++              (is (= 200 (:status pages)))
++              (is (contains? listed plain) "a visible page is still listed")
++              (is (not (contains? listed private-page)))
++              (is (not (contains? listed secret-page)))
++              (is (= [] (leaks pages))))))
++     done)))
++
++(deftest page-selectors-leave-out-private-pages
++  ;; Every way a page read names its page: a UUID (above), a title, a journal date, and an outline's
++  ;; root block. A Private page is not found by any of them, and a title a visible page shares with a
++  ;; Private one names only the visible page, so no 409 lists the Private one.
++  (async done
++    ((run (fn [{:keys [self plain private-block child private-page secret-page]} get!]
++            (p/let [conn (.-conn self)
++                    journal (random-uuid)
++                    twin (random-uuid)
++                    visible-twin (p/let [r (ok! (request! self "POST" "/semantic/pages" {:title "zz Twin"}) 201)] (uuid-of r))
++                    _ (d/transact! conn [{:block/uuid journal :block/name "nov 9th, 2026" :block/title "Nov 9th, 2026"
++                                          :block/journal-day 20261109 :block/tags #{:logseq.class/Journal}
++                                          :block/created-at 1 :block/updated-at 1}
++                                         {:block/uuid twin :block/name "zz twin" :block/title "zz Twin"
++                                          :block/tags #{:logseq.class/Page} :block/created-at 1 :block/updated-at 1}])
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" journal "/properties/block%2Ftags") {:value ["private"]}) 200)
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" twin "/properties/block%2Ftags") {:value ["private"]}) 200)
++                    by-title (p/all (for [selector ["zz%20needle%20private%20page" "zz%20needle%20secret%20page" "2026-11-09"]
++                                          suffix ["" "/blocks" "/outline" "/references" "/backlinks"]]
++                                      (p/let [r (get! (str "/semantic/pages/" selector suffix))]
++                                        [(str selector suffix) r])))
++                    twin-read (get! "/semantic/pages/zz%20Twin")
++                    roots (p/all (map #(get! (str "/semantic/pages/" plain "/outline?root=" %)) [private-block child]))]
++              (doseq [[path response] by-title]
++                ;; The 404 names the selector it was given, so the check is that no Private uuid shows.
++                (is (= 404 (:status response)) path)
++                (is (not-any? #(shows? response (str %)) [private-page secret-page journal]) path))
++              (testing "a title shared with a Private page names the visible page"
++                (is (= 200 (:status twin-read)) (pr-str twin-read))
++                (is (= visible-twin (get-in twin-read [:body :uuid])))
++                (is (not (shows? twin-read (str twin)))))
++              (testing "an outline's root may not be a Private block"
++                (doseq [response roots]
++                  (is (= 400 (:status response)))
++                  (is (= [] (leaks response))))))))
++     done)))
++
++(deftest a-visible-block-leaves-out-a-private-child
++  ;; A visible block with one visible and one Private child: the outline's fold counts only the
++  ;; visible child, and listPageBlocks' tree and getBlocks' outline view leave the Private one out.
++  (async done
++    ((run (fn [{:keys [self plain]} get!]
++            (p/let [r (ok! (request! self "POST" "/semantic/block-trees"
++                                     {:target-id (str plain)
++                                      :blocks [{:title "zz needle visible parent"
++                                                :children [{:title "zz needle visible child"}
++                                                           {:title "zz needle private block as a child"}]}]})
++                           201)
++                    parent (get-in r [:body :blocks 0])
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" (get-in parent [:children 1 :uuid]) "/properties/block%2Ftags")
++                                     {:value ["private"]})
++                           200)
++                    folded (get! (str "/semantic/pages/" plain "/outline?depth=1"))
++                    page-blocks (get! (str "/semantic/pages/" plain "/blocks?limit=100"))
++                    bulk (get! (str "/semantic/blocks?view=outline&ids=" (:uuid parent)))]
++              (is (string/includes? (get-in folded [:body :markdown]) "zz needle visible parent (+1 block")
++                  (get-in folded [:body :markdown]))
++              (is (shows? page-blocks "zz needle visible child"))
++              (is (= [] (leaks page-blocks)))
++              (is (shows? bulk "zz needle visible child"))
++              (is (= [] (leaks bulk))))))
++     done)))
++
++(deftest list-page-blocks-pages-skip-private-roots
++  ;; zz Plain has five top-level blocks, the last one Private. listPageBlocks pages over the four
++  ;; visible roots only: the Private root takes no slot, leaves no null entry and gives no cursor.
++  (async done
++    ((run (fn [{:keys [plain visible visible-link visible-topic visible-rel]} get!]
++            (p/let [visible-roots [visible visible-link visible-topic visible-rel]
++                    all (get! (str "/semantic/pages/" plain "/blocks?limit=100"))
++                    exact (get! (str "/semantic/pages/" plain "/blocks?limit=4"))
++                    first-two (get! (str "/semantic/pages/" plain "/blocks?limit=2"))
++                    next-two (get! (str "/semantic/pages/" plain "/blocks?limit=2&cursor="
++                                        (js/encodeURIComponent (get-in first-two [:body :next-cursor]))))]
++              (is (= visible-roots (map :uuid (get-in all [:body :blocks]))) (pr-str (:body all)))
++              (is (nil? (get-in all [:body :next-cursor])))
++              (is (= visible-roots (map :uuid (get-in exact [:body :blocks]))))
++              (is (nil? (get-in exact [:body :next-cursor])) "a page holding every visible root is the last")
++              (is (= (take 2 visible-roots) (map :uuid (get-in first-two [:body :blocks]))))
++              (is (= (drop 2 visible-roots) (map :uuid (get-in next-two [:body :blocks]))))
++              (is (nil? (get-in next-two [:body :next-cursor]))))))
++     done)))
++
++(deftest backlinks-other-group-leaves-out-private-holders
++  ;; The app records a property key in :block/refs, so a block holding zz Rel refers to the zz Rel
++  ;; property and lands in its backlinks' `other` group. Server writes don't record that ref, so the
++  ;; test adds it for the three holders: one visible, one under a Private block, one on a Private page.
++  (async done
++    ((run (fn [{:keys [self rel visible-rel grandchild on-secret]} get!]
++            (p/let [conn (.-conn self)
++                    rel (:db/id (d/entity @conn (keyword rel)))
++                    rel-uuid (:block/uuid (d/entity @conn rel))
++                    _ (d/transact! conn (for [u [visible-rel grandchild on-secret]]
++                                          [:db/add [:block/uuid (uuid u)] :block/refs rel]))
++                    of-rel (get! (str "/semantic/pages/" rel-uuid "/backlinks?limit=100"))]
++              (is (= 200 (:status of-rel)) (pr-str of-rel))
++              (is (= [] (leaks of-rel)))
++              (is (= [visible-rel] (map :uuid (get-in of-rel [:body :other :items]))) (pr-str (:body of-rel)))
++              (is (= 1 (get-in of-rel [:body :other :count])))
++              (is (= 1 (get-in of-rel [:body :total])) "total counts only the visible holder"))))
++     done)))
++
++(deftest knowledge-index-reference-count-matches-backlinks-total
++  ;; listKnowledgeIndex's reference-count is getPageBacklinks' total, so it leaves out Private
++  ;; holders too and doesn't show how many there are.
++  (async done
++    ((run (fn [{:keys [plain]} get!]
++            (p/let [backlinks (get! (str "/semantic/pages/" plain "/backlinks?limit=100"))
++                    index (get! "/semantic/knowledge-index?limit=200")
++                    entry (first (filter #(= plain (:uuid %)) (get-in index [:body :pages])))]
++              (is (= 200 (:status index)))
++              (is (some? entry) (pr-str (:body index)))
++              (is (= 2 (get-in backlinks [:body :total])))
++              (is (= (get-in backlinks [:body :total]) (:reference-count entry))))))
++     done)))
++
++(deftest outlines-say-when-private-blocks-are-left-out
++  ;; A delete removes a block's or page's whole subtree, Private blocks included, so the audit log's
++  ;; before-snapshot (getBlocks view=outline, getPageOutline) must be able to tell that its outline
++  ;; isn't the whole of it: `private-omitted: true` whenever a Private block sits under the page or
++  ;; root block, at any depth and whatever part of the outline the call reads.
++  (async done
++    ((run (fn [{:keys [self plain linker-page visible]} get!]
++            (p/let [r (ok! (request! self "POST" "/semantic/block-trees"
++                                     {:target-id (str plain)
++                                      :blocks [{:title "zz needle deep parent"
++                                                :children [{:title "zz needle deep child"
++                                                            :children [{:title "zz needle private block, a grandchild"}]}]}]})
++                           201)
++                    parent (get-in r [:body :blocks 0])
++                    deep-child (get-in parent [:children 0 :uuid])
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" (get-in parent [:children 0 :children 0 :uuid]) "/properties/block%2Ftags")
++                                     {:value ["private"]})
++                           200)
++                    page-outline (get! (str "/semantic/pages/" plain "/outline"))
++                    folded (get! (str "/semantic/pages/" plain "/outline?depth=1"))
++                    first-root (get! (str "/semantic/pages/" plain "/outline?limit=1"))
++                    rooted (get! (str "/semantic/pages/" plain "/outline?root=" (:uuid parent)))
++                    plain-root (get! (str "/semantic/pages/" plain "/outline?root=" visible))
++                    linker (get! (str "/semantic/pages/" linker-page "/outline"))
++                    bulk (get! (str "/semantic/blocks?view=outline&ids=" (string/join "," [visible (:uuid parent) deep-child plain])))
++                    by-id (into {} (map (juxt :uuid identity)) (get-in bulk [:body :blocks]))]
++              (testing "a page outline with Private blocks under it says so, however it is read"
++                (is (= [] (leaks page-outline)))
++                (is (true? (get-in page-outline [:body :private-omitted])) (pr-str (:body page-outline)))
++                (is (true? (get-in folded [:body :private-omitted])))
++                (is (true? (get-in first-root [:body :private-omitted])) "the Private root is past the first page"))
++              (testing "an outline rooted at a block says so only when a Private block is under it"
++                (is (true? (get-in rooted [:body :private-omitted])))
++                (is (not (contains? (:body plain-root) :private-omitted))))
++              (testing "a page with no Private block under it has no flag"
++                (is (= 200 (:status linker)))
++                (is (not (contains? (:body linker) :private-omitted))))
++              (testing "getBlocks' outline view flags each entry with a Private block under it"
++                (is (= [] (leaks bulk)))
++                (is (not (contains? (by-id visible) :private-omitted)))
++                (is (true? (:private-omitted (by-id (:uuid parent)))) "a Private grandchild")
++                (is (true? (:private-omitted (by-id deep-child))) "a Private child")
++                (is (true? (:private-omitted (by-id plain))) "a page")))))
++     done)))
++
++(deftest list-tasks-leaves-out-private-tasks
++  ;; listTasks reads the Task class index as listTagObjects does, so it leaves out the same Private
++  ;; holders: a task on a Private page, on a page with a tag extending Private, and under a Private block.
++  (async done
++    ((run (fn [{:keys [self plain private-page secret-page grandchild]} get!]
++            (p/let [task! (fn [title page]
++                            (p/let [r (ok! (request! self "POST" "/semantic/tasks" {:title title :page-id (str page)}) 201)]
++                              (uuid-of r)))
++                    visible-task (task! "zz needle visible task" plain)
++                    _ (task! "zz needle task on a private page" private-page)
++                    _ (task! "zz needle task on a secret page" secret-page)
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" grandchild "/properties/block%2Ftags") {:value ["Task"]}) 200)
++                    tasks (get! "/semantic/tasks?limit=100")
++                    paged (get! "/semantic/tasks?limit=1")]
++              (is (= 200 (:status tasks)) (pr-str tasks))
++              (is (= [] (leaks tasks)))
++              (is (= [visible-task] (map :uuid (get-in tasks [:body :tasks]))) (pr-str (:body tasks)))
++              (testing "paging skips Private tasks"
++                (is (= [visible-task] (map :uuid (get-in paged [:body :tasks]))))
++                (is (nil? (get-in paged [:body :next-cursor])))))))
++     done)))
++
++(deftest knowledge-index-summary-leaves-out-a-private-first-block
++  ;; A visible page's summary is its first top-level block's text; when that block is Private, the
++  ;; page has no summary, as getPageOutline leaves the block out.
++  (async done
++    ((run (fn [{:keys [self]} get!]
++            (p/let [page! (fn [title] (p/let [r (ok! (request! self "POST" "/semantic/pages" {:title title}) 201)] (uuid-of r)))
++                    hidden (page! "zz Summary hidden")
++                    shown (page! "zz Summary shown")
++                    r (ok! (request! self "POST" "/semantic/block-trees"
++                                     {:target-id (str hidden) :blocks [{:title "**Summary:** zz needle private summary"}]})
++                           201)
++                    _ (ok! (request! self "POST" "/semantic/block-trees"
++                                     {:target-id (str shown) :blocks [{:title "**Summary:** zz visible summary"}]})
++                           201)
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" (get-in r [:body :blocks 0 :uuid]) "/properties/block%2Ftags")
++                                     {:value ["private"]})
++                           200)
++                    index (get! "/semantic/knowledge-index?limit=200")
++                    by-uuid (into {} (map (juxt :uuid identity)) (get-in index [:body :pages]))]
++              (is (= 200 (:status index)))
++              (is (= "zz visible summary" (:summary (by-uuid shown))) (pr-str (by-uuid shown)))
++              (is (some? (by-uuid hidden)) "the visible page is still listed")
++              (is (not (contains? (by-uuid hidden) :summary)) (pr-str (by-uuid hidden)))
++              (is (not (shows? index "private summary"))))))
++     done)))
++
++(defn- tag-titles [conn id]
++  (set (map :block/title (:block/tags (d/entity @conn [:block/uuid (uuid (str id))])))))
++
++(deftest batch-insert-refuses-properties-on-private-content
++  ;; batchInsertBlockTrees writes an entry's properties onto the page or block it names, but the
++  ;; reads (and so the audit log's before-snapshot) can't see Private content. An entry with
++  ;; properties whose page or target is Private is refused, naming the entry, by every selector: a
++  ;; page title (Private, or tagged with a tag extending it), a journal date, and a target-id title,
++  ;; journal date or UUID (a page, or a block under a Private block). Nothing is written.
++  (async done
++    ((run (fn [{:keys [self plain private-page secret-page private-block child on-private]} get!]
++            (p/let [conn (.-conn self)
++                    journal (random-uuid)
++                    _ (d/transact! conn [{:block/uuid journal :block/name "nov 9th, 2026" :block/title "Nov 9th, 2026"
++                                          :block/journal-day 20261109 :block/tags #{:logseq.class/Journal}
++                                          :block/created-at 1 :block/updated-at 1}])
++                    _ (ok! (request! self "PUT" (str "/semantic/blocks/" journal "/properties/block%2Ftags") {:value ["private"]}) 200)
++                    _ (ok! (request! self "POST" "/semantic/properties" {:title "zz Note" :type "default"}) 201)
++                    props {"block/tags" ["zz Topic"]}
++                    cases [["page title" {:page "zz needle private page"} private-page]
++                           ["page title, a tag extending Private" {:page "zz needle secret page"} secret-page]
++                           ["page journal date" {:page "2026-11-09"} journal]
++                           ["target-id title" {:target-id "zz needle private page"} private-page]
++                           ["target-id journal date" {:target-id "2026-11-09"} journal]
++                           ["target-id page UUID" {:target-id (str secret-page)} secret-page]
++                           ["target-id block under a Private block" {:target-id (str child)} child]
++                           ["target-id Private block UUID, a node property"
++                            {:target-id (str private-block) :properties {"zz Rel" [(str plain)]}} private-block]
++                           ["target-id block on a Private page, a text property"
++                            {:target-id (str on-private) :properties {"zz Note" "zz overwrite"}} on-private]
++                           ["page title, empty properties" {:page "zz needle private page" :properties {}} private-page]]
++                    before (into {} (map (fn [[_ _ id]] [id (tag-titles conn id)])) cases)
++                    refused (p/all (for [[label selector] cases]
++                                     (p/let [r (request! self "POST" "/semantic/block-trees/batch"
++                                                         {:entries [{:page "zz Plain" :blocks [{:title "zz first entry"}]}
++                                                                    (merge {:properties props} selector)]})]
++                                       [label r])))]
++              (doseq [[label response] refused]
++                (is (= 400 (:status response)) (str label " " (pr-str response)))
++                (is (string/starts-with? (str (get-in response [:body :error])) "entries[1]: ") (str label " " (pr-str response)))
++                (is (string/includes? (str (get-in response [:body :error])) "can't be read") label))
++              (testing "nothing was written: no tag added, the first entry not inserted"
++                (doseq [[_ _ id] cases]
++                  (is (= (before id) (tag-titles conn id)) (str id)))
++                (is (empty? (d/q '[:find ?b :where [?b :block/title "zz first entry"]] @conn))))
++              (testing "properties on a visible page, a page the entry creates, and a Private page given blocks alone still go ahead"
++                (p/let [visible (request! self "POST" "/semantic/block-trees/batch"
++                                          {:entries [{:page "zz Plain" :properties props}]})
++                        created (request! self "POST" "/semantic/block-trees/batch"
++                                          {:entries [{:page "zz brand new page" :properties props}]})
++                        blocks-only (request! self "POST" "/semantic/block-trees/batch"
++                                              {:entries [{:page "zz needle private page" :blocks [{:title "zz plain insert"}]}]})]
++                  (is (= 201 (:status visible)) (pr-str visible))
++                  (is (contains? (tag-titles conn plain) "zz Topic"))
++                  (is (= 201 (:status created)) (pr-str created))
++                  (is (= 201 (:status blocks-only)) (pr-str blocks-only)))))))
++     done)))
+diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+index f7d385a..365c634 100644
+--- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
++++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+@@ -30,6 +30,7 @@
+             [logseq.db-sync.semantic-property-classes-root-test]
+             [logseq.db-sync.semantic-promote-page-to-tag-test]
+             [logseq.db-sync.semantic-private-tags-test]
++            [logseq.db-sync.semantic-private-reads-test]
+             [logseq.db-sync.semantic-page-tag-value-test]
+             [logseq.db-sync.semantic-readable-writes-test]
+             [logseq.db-sync.semantic-edit-stamps-test]

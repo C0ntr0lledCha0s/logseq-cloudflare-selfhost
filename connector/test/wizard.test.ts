@@ -1275,7 +1275,17 @@ describe("service tokens", () => {
       syncHandler = (request) =>
         new URL(request.url).pathname === "/api/v1/graphs"
           ? tokenSync(request)
-          : Response.json({ uuid: PAGE_ID, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: [], missing: [] });
+          : Response.json({
+              uuid: PAGE_ID,
+              kind: "page",
+              title: "Notes",
+              markdown: "",
+              "block-count": 0,
+              truncated: false,
+              // getBlocks finds each id asked for, so an overwrite's snapshot read finds its block.
+              blocks: (new URL(request.url).searchParams.get("ids") ?? "").split(",").filter(Boolean).map((uuid) => ({ uuid, title: "a" })),
+              missing: [],
+            });
     }
 
     it("the next /mcp call after a narrowing refuses the removed graph, and a write after write-to-read (spec 8.1)", async () => {

@@ -103,6 +103,11 @@ const CLASS_SCHEMA_TOOLS = new Set([
   "batch_insert_block_trees",
 ]);
 
+/** The sentence on each tool that can tag a block or page Private (LC-145): reads then leave it out, so the connector's later writes to it are refused. */
+export const PRIVATE_TAG_HINT =
+  "Tagging something Private can't be undone through the connector: reads then leave it out, so a later write to it (removing the tag included) is refused; the owner removes the tag in Logseq. Ask before tagging anything Private.";
+const PRIVATE_TAG_TOOLS = new Set(["set_block_property", "batch_set_block_property", "batch_insert_block_trees"]);
+
 /** Usage conventions added to the generated descriptions of the tools they concern. */
 const HINTS: Record<string, string> = {
   insert_block_tree:
@@ -133,6 +138,7 @@ function description(op: GraphOperation): string {
   if (FENCE_TOOLS.has(op.name)) parts.push(FENCE_HINT);
   if (DISPLAY_TYPE_TOOLS.has(op.name)) parts.push(DISPLAY_TYPE_HINT);
   if (CLASS_SCHEMA_TOOLS.has(op.name)) parts.push(CLASS_SCHEMA_HINT);
+  if (PRIVATE_TAG_TOOLS.has(op.name)) parts.push(PRIVATE_TAG_HINT);
   if (STAMPING_TOOLS.has(op.name)) parts.push(STAMP_HINT);
   if (HOLDER_STAMPING_TOOLS.has(op.name)) parts.push(HOLDER_STAMP_HINT);
   if (Object.hasOwn(PREVIEW_TOOLS, op.name)) parts.push(WRITE_PREVIEW_HINT);
