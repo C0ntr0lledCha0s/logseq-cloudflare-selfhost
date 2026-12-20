@@ -673,7 +673,8 @@ export function audited(
       refusal = error;
       // Out of scope: the graph is the owner's, so the row is stored against it and that graph's activity
       // log lists it (LC-107). Any token scoped to the graph reads that log, so the row keeps nothing the
-      // refused caller chose (reason, UUIDs, pages) and `fail` stores the error without its covered aliases.
+      // refused caller chose (reason, UUIDs, pages, the mcp-session-id header: r2-light-1) and `fail`
+      // stores the error without its covered aliases.
       if (error instanceof OutOfScopeError) graphId = error.graphId;
     }
     const outside = refusal instanceof OutOfScopeError;
@@ -704,7 +705,7 @@ export function audited(
         dryRun,
         reason: reason ?? null,
         client: ctx.client,
-        session: ctx.session,
+        session: outside ? null : ctx.session,
         addressed: outside ? [] : addressedBy(args),
         pages: known,
         before: snapshot.before,
@@ -787,7 +788,7 @@ export async function auditRefusal(
             dryRun: false,
             reason: null,
             client: ctx.client,
-            session: ctx.session,
+            session: null,
             addressed: [],
             pages: [],
             before: null,
