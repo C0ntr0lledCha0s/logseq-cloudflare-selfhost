@@ -60,11 +60,15 @@
 // the median of three warm runs). Then, on a graph of 100,000 plain blocks (BLANK_LARGE, also written
 // by the dev build), a one-page deleteBlankBlocks dry run must list its 10 blank leaves within
 // BLANK_LARGE_MS (25 ms, the median of three warm runs), so the predicate's cost follows the page,
-// not the graph. It prints each timing under its check. Node on a developer machine guides the
-// numbers; it does not measure the Durable Object on Cloudflare.
+// not the graph. Then, on a graph of 20,000 tagged blocks and 20,000 tasks (REFRESH_LARGE, written
+// by the dev build with the refs the app stores), a whole-graph refreshRefs preview must change
+// nothing within REFRESH_LARGE_MS (6,000 ms, the median of three warm runs), since patch 0070 reads
+// every block that holds a ref. It prints each timing under its check. Node on a developer machine
+// guides the numbers; it does not measure the Durable Object on Cloudflare.
 //
 // Exits 0 when every check passes, 1 when one fails (naming it), and 2 when either build is
-// missing. Seeding takes about 220 s, 50 s of it the sync-status graph and 60 s the BLANK_LARGE one.
+// missing. Seeding takes about 260 s, 50 s of it the sync-status graph, 60 s the BLANK_LARGE one and
+// 40 s the REFRESH_LARGE one.
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -1200,6 +1204,100 @@ export async function blankLargeChecks(upstream, bundle, { database, seededMs })
   }
 }
 
+// refreshRefs over a whole graph of blocks holding refs
+// ======================================================
+
+/**
+ * A whole-graph refreshRefs preview reads every block that holds a ref (patch 0070, LC-117: a stale
+ * ref can sit on any of them, whatever its title holds), so its time follows the number of such
+ * blocks. REFRESH_LARGE.pages pages each hold REFRESH_LARGE.tagged blocks tagged with a tag and
+ * REFRESH_LARGE.tasks tasks with a status, written by the dev build with the refs the app's pipeline
+ * stores for them (the tag or Task class, the Tags property and the Status property), so nothing is
+ * stale and the preview must scan the whole graph and list nothing. Before review round 2 every one
+ * of them was parsed as a title and rebuilt, about 1 ms a block; now a tagged block is judged from
+ * its datoms and a task by one shared ref builder.
+ */
+export const REFRESH_LARGE = { pages: 400, tagged: 50, tasks: 50 };
+
+/**
+ * The whole-graph preview over REFRESH_LARGE's 40,000 blocks must answer within this many ms (the
+ * median of three warm runs): about three times the 2.1 s a developer machine measured (about 3.5 s
+ * of Durable Object CPU at the 1.65 runner-to-Cloudflare ratio, well inside its 30 s limit). Before
+ * review round 2 the dev build took about 1 ms a block, which puts this graph past 40 s.
+ */
+export const REFRESH_LARGE_MS = 6000;
+
+/** A uuid for the n-th REFRESH_LARGE fixture entity (apart from the other fixtures' uuids). */
+const refreshLargeUuid = (n) => `00000000-0000-4000-b000-${n.toString(16).padStart(12, "0")}`;
+
+const REFRESH_TAG = ":user.class/Release-refresh-topic";
+
+/** EDN transactions writing the REFRESH_LARGE graph: the tag, then one transaction per page with its blocks. */
+export function refreshLargeTx() {
+  const str = JSON.stringify;
+  let n = 0;
+  const tag = `[{:db/ident ${REFRESH_TAG} :block/uuid #uuid ${str(refreshLargeUuid(0xffffff))} :block/title "Release refresh topic" :block/name "release refresh topic" :block/tags #{:logseq.class/Tag} :logseq.property.class/extends #{:logseq.class/Root} :block/created-at 1 :block/updated-at 1}]`;
+  const pages = Array.from({ length: REFRESH_LARGE.pages }, (_, i) => {
+    const uuid = refreshLargeUuid(n++);
+    const title = `Release refresh filler ${i}`;
+    const page = `{:block/uuid #uuid ${str(uuid)} :block/title ${str(title)} :block/name ${str(title.toLowerCase())} :block/tags #{:logseq.class/Page} :block/created-at 1 :block/updated-at 1}`;
+    const block = (b, text, attrs) =>
+      `{:block/uuid #uuid ${str(refreshLargeUuid(n++))} :block/title ${str(`${title} ${text} ${b}`)} :block/page [:block/uuid #uuid ${str(uuid)}] :block/parent [:block/uuid #uuid ${str(uuid)}] :block/order ${str(`a${b.toString(36)}`)} ${attrs} :block/created-at 1 :block/updated-at 1}`;
+    const tagged = Array.from({ length: REFRESH_LARGE.tagged }, (_, b) =>
+      block(b, "tagged", `:block/tags #{${REFRESH_TAG}} :block/refs #{${REFRESH_TAG} :block/tags}`),
+    );
+    const tasks = Array.from({ length: REFRESH_LARGE.tasks }, (_, b) =>
+      block(REFRESH_LARGE.tagged + b, "task", ":block/tags #{:logseq.class/Task} :logseq.property/status :logseq.property/status.todo :block/refs #{:logseq.class/Task :logseq.property/status :block/tags}"),
+    );
+    return `[${page} ${[...tagged, ...tasks].join(" ")}]`;
+  });
+  return [tag, ...pages];
+}
+
+/**
+ * Sends a whole-graph refreshRefs preview four times: each must answer 200 changing nothing (none of
+ * the fixture's refs is stale) and not truncated, and the median of the last three within `limitMs`.
+ * Returns the timings as a note.
+ */
+export async function checkRefreshOnLargeGraph(stub, limitMs = REFRESH_LARGE_MS) {
+  const runs = await timed(() => call(stub, "POST", "/semantic/refresh-refs", {}), 4);
+  for (const { res } of runs) {
+    if (res.status !== 200) throw new Error(`HTTP ${res.status}: ${res.text.slice(0, 300)}`);
+    const body = res.json;
+    if (body.applied !== false) throw new Error(`applied ${JSON.stringify(body.applied)}, expected false`);
+    if (!Array.isArray(body.changed) || body.changed.length !== 0) throw new Error(`changed ${JSON.stringify(body.changed).slice(0, 300)}, expected []`);
+    if (body.truncated) throw new Error("truncated, expected the whole graph in one call");
+  }
+  const warm = runs.slice(1).map((r) => r.ms).sort((a, b) => a - b)[1];
+  const note = `${runs[0].ms} ms, then ${runs.slice(1).map((r) => r.ms).join(", ")} ms (median ${warm} ms)`;
+  if (warm > limitMs) throw new Error(`answered after ${note}, expected under ${limitMs} ms`);
+  return note;
+}
+
+/** Seeds the REFRESH_LARGE graph with the dev build: call it before any release bundle runs. Returns {database, seededMs}. */
+export function seedRefreshLarge(upstream) {
+  const start = performance.now();
+  const database = seededDatabase(upstream, refreshLargeTx());
+  return { database, seededMs: Math.round(performance.now() - start) };
+}
+
+/** The whole-graph preview on the graph seedRefreshLarge made. Returns [{name, ok, error?, note?}]. */
+export async function refreshLargeChecks(upstream, bundle, { database, seededMs }) {
+  const total = REFRESH_LARGE.pages * (REFRESH_LARGE.tagged + REFRESH_LARGE.tasks);
+  const name = `over ${total.toLocaleString("en-GB")} tagged blocks and tasks: a whole-graph refreshRefs preview changes nothing within ${REFRESH_LARGE_MS} ms`;
+  try {
+    const { stub, close } = await loadReleaseSyncDO(upstream, bundle, { database });
+    try {
+      const note = await checkRefreshOnLargeGraph(stub);
+      return [{ name, ok: true, note: `${total.toLocaleString("en-GB")} blocks seeded in ${seededMs} ms; ${note}` }];
+    } finally {
+      close();
+    }
+  } catch (error) {
+    return [{ name, ok: false, error: error.message }];
+  }
+}
+
 /**
  * Calls `fn` with console.error, warn, log and info replaced by recorders, and puts each back when
  * it settles (or throws). Resolves to {value, calls: [{level, args}]}.
@@ -1662,6 +1760,7 @@ export async function runReleaseQueryCheck(upstream, { bundle } = {}) {
   const database = seededDatabase(upstream, staleTx(fixture));
   const syncStatus = seedSyncStatus(upstream);
   const blankLarge = seedBlankLarge(upstream);
+  const refreshLarge = seedRefreshLarge(upstream);
   const { stub, close } = await loadReleaseSyncDO(upstream, bundle, { database, env: insightEnv() });
   const results = [];
   try {
@@ -1689,6 +1788,7 @@ export async function runReleaseQueryCheck(upstream, { bundle } = {}) {
   }
   results.push(...(await syncStatusChecks(upstream, bundle, syncStatus)));
   results.push(...(await blankLargeChecks(upstream, bundle, blankLarge)));
+  results.push(...(await refreshLargeChecks(upstream, bundle, refreshLarge)));
   return results;
 }
 
