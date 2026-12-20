@@ -97,7 +97,7 @@ export const NO_CONTEXT_TOOLS: Readonly<Record<string, string>> = Object.freeze(
   create_property: "the response already names the property by title",
   update_property: "the response already names the property by title",
   delete_property: "the dry run and refusal already name the property; deletes of properties are not block writes",
-  refresh_refs: "the response already lists each changed block's text before and after",
+  refresh_refs: "the response already lists each changed block by uuid and page, with its text before and after when the title changes",
   save_document: "the response already names the asset and its journal or page",
   save_file_from_url: "the response already names the asset and its journal or page",
   set_page_favorite: "the response names the page and returns the whole list",

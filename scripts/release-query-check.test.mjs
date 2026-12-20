@@ -907,3 +907,40 @@ test("checkBlankOnLargeGraph passes a quick answer listing the page's 10 blank l
   const coldSlow = fakeStub({ status: 200, body: good, delay: [90, 0, 0, 0] });
   assert.match(await checkBlankOnLargeGraph(coldSlow, "p1", 40), /median \d+ ms/, "a slow cold run is not bounded");
 });
+
+test("the whole-graph refresh graph holds 20,000 tagged blocks and 20,000 tasks on 400 pages, each with the refs the app stores, the same on every build", async () => {
+  const { refreshLargeTx, REFRESH_LARGE } = await import(script);
+  const txs = refreshLargeTx();
+  assert.deepEqual(refreshLargeTx(), txs, "the same on every build");
+  assert.deepEqual(REFRESH_LARGE, { pages: 400, tagged: 50, tasks: 50 });
+  assert.equal(txs.length, 1 + REFRESH_LARGE.pages, "the tag, then one transaction per page");
+  const count = (re) => txs.slice(1).flatMap((tx) => tx.match(re) ?? []).length;
+  assert.equal(count(/:block\/parent/g), 40_000);
+  assert.equal(count(/:block\/refs #\{:user\.class\/Release-refresh-topic :block\/tags\}/g), 20_000, "a tagged block's refs: its tag and the Tags property");
+  assert.equal(count(/:block\/refs #\{:logseq\.class\/Task :logseq\.property\/status :block\/tags\}/g), 20_000, "a task's refs: Task, Status and Tags");
+  assert.equal(count(/:logseq\.property\/status :logseq\.property\/status\.todo/g), 20_000);
+  assert.ok(!txs.some((tx) => /deleted-at|Private/.test(tx)), "nothing Private or recycled");
+  const own = txs.flatMap((tx) => [...tx.matchAll(/\{(?::db\/ident \S+ )?:block\/uuid #uuid "([^"]+)"/g)].map((m) => m[1]));
+  assert.equal(own.length, 40_401, "the tag, 400 pages and 40,000 blocks");
+  assert.equal(new Set(own).size, own.length, "every uuid once");
+});
+
+test("the whole-graph refresh bound over 40,000 blocks holding refs is 6,000 ms", async () => {
+  const { REFRESH_LARGE_MS } = await import(script);
+  assert.equal(REFRESH_LARGE_MS, 6000);
+});
+
+test("checkRefreshOnLargeGraph passes a quick preview that changes nothing, and fails a refusal, an apply, a change, a truncation or a slow answer", async () => {
+  const { checkRefreshOnLargeGraph } = await import(script);
+  const good = { applied: false, changed: [] };
+  assert.match(await checkRefreshOnLargeGraph(fakeStub({ status: 200, body: good })), /median \d+ ms/);
+  await assert.rejects(checkRefreshOnLargeGraph(fakeStub({ status: 409, body: { error: "E2EE" } })), /HTTP 409/);
+  await assert.rejects(checkRefreshOnLargeGraph(fakeStub({ status: 200, body: { ...good, applied: true } })), /applied true, expected false/);
+  await assert.rejects(checkRefreshOnLargeGraph(fakeStub({ status: 200, body: { ...good, changed: [{ uuid: "b1" }] } })), /expected \[\]/);
+  await assert.rejects(checkRefreshOnLargeGraph(fakeStub({ status: 200, body: { ...good, truncated: true } })), /truncated/);
+  await assert.rejects(checkRefreshOnLargeGraph(fakeStub({ status: 200, body: good, delay: 60 }), 40), /expected under 40 ms/);
+  const twoSlow = fakeStub({ status: 200, body: good, delay: [0, 5, 60, 60] });
+  await assert.rejects(checkRefreshOnLargeGraph(twoSlow, 40), /expected under 40 ms/, "the median of the warm runs is bounded");
+  const coldSlow = fakeStub({ status: 200, body: good, delay: [90, 0, 0, 0] });
+  assert.match(await checkRefreshOnLargeGraph(coldSlow, 40), /median \d+ ms/, "a slow cold run is not bounded");
+});

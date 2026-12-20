@@ -5,6 +5,7 @@ tags: [stub, outliner, move, placement, datoms, property-values, regression-test
 seen:
   - 2026-11-04 – item 14, PR #20 (move_blocks before/after nested the block inside the target)
   - 2026-11-04 – item 15, PR #21 (list_page_blocks listed property value blocks as top-level blocks)
+  - 2026-12-19 – LC-116, patch 0069 (a test hand-transacted the `:block/refs` for a `((uuid))` the API never stored, so the reference guard looked covered; `docs/solutions/api/a-server-title-parse-must-store-every-ref-form-the-app-parse-stores.md`)
 promoted_to: ["CLAUDE.md Conventions", "REVIEW.md"]
 ---
 

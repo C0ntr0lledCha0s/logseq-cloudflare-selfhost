@@ -1,0 +1,290 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index 9d575b6..d454eb1 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -3149,9 +3149,21 @@
+   result, answers a delete that went through; by default 204."
+   ([context entity] (delete-node! context entity (fn [_] (js/Response. nil #js {:status 204}))))
+   ([context entity deleted] (delete-node! context entity deleted (constantly nil)))
+-  ([{:keys [^js self ^js url conn db]} entity deleted preview]
++  ([{:keys [^js self ^js url conn db creator]} entity deleted preview]
+    (let [journal? (some? (:block/journal-day entity))
+          time-zone (when journal? (owner-time-zone self))
++         delete! (fn [conn]
++                   (if journal?
++                     (outliner-page/delete! conn (:block/uuid entity) :today-day (today-journal-day time-zone))
++                     (outliner-page/delete! conn (:block/uuid entity))))
++         ;; A flagged delete refuses on a stamp conflict, as authored-write! does, without going
++         ;; through it: a node delete doesn't stamp (not even the blocks whose links it rewrites).
++         ;; So it is refused only when the conflict outlives the delete, tried on a copy: deleting
++         ;; the property in the way clears it. A delete the copy refuses leaves the conflict as is.
++         stamp-conflict (when (and (:stamp? creator) (check-stamp-schema db))
++                          (let [copy (dry-run-conn conn)]
++                            (try (delete! copy) (catch :default _ nil))
++                            (check-stamp-schema @copy)))
+          flags (into {} (map (juxt identity #(flag-param url %))) delete-flags)
+          invalid (some #(when (= ::invalid (get flags %)) %) delete-flags)
+          kind (block-kind entity)
+@@ -3164,6 +3176,7 @@
+        invalid (http/bad-request (str invalid " must be true or false"))
+        (ldb/built-in? entity) (http/bad-request (str "built-in " kind " cannot be deleted"))
+        (and journal? (nil? time-zone)) (invalid-time-zone-response self)
++       stamp-conflict (http/error-response (:error stamp-conflict) (:status stamp-conflict))
+        (get flags "dry-run") (http/json-response nil (cond-> (merge {:dry-run true
+                                                                      :uuid (uuid-string (:block/uuid entity))
+                                                                      :kind kind
+@@ -3179,9 +3192,7 @@
+                                                      {:requires requires})
+                                           409)
+        :else
+-       (if-let [result (if journal?
+-                         (outliner-page/delete! conn (:block/uuid entity) :today-day (today-journal-day time-zone))
+-                         (outliner-page/delete! conn (:block/uuid entity)))]
++       (if-let [result (delete! conn)]
+          (do (broadcast-change! self)
+              (deleted result))
+          (http/bad-request (str kind " cannot be deleted")))))))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
+index 1434102..595f0f6 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
+@@ -1725,3 +1725,239 @@
+           (testing "unstamped and decoy-valued blocks are absent"
+             (doseq [k [:unstamped :decoy :no-time]]
+               (is (not-any? #{(ids k)} (concat day week)) (name k)))))))))
++
++;; LC-104: page, tag and property deletes refuse on a stamp conflict, as every other flagged write
++;; does. They go through delete-node!, which wrote with outliner-page/delete! outside
++;; authored-write!, so they never ran the conflict check. The class: each node kind (page, tag,
++;; property), as a real delete and as a dry run, under each kind of conflict (a decoy titled
++;; editedBy, a stamp ident holding the wrong type, the choice's UUID held by a block). The same
++;; delete without the flag still goes through, so the refusal is the flag's.
++;; Before the fix each flagged delete went through, e.g. for the decoy:
++;;   page:      expected: (= 409 (:status response))  actual: (not (= 409 200))
++;;   tag, property: actual: (not (= 409 204)); each dry run: actual: (not (= 409 200))
++(deftest node-deletes-refuse-on-a-stamp-conflict-test
++  (async done
++   (-> (p/doseq [[conflict setup expected kind dry-run?]
++                 (for [[conflict setup expected]
++                       [["a decoy property titled editedBy"
++                         (fn [conn] (user-property! conn nil {} "editedBy"))
++                         (fn [conn] (let [decoy (first (filter ldb/property? (map #(d/entity @conn (:e %))
++                                                                                  (d/datoms @conn :avet :block/name "editedby"))))]
++                                      (conflict-message "editedBy" (subs (str (:db/ident decoy)) 1))))]
++                        ["claudeEditedAt's ident holding a number property"
++                         (fn [conn] (user-property! conn at-ident {:logseq.property/type :number} "claudeEditedAt"))
++                         (constantly (conflict-message "claudeEditedAt" "user.property/claude-editedAt"))]
++                        ["the choice's UUID held by a block"
++                         (fn [conn]
++                           (let [page (:db/id (first (filter ldb/page? (map #(d/entity @conn (:e %))
++                                                                            (d/datoms @conn :avet :block/name "notes")))))]
++                             (d/transact! conn [{:block/uuid choice-uuid :block/title "claude" :block/order "a9"
++                                                 :block/page page :block/parent page
++                                                 :block/created-at 1 :block/updated-at 1}])))
++                         (constantly (str "edit stamps: the claude choice's UUID (" choice-uuid ") is held by "
++                                          "a block, not by editedBy; turn off \"Mark Claude's edits\" for this graph"))]]
++                       kind ["page" "tag" "property"]
++                       dry-run? [false true]]
++                   [conflict setup expected kind dry-run?])]
++         (p/let [{:keys [conn self other]} (seed-stamp-graph)
++                 tag (request! self "POST" "/semantic/tags" {:title "Topic"} :headers signed)
++                 property (request! self "POST" "/semantic/properties" {:title "Rating" :type "default"} :headers signed)
++                 _ (is (= 201 (:status tag)) (pr-str tag))
++                 _ (is (= 201 (:status property)) (pr-str property))
++                 id (case kind
++                      "page" (str other)
++                      "tag" (get-in tag [:body :uuid])
++                      "property" (get-in property [:body :uuid]))
++                 path (str "/semantic/" ({"page" "pages" "tag" "tags" "property" "properties"} kind) "/" id
++                           (when dry-run? "?dry-run=true"))
++                 _ (setup conn)
++                 before (snapshot conn)
++                 response (request! self "DELETE" path nil :headers stamped)
++                 kept? (let [entity (d/entity @conn [:block/uuid (uuid id)])]
++                         (and (some? entity) (not (ldb/recycled? entity))))
++                 after (snapshot conn)
++                 unflagged (when-not dry-run? (request! self "DELETE" path nil :headers signed))]
++           (testing (str conflict ", " kind (when dry-run? " (dry run)"))
++             (is (= 409 (:status response)) (pr-str response))
++             (is (= (expected conn) (get-in response [:body :error])))
++             (is (= before after) "nothing is transacted")
++             (is kept? "the entity is still there, not recycled")
++             (when-not dry-run?
++               (is (<= 200 (:status unflagged) 299) (str "without the flag the delete goes through: " (pr-str unflagged)))))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; LC-104 guards: a journal page (the outliner's other delete branch) refuses on a conflict too, and
++;; with no conflict a flagged page, tag, property or journal delete still goes through and stamps
++;; nothing: node deletes don't stamp.
++(deftest node-deletes-with-the-flag-and-no-conflict-go-through-test
++  (async done
++   (-> (p/doseq [[kind conflict?] (for [kind ["page" "journal" "tag" "property"] conflict? [true false]]
++                                    [kind conflict?])]
++         (p/let [{:keys [conn self other]} (seed-stamp-graph)
++                 journal (random-uuid)
++                 _ (d/transact! conn [(raw-page journal "Nov 5th, 2026" :block/journal-day 20261105
++                                                :block/tags #{:logseq.class/Journal})])
++                 tag (request! self "POST" "/semantic/tags" {:title "Topic"} :headers signed)
++                 property (request! self "POST" "/semantic/properties" {:title "Rating" :type "default"} :headers signed)
++                 id (case kind
++                      "page" (str other)
++                      "journal" (str journal)
++                      "tag" (get-in tag [:body :uuid])
++                      "property" (get-in property [:body :uuid]))
++                 path (str "/semantic/" ({"page" "pages" "journal" "pages" "tag" "tags" "property" "properties"} kind)
++                           "/" id)
++                 _ (when conflict? (user-property! conn nil {} "editedBy"))
++                 before (snapshot conn)
++                 response (request! self "DELETE" path nil :headers stamped)
++                 entity (d/entity @conn [:block/uuid (uuid id)])
++                 gone? (or (nil? entity) (ldb/recycled? entity))]
++           (testing (str kind (if conflict? ", a decoy editedBy" ", no conflict"))
++             (if conflict?
++               (do (is (= 409 (:status response)) (pr-str response))
++                   (is (string/starts-with? (str (get-in response [:body :error])) "edit stamps: property editedBy"))
++                   (is (= before (snapshot conn)) "nothing is transacted")
++                   (is (not gone?)))
++               (do (is (<= 200 (:status response) 299) (pr-str response))
++                   (is gone?)
++                   (is (empty? (stamps @conn)) "a node delete stamps nothing"))))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++(defn- node-with-a-loss!
++  "Creates (unflagged, through the real handlers) a page Other, tag Topic or property Rating that
++  a delete loses something from, and a block that holds it: L on Notes linking [[Other]] or #Topic,
++  or A holding a Rating value. Returns {:id :path :holder :flags}, flags being the acknowledgements
++  the delete needs, and asserts that the unflagged delete without them is the loss 409."
++  [{:keys [self notes other a]} kind]
++  (p/let [tag (when (= kind "tag") (request! self "POST" "/semantic/tags" {:title "Topic"} :headers signed))
++          property (when (= kind "property")
++                     (request! self "POST" "/semantic/properties" {:title "Rating" :type "default"} :headers signed))
++          id (case kind "page" (str other) "tag" (get-in tag [:body :uuid]) "property" (get-in property [:body :uuid]))
++          linked (when-not (= kind "property")
++                   (request! self "POST" "/semantic/block-trees"
++                             {:target-id (str notes) :blocks [{:title (if (= kind "page") "see [[Other]]" "about #Topic")}]}
++                             :headers signed))
++          set (when (= kind "property")
++                (request! self "PUT" (str "/semantic/blocks/" a "/properties/" id) {:value "good"} :headers signed))
++          _ (is (<= 200 (:status (or linked set)) 299) (pr-str (or linked set)))
++          path (str "/semantic/" ({"page" "pages" "tag" "tags" "property" "properties"} kind) "/" id)
++          dry (request! self "DELETE" (str path "?dry-run=true") nil :headers signed)
++          flags (get-in dry [:body :requires])
++          _ (is (seq flags) (str "the " kind " delete needs an acknowledgement: " (pr-str dry)))]
++    {:id id :path path :flags flags
++     :holder (if (= kind "property") a (uuid (get-in linked [:body :blocks 0 :uuid])))}))
++
++;; LC-104 order: a flagged delete checks the stamp schema before the loss acknowledgements, so the
++;; owner isn't asked to acknowledge a loss only to be refused for the conflict on the retry. Each
++;; node kind has a loss here (a link to the page, an inline #Topic, a Rating value).
++(deftest node-delete-stamp-refusal-comes-before-the-loss-refusal-test
++  (async done
++   (-> (p/doseq [kind ["page" "tag" "property"]]
++         (p/let [{:keys [conn self] :as graph} (seed-stamp-graph)
++                 {:keys [path flags]} (node-with-a-loss! graph kind)
++                 _ (user-property! conn nil {} "editedBy")
++                 before (snapshot conn)
++                 flagged (request! self "DELETE" path nil :headers stamped)
++                 unflagged (request! self "DELETE" path nil :headers signed)]
++           (testing kind
++             (is (= 409 (:status flagged)) (pr-str flagged))
++             (is (string/starts-with? (str (get-in flagged [:body :error])) "edit stamps: property editedBy")
++                 (pr-str flagged))
++             (is (nil? (get-in flagged [:body :requires])))
++             (is (= before (snapshot conn)) "nothing is transacted")
++             (testing "the control: without the flag the same delete is the loss refusal"
++               (is (= 409 (:status unflagged)))
++               (is (= flags (get-in unflagged [:body :requires])))))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; LC-106 for node deletes: a flagged page, tag or property delete that rewrites another block's
++;; [[link]] as text, drops its #tag ref, or removes its value, stamps nothing, not even that block.
++(deftest node-deletes-do-not-stamp-the-blocks-they-rewrite-test
++  (async done
++   (-> (p/doseq [kind ["page" "tag" "property"]]
++         (p/let [{:keys [conn self] :as graph} (seed-stamp-graph)
++                 {:keys [id path flags holder]} (node-with-a-loss! graph kind)
++                 held (fn [] (let [entity (d/entity @conn [:block/uuid holder])]
++                               (if (= kind "property")
++                                 (some #(= (uuid id) (:block/uuid (d/entity @conn (:a %))))
++                                       (d/datoms @conn :eavt (:db/id entity)))
++                                 (some #(= (uuid id) (:block/uuid %)) (:block/refs entity)))))
++                 title (fn [] (:block/title (d/entity @conn [:block/uuid holder])))
++                 title-before (title)
++                 _ (is (held) (str kind ": the holder links to or holds the node before the delete"))
++                 response (request! self "DELETE" (str path "?" (string/join "&" (map #(str % "=true") flags))) nil
++                                    :headers stamped)]
++           (testing kind
++             (is (<= 200 (:status response) 299) (pr-str response))
++             (is (not (held)) "the delete rewrote the holder's link or removed its value")
++             (when (= kind "page")
++               (is (= ["see [[Other]]" "see Other"] [title-before (title)]) "the [[link]] was rewritten as text"))
++             (is (empty? (stamps @conn)) "no block holds claudeEditedAt")
++             (is (empty? (holders-of @conn by-ident)) "no block holds editedBy"))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; LC-104 guard: a flagged delete is refused only when the conflict outlives it. Deleting the
++;; property that is in the way (a decoy titled editedBy, the stamp ident holding the wrong type, or
++;; the property whose choice holds the claude choice's UUID) clears the conflict and stamps
++;; nothing, so it goes through, as a dry run too, and the next flagged write succeeds.
++(deftest deleting-the-conflicting-property-goes-through-test
++  (async done
++   (-> (p/doseq [[conflict setup dry-run?]
++                 (for [[conflict setup]
++                       [["a decoy property titled editedBy"
++                         (fn [conn] (user-property! conn nil {} "editedBy")
++                           (first (filter ldb/property? (map #(d/entity @conn (:e %))
++                                                             (d/datoms @conn :avet :block/name "editedby")))))]
++                        ["claudeEditedAt's ident holding a number property"
++                         (fn [conn] (user-property! conn at-ident {:logseq.property/type :number} "claudeEditedAt")
++                           (d/entity @conn at-ident))]
++                        ["the choice's UUID held by a choice of another property"
++                         (fn [conn]
++                           (user-property! conn :user.property/feeling {} "feeling")
++                           (outliner-property/upsert-closed-value! conn :user.property/feeling {:id choice-uuid :value "ok"})
++                           (d/entity @conn :user.property/feeling))]]
++                       dry-run? [false true]]
++                   [conflict setup dry-run?])]
++         (p/let [{:keys [conn self]} (seed-stamp-graph)
++                 property (setup conn)
++                 id (str (:block/uuid property))
++                 refused (request! self "POST" "/semantic/properties" {:title "Rating" :type "default"} :headers stamped)
++                 _ (is (= 409 (:status refused)) (str conflict ": the conflict refuses a flagged write " (pr-str refused)))
++                 response (request! self "DELETE" (str "/semantic/properties/" id (when dry-run? "?dry-run=true")) nil
++                                    :headers stamped)
++                 entity (d/entity @conn [:block/uuid (uuid id)])
++                 write (request! self "POST" "/semantic/properties" {:title "Rating" :type "default"} :headers stamped)]
++           (testing (str conflict (when dry-run? " (dry run)"))
++             (is (<= 200 (:status response) 299) (pr-str response))
++             (is (empty? (stamps @conn)) "the delete stamps nothing")
++             (if dry-run?
++               (do (is (true? (get-in response [:body :dry-run])))
++                   (is (some? entity) "a dry run deletes nothing")
++                   (is (= 409 (:status write)) "the conflict stands"))
++               (do (is (or (nil? entity) (ldb/recycled? entity)) "the property is gone")
++                   (is (= 201 (:status write)) (str "the next flagged write succeeds: " (pr-str write))))))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; LC-104 guard: trying the delete on a copy doesn't change the refusals that come before the stamp
++;; check. Under a conflict, a flagged delete of a built-in tag or property still answers the
++;; built-in 400, not the stamp 409 (the outliner refuses it on the copy too, so the conflict stays).
++(deftest node-deletes-refused-before-the-stamp-check-keep-their-refusal-test
++  (async done
++   (-> (p/doseq [[kind ident] [["tag" :logseq.class/Task] ["property" :logseq.property/status]]]
++         (p/let [{:keys [conn self]} (seed-stamp-graph)
++                 _ (user-property! conn nil {} "editedBy")
++                 id (str (:block/uuid (d/entity @conn ident)))
++                 before (snapshot conn)
++                 response (request! self "DELETE" (str "/semantic/" ({"tag" "tags" "property" "properties"} kind)
++                                                       "/" id)
++                                    nil :headers stamped)]
++           (testing (str kind " " ident)
++             (is (= 400 (:status response)) (pr-str response))
++             (is (string/starts-with? (str (get-in response [:body :error])) "built-in") (pr-str response))
++             (is (= before (snapshot conn)) "nothing is transacted"))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
