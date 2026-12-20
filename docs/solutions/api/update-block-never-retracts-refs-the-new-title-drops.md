@@ -17,7 +17,7 @@ The handler builds `:block/refs` from the new title's links only and passes it t
 
 ## Fix
 
-None yet; it is a backlog item for `update_block` as a whole (retract content refs and keep tags and property-value refs, for example through `outliner-core/rebuild-block-refs`). Patch 0037's `update-code-block-include-test` asserts "refs unchanged" on purpose.
+None yet; it is a backlog item for `update_block` as a whole (retract content refs and keep tags and property-value refs, for example through `outliner-core/rebuild-block-refs`). Patch 0037's `update-code-block-include-test` asserts "refs unchanged" on purpose. Since patch 0069 (LC-116) an API-written `((uuid))` stores a ref too, so a retraction must treat it as a content ref and drop it when the new title drops it (`docs/solutions/api/a-server-title-parse-must-store-every-ref-form-the-app-parse-stores.md`).
 
 ## How to catch it next time
 
