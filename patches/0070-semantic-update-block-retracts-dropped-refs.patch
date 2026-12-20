@@ -1,8 +1,16 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-index 6bf4e74..66bbaaa 100644
+index b570036..fb99828 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-@@ -3438,9 +3438,37 @@
+@@ -32,6 +32,7 @@
+             [logseq.graph-parser.mldoc :as gp-mldoc]
+             [logseq.outliner.core :as outliner-core]
+             [logseq.outliner.page :as outliner-page]
++            [logseq.outliner.pipeline :as outliner-pipeline]
+             [logseq.outliner.property :as outliner-property]
+             [logseq.outliner.tree :as otree]
+             [promesa.core :as p]))
+@@ -3493,9 +3494,51 @@
               (do (broadcast-change! self)
                   (http/json-response nil (with-context-or-unavailable body read) 201)))))))))
  
@@ -12,18 +20,32 @@ index 6bf4e74..66bbaaa 100644
 +  for the app's refs pipeline, and not `prepared`'s refs (a ((uuid)) ref, which that rebuild doesn't
 +  parse). As eids. The app's pipeline retracts these after every save; a server write runs
 +  no pipeline, and save-block! only adds to the cardinality-many :block/refs. Nil for a reaction,
-+  which the app's pipeline skips too."
-+  [db e prepared]
-+  (let [block (d/entity db e)]
-+    (when-not (:logseq.property.reaction/target block)
++  which the app's pipeline skips too. `rebuild` (block -> ref ids) defaults to one rebuild per call;
++  a pass over many blocks gives outliner-pipeline/db-rebuild-block-refs-fn's, which shares lookups."
++  ([db e prepared]
++   (unjustified-refs db e prepared #(outliner-core/rebuild-block-refs db %)))
++  ([db e prepared rebuild]
++  (let [stored (map :v (d/datoms db :eavt e :block/refs))]
++    (cond
++      ;; Every rebuild keeps the block's tags and, when it has one, the Tags property's own ref (bar
++      ;; an alias ref; a tag is a class, never the block itself), so a block whose stored refs are only
++      ;; those has none stale, read from its datoms without the rebuild: a tagged block is the common
++      ;; case of a block holding refs.
++      (and (empty? (d/datoms db :eavt e :block/alias))
++           (let [tags (into #{} (map :v) (d/datoms db :eavt e :block/tags))
++                 plain (cond-> tags (seq tags) (conj (d/entid db :block/tags)))]
++             (every? #(contains? plain %) stored)))
++      []
++
++      (seq (d/datoms db :eavt e :logseq.property.reaction/target))
++      nil
++
++      :else
 +      (let [kept (into #{}
 +                       (keep #(:db/id (d/entity db %)))
-+                       (concat (outliner-core/rebuild-block-refs db block)
++                       (concat (rebuild (d/entity db e))
 +                               (:block/refs prepared)))]
-+        (->> (d/datoms db :eavt e :block/refs)
-+             (map :v)
-+             (remove kept)
-+             vec)))))
++        (vec (remove kept stored)))))))
 +
 +(defn- retract-unjustified-refs!
 +  "Retracts the refs of block `e` that its saved title, tags and property values no longer justify,
@@ -41,7 +63,7 @@ index 6bf4e74..66bbaaa 100644
    [db page]
    (->> (if page
           (d/datoms db :avet :block/page (:db/id page))
-@@ -3450,7 +3478,8 @@
+@@ -3505,33 +3548,67 @@
         (keep (fn [e]
                 (let [title (:v (first (d/datoms db :eavt e :block/title)))]
                   (when (and (string? title)
@@ -51,20 +73,44 @@ index 6bf4e74..66bbaaa 100644
                     [e title]))))
         (sort-by first)))
  
-@@ -3465,18 +3494,27 @@
+-(defn- refresh-change
+-  "What a write of the block's stored title would change today, prepared against `conn`, or nil."
+-  [conn [e title]]
++(defn- title-markup?
++  "Whether a stored title holds a `#`, `[[` or `((`, without which preparing it changes nothing and
++  adds no tag or ref: a heading, an inline tag and an escape start with #, a link with [[, and a block
++  ref, an embed of one and a labelled link to one hold ((."
++  [title]
++  (or (string/includes? title "#") (string/includes? title "[[") (string/includes? title "((")))
++
++(defn- refresh-title-change
++  "refresh-change's answer for block `e`, whose title is prepared when it holds markup (`markup?`)."
++  [conn rebuild private? e title markup?]
+   (let [db @conn
+         block (d/entity db e)
+         ;; As the apply prepares it: a self ref is no stored ref and keeps its case.
+-        prepared (prepare-block-title! conn false title (display-type-ident block)
+-                                       {:self-id (:block/uuid block)})
++        prepared (if markup?
++                   (prepare-block-title! conn false title (display-type-ident block)
++                                         {:self-id (:block/uuid block)})
++                   {:block/title title})
          existing (set (map :db/id (:block/tags block)))
          added (->> (:block/tags prepared)
                     (map #(d/entity db %))
 -                   (remove #(contains? existing (:db/id %))))]
+-    ;; A heading prefix alone is not a change: refreshRefs fixes tags and links, not headings.
+-    (when (or (not= (if (reads-heading? (display-type-ident block)) (:title (markdown-heading title)) title)
+-                    (:block/title prepared))
+-              (seq added))
 +                   (remove #(contains? existing (:db/id %))))
 +        ;; A stale ref a title update left before LC-117 is a change too.
-+        dropped (map #(d/entity db %) (unjustified-refs db e prepared))]
-     ;; A heading prefix alone is not a change: refreshRefs fixes tags and links, not headings.
-     (when (or (not= (if (reads-heading? (display-type-ident block)) (:title (markdown-heading title)) title)
-                     (:block/title prepared))
--              (seq added))
-+              (seq added)
-+              (seq dropped))
++        dropped (map #(d/entity db %) (unjustified-refs db e prepared rebuild))
++        ;; A heading prefix alone is not a change: refreshRefs fixes tags and links, not headings.
++        retitled? (or (not= (if (reads-heading? (display-type-ident block)) (:title (markdown-heading title)) title)
++                            (:block/title prepared))
++                      (seq added))]
++    (when (or retitled? (seq dropped))
        (let [show #(db-content/id-ref->title-ref % (map (fn [ref] (d/entity db ref)) (:block/refs prepared)))]
          {:e e :title title
 -         :response {:uuid (str (:block/uuid block))
@@ -74,19 +120,49 @@ index 6bf4e74..66bbaaa 100644
 -                    :tags (mapv :block/title added)}}))))
 +         :response (cond-> {:uuid (str (:block/uuid block))
 +                            :page-id (str (get-in block [:block/page :block/uuid]))
-+                            :before (show title)
-+                            :after (show (:block/title prepared))
 +                            :tags (mapv :block/title added)}
-+                     ;; A page, tag or property by its name; a block by its uuid only, as its
-+                     ;; title is content the call doesn't change.
++                     ;; Text only when it changes: a change that only drops refs keeps the title, and
++                     ;; listing it would echo text the scan reaches only by the block's refs, such as
++                     ;; a plain block on a Private page.
++                     retitled? (assoc :before (show title) :after (show (:block/title prepared)))
++                     ;; A page, tag or property by its name; a block, or Private content (patch
++                     ;; 0067), by its uuid only, as reads leave it out.
 +                     (seq dropped) (assoc :refs-dropped
 +                                          (mapv #(cond-> {:uuid (str (:block/uuid %))}
-+                                                   (:block/name %) (assoc :title (:block/title %)))
++                                                   (and (:block/name %) (not (private? (:db/id %))))
++                                                   (assoc :title (:block/title %)))
 +                                                dropped)))}))))
++
++(defn- refresh-change
++  "What a write of the block's stored title would change today, prepared against `conn`, or nil.
++  A title without markup is not parsed (LC-117: the scan takes every block holding a ref, and the
++  parse is most of its cost); only its refs are judged, with `rebuild`. `private?` is the request's
++  datalog/private-pred: a dropped ref to Private content is listed by uuid alone."
++  [conn rebuild private? [e title]]
++  (let [db @conn
++        markup? (title-markup? title)]
++    ;; Most blocks holding refs have no markup and nothing stale: answer those before any other read.
++    (when (or markup? (seq (unjustified-refs db e {} rebuild)))
++      (refresh-title-change conn rebuild private? e title markup?))))
  
  (defn- refresh-refs
    "Re-runs write-time title handling on blocks already in the graph, so inline tags resolve and
-@@ -3495,12 +3533,12 @@
+@@ -3540,8 +3617,13 @@
+   (let [db @conn
+         ;; A preview prepares against a copy, so links to missing pages create nothing.
+         scratch (d/conn-from-db db)
++        ;; The whole graph shares one ref builder's property lookups; one page rebuilds per block.
++        rebuild (if page
++                  #(outliner-core/rebuild-block-refs db %)
++                  (outliner-pipeline/db-rebuild-block-refs-fn db))
++        private? (datalog/private-pred db)
+         changes (->> (refresh-candidates db page)
+-                     (keep #(refresh-change scratch %))
++                     (keep #(refresh-change scratch rebuild private? %))
+                      (take (inc max-limit))
+                      vec)
+         truncated? (> (count changes) max-limit)
+@@ -3550,12 +3632,12 @@
        (atomic-write! conn creator false :save-block
                       (fn [tx-conn]
                         (doseq [{:keys [e title]} changes]
@@ -105,7 +181,7 @@ index 6bf4e74..66bbaaa 100644
      (cond-> {:applied (boolean apply?) :changed (mapv :response changes)}
        truncated? (assoc :truncated true))))
  
-@@ -3570,6 +3608,8 @@
+@@ -3625,6 +3707,8 @@
      (outliner-core/save-block! tx-conn
                                 (assoc prepared :block/uuid (:block/uuid block))
                                 :encrypted-title? e2ee? :encrypted-name (:name body))
@@ -115,7 +191,7 @@ index 6bf4e74..66bbaaa 100644
                         given))
      ;; A Claude-made query is stored as sent and stays Clojure code.
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
-index d9efca3..50dae42 100644
+index 2cd3ff6..190ad70 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 @@ -220,12 +220,12 @@
@@ -125,11 +201,11 @@ index d9efca3..50dae42 100644
 -   "batchUpdateBlocks" ["Update several block titles" "Replaces the titles of up to 100 blocks in one transaction, each entry as updateBlock would change one block: a title starting with # to ###### and a space becomes the block's heading, an unknown #word is stored escaped as \\# (listed under the entry's escaped), display-type and lang make a code, math or quote block whose title is stored verbatim, a text block whose whole title is one fence converts unless convert-fences=false, and only Query blocks Claude made can change. Every entry is checked before anything is written: a refused entry refuses the whole call, naming it (entry 2: invalid block-id or title), and a block may be named by one entry only. Each entry may give a target-label. The answer gives updated, each entry's result as updateBlock answers it (uuid, kind, stored title, escaped, display type, converted or kept) and each block's context under affected. dry-run applies the entries to a throwaway copy of the graph and answers the same, changing nothing. Unavailable for E2EE graphs (409); use updateBlock there."]
 +   "batchUpdateBlocks" ["Update several block titles" "Replaces the titles of up to 100 blocks in one transaction, each entry as updateBlock would change one block: a title starting with # to ###### and a space becomes the block's heading, an unknown #word is stored escaped as \\# (listed under the entry's escaped), display-type and lang make a code, math or quote block whose title is stored verbatim, a text block whose whole title is one fence converts unless convert-fences=false, and only Query blocks Claude made can change. Every entry is checked before anything is written: a refused entry refuses the whole call, naming it (entry 2: invalid block-id or title), and a block may be named by one entry only. Each entry may give a target-label. The answer gives updated, each entry's result as updateBlock answers it (uuid, kind, stored title, escaped, display type, converted or kept) and each block's context under affected. dry-run applies the entries to a throwaway copy of the graph and answers the same, changing nothing. Each entry's block drops the refs its new title no longer holds, as updateBlock does. Unavailable for E2EE graphs (409); use updateBlock there."]
     "batchMoveBlocks" ["Move blocks to several targets" "Applies up to 100 moves in order in one transaction, each like moveBlocks: its blocks go before, after, into the first-child or into the last-child position of its target. A block may be moved by one entry only. If any move is invalid or cannot be applied, none is. Each moved block is named under affected with where it was (from) and is (to). dry-run checks and applies the moves to a throwaway copy of the graph without changing it, and answers the same affected, with to read from that copy."]
-    "batchInsertBlockTrees" ["Insert block trees into several pages" (str "Applies up to 100 entries in order in one transaction. Each entry addresses a block or page by target-id, or a page by title with page (the page is created when no page has that name), sets the entry's properties on it, and inserts its block trees. Use it to build or fill several pages, with their tags and properties, in one call. " value-notes " Tags an earlier entry gives a page count for the later entries for that page. display-type and lang in an entry's properties are refused on a Query block's query (the block holding its text), which stays Clojure code, and are otherwise judged on the block's type once every entry has applied: lang needs code, and a property limited to the Code, Math or Quote tag judges the block by the type the batch leaves it with. If any entry is invalid, nothing is written. dry-run checks and applies the entries to a throwaway copy of the graph without changing it, and answers each entry's target and blocks as the real call would, with would-create on an entry whose page would be created and count, the blocks it would add. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
-    "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree."]
+    "batchInsertBlockTrees" ["Insert block trees into several pages" (str "Applies up to 100 entries in order in one transaction. Each entry addresses a block or page by target-id, or a page by title with page (the page is created when no page has that name), sets the entry's properties on it, and inserts its block trees. Use it to build or fill several pages, with their tags and properties, in one call. " value-notes " Tags an earlier entry gives a page count for the later entries for that page. display-type and lang in an entry's properties are refused on a Query block's query (the block holding its text), which stays Clojure code, and are otherwise judged on the block's type once every entry has applied: lang needs code, and a property limited to the Code, Math or Quote tag judges the block by the type the batch leaves it with. An entry with properties whose page or target-id names Private content (tagged with a class titled Private, any case, or a class extending one, or on or under such a page or block), by title, journal date or UUID, is refused with 400 naming the entry: reads leave Private content out, so what the properties would overwrite can't be kept. An entry without properties may still insert blocks into Private content. If any entry is invalid, nothing is written. dry-run checks and applies the entries to a throwaway copy of the graph without changing it, and answers each entry's target and blocks as the real call would, with would-create on an entry whose page would be created and count, the blocks it would add. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
+    "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private block or page answers 404, as a hidden one does, so the read does not confirm it exists. A visible block's text still shows the title of a Private page it links."]
 -   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text and the tags it gains, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
 -   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note
-+   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved, and a ref the block's title no longer holds (one an earlier title edit left behind) is dropped, listed under the block's refs-dropped as uuid and title for a page, tag or property, and as uuid only for a block, whose text is not echoed. Every block holding a ref is checked, whatever its title holds now (plain text, a ((uuid)) only, code), and a ref its tags or property values justify stays. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text, the tags it gains and any refs-dropped, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
++   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved, and a ref the block's title no longer holds (one an earlier title edit left behind) is dropped, listed under the block's refs-dropped as uuid and title for a page, tag or property, and as uuid only for a block, whose text is not echoed. Every block holding a ref is checked, whatever its title holds now (plain text, a ((uuid)) only, code), and a ref its tags or property values justify stays. A dropped ref to Private content (tagged with a class titled Private, any case, or a class extending one, or on or under such a page or block) is listed by uuid alone. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored); a whole-graph call reads every block that holds a ref, so on a graph with more than about 100,000 of them pass page-id, page by page. Returns each changed block's uuid, page-id, the tags it gains and any refs-dropped, with its before and after text only when the title changes (a block whose only change is a dropped ref is listed without its text), at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
 +   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. The block's references follow its new title: a [[link]], #tag, ((uuid)) block ref or embed the new title drops is removed from its refs, so the page it named no longer lists the block among its backlinks, while refs from the block's tags and property values stay (a code or math title holds no refs, so all of the old title's go; an E2EE title keeps them all). " heading-note
                                                 " To remove a block's heading, delete logseq.property/heading with deleteBlockProperty."
                                                 " A page's, tag's or property's title is a name, not block text: a title for one starting with # to ###### and whitespace is refused with 400 naming the title, and nothing changes. "
@@ -154,10 +230,10 @@ index fad4718..df62dc9 100644
  
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
 new file mode 100644
-index 0000000..8e567ca
+index 0000000..5b30e82
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
-@@ -0,0 +1,442 @@
+@@ -0,0 +1,599 @@
 +(ns logseq.db-sync.semantic-update-block-refs-test
 +  "A title update must retract the content refs the new title drops (LC-117). The handler passes
 +  the refs of the new title to outliner save-block!, which only adds to the cardinality-many
@@ -600,8 +676,165 @@ index 0000000..8e567ca
 +          (is (= [] (:changed response)) (pr-str response))
 +          (doseq [id [tagged valued bare]]
 +            (is (= (before id) (ref-titles conn id)) id)))))))
++
++(defn- private-page!
++  "A page titled `title` tagged with a class titled private (created first when `tag?`), as patch
++  0067 reads Private content."
++  [self title tag?]
++  (p/let [_ (when tag? (ok! (request! self "POST" "/semantic/tags" {:title "private"}) 201 "private tag"))
++          page (ok! (request! self "POST" "/semantic/pages" {:title title}) 201 title)
++          _ (ok! (request! self "PUT" (str "/semantic/blocks/" (:uuid page) "/properties/block%2Ftags")
++                           {:value ["private"]})
++                 200 (str "tag " title " private"))]
++    (:uuid page)))
++
++;; A change that only drops refs (the title and tags stay as stored) lists the block by uuid, page-id
++;; and refs-dropped, without before or after: its text doesn't change, and the widened scan must not
++;; echo text the base never listed, such as a plain-text block on a Private page or tagged Private.
++;; A change to the title still lists both. Before the fix every refs-only change carried its text, e.g.
++;;   actual: {:before "Salary 90k on a private page", :after "Salary 90k on a private page", ...}
++(deftest refresh-refs-lists-a-refs-only-change-without-its-text-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example]}]
++        (p/let [secret (private-page! self "Secret" true)
++                [on-private] (p/let [r (ok! (request! self "POST" "/semantic/block-trees"
++                                                      {:target-id secret :blocks [{:title "Salary 90k on a private page"}]})
++                                            201 "insert on Secret")]
++                               (map :uuid (:blocks r)))
++                tagged (block! self notes "Salary 80k tagged private")
++                _ (ok! (request! self "PUT" (str "/semantic/blocks/" tagged "/properties/block%2Ftags")
++                                 {:value ["private"]})
++                       200 "tag the block private")
++                plain (block! self notes "Salary 70k plain")
++                linked (block! self notes "now [[Elsewhere]]")
++                retitled (block! self notes "plain")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid retitled)] :block/title "issue #nope"]])
++                _ (doseq [id [on-private tagged plain linked retitled]] (stale-ref! conn id example))
++                preview (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview")
++                listed (into {} (map (juxt :uuid identity)) (:changed preview))]
++          (doseq [id [on-private tagged plain linked]]
++            (is (= #{:uuid :page-id :tags :refs-dropped} (set (keys (get listed id)))) (pr-str (get listed id)))
++            (is (= [{:uuid example :title "Example"}] (:refs-dropped (get listed id))) id))
++          (is (not (string/includes? (pr-str preview) "Salary")) "no refs-only block's text comes back")
++          (is (= "issue #nope" (:before (get listed retitled))) (pr-str (get listed retitled)))
++          (is (= "issue \\#nope" (:after (get listed retitled))) "a title change still lists both")
++          (p/let [applied (ok! (request! self "POST" "/semantic/refresh-refs" {:apply true}) 200 "apply")]
++            (is (not (string/includes? (pr-str applied) "Salary")) "nor in the apply's answer")
++            (doseq [id [on-private tagged plain linked retitled]]
++              (is (not (contains? (ref-titles conn id) "Example")) id))))))))
++
++;; A stale ref to a Private page (patch 0067) is dropped and listed by uuid alone: reads leave Private
++;; content out, so refs-dropped must not name it, as it names no block. Before the fix:
++;;   actual: [{:uuid "...", :title "Secret plans"}]
++(deftest refresh-refs-dropped-leaves-out-a-private-target-title-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example]}]
++        (p/let [secret (private-page! self "Secret plans" true)
++                id (block! self notes "now [[Elsewhere]]")
++                _ (stale-ref! conn id secret)
++                _ (stale-ref! conn id example)
++                preview (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes}) 200 "preview")
++                dropped (:refs-dropped (first (filter #(= id (:uuid %)) (:changed preview))))]
++          (is (= #{{:uuid secret} {:uuid example :title "Example"}} (set dropped)) (pr-str preview))
++          (is (not (string/includes? (pr-str preview) "Secret plans")))
++          (p/let [_ (ok! (request! self "POST" "/semantic/refresh-refs" {:page-id notes :apply true}) 200 "apply")]
++            (is (= #{"Elsewhere"} (ref-titles conn id)))))))))
++
++;; The whole-graph scan judges a block that holds refs but whose title holds no #, [[ or (( from its
++;; tags and property values alone, without the title parse. Every kind of ref a block's tags and
++;; property values justify (a tag, the property key, a node, date and datetime value, and the key of a
++;; default, choice, url, number and checkbox property) must survive it, so none of those blocks is
++;; listed, and each block's stale ref to Example is the only one listed. A ((uuid))-only and a code
++;; block are judged the same way on the whole-graph path.
++(deftest refresh-refs-whole-graph-judges-every-justified-ref-kind-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example target]}]
++        (p/let [journal (ok! (request! self "POST" "/semantic/pages" {:title "Dec 20th, 2026"}) 201 "journal")
++                kinds [["Owner" {:type "default"} "Ann"]
++                       ["Size" {:type "default" :choices [{:title "Small"} {:title "Large"}]} "Large"]
++                       ["Site" {:type "url"} "https://sync.example.com"]
++                       ["Estimate" {:type "number"} 3]
++                       ["Done" {:type "checkbox"} true]
++                       ["Client" {:type "node"} "Elsewhere"]
++                       ["Day" {:type "date"} (:uuid journal)]
++                       ["When" {:type "datetime"} (.getTime (js/Date. 2026 11 20 12))]]
++                created (p/all (map (fn [[title schema]]
++                                      (ok! (request! self "POST" "/semantic/properties" (assoc schema :title title))
++                                           201 title))
++                                    kinds))
++                valued (p/all (map (fn [[title _ value] property]
++                                     (p/let [id (block! self notes (str "plain " title))
++                                             _ (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/"
++                                                                              (js/encodeURIComponent (:ident property)))
++                                                              {:value value})
++                                                    200 (str "set " title))]
++                                       id))
++                                   kinds created))
++                tagged (block! self notes "plain tagged")
++                _ (ok! (request! self "PUT" (str "/semantic/blocks/" tagged "/properties/block%2Ftags") {:value ["Area"]})
++                       200 "tag")
++                dparen (block! self notes (str "see ((" target "))"))
++                code (block! self notes "plain code")
++                _ (ok! (request! self "PATCH" (str "/semantic/blocks/" code) {:title "x = 1" :display-type "code"})
++                       200 "code")
++                ids (concat valued [tagged dparen code])
++                _ (doseq [id ids] (app-refs! conn id))
++                justified (into {} (map (juxt identity #(ref-titles conn %))) ids)
++                clean (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview, nothing stale")
++                _ (doseq [id ids] (stale-ref! conn id example))
++                stale (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview, each stale")
++                listed (into {} (map (juxt :uuid :refs-dropped)) (:changed stale))
++                _ (ok! (request! self "POST" "/semantic/refresh-refs" {:apply true}) 200 "apply")]
++          (doseq [[[title] id] (map vector kinds valued)]
++            (is (contains? (justified id) title) (str title " key ref " (pr-str (justified id)))))
++          (is (contains? (justified (nth valued 5)) "Elsewhere") "the node value's ref")
++          (is (contains? (justified (nth valued 6)) "Dec 20th, 2026") "the date value's journal")
++          (is (contains? (justified (nth valued 7)) "Dec 20th, 2026") "the datetime value's journal")
++          (is (contains? (justified tagged) "Area"))
++          (is (contains? (justified dparen) "Target"))
++          (is (= [] (:changed clean)) (pr-str clean))
++          (doseq [id ids]
++            (is (= [{:uuid example :title "Example"}] (get listed id)) id)
++            (is (= (justified id) (ref-titles conn id)) id)))))))
++
++;; The scan answers a block whose stored refs are only its tags and the Tags property from its datoms,
++;; without the rebuild. That shortcut must agree with the rebuild at its edges: a stale ref to the
++;; block itself, a tag that is also the block's alias (the rebuild drops alias refs) and a ref to the
++;; Tags property on a block with no tags are each stale and listed, while a tagged block holding its
++;; tag and the Tags property is not.
++(deftest refresh-refs-tag-shortcut-agrees-with-the-rebuild-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (p/let [area (d/q '[:find ?e . :where [?e :block/name "area"]] @conn)
++                tags-property (d/entid @conn :block/tags)
++                tagged! (fn [title]
++                          (p/let [id (block! self notes title)
++                                  _ (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/block%2Ftags")
++                                                   {:value ["Area"]})
++                                         200 (str "tag " title))
++                                  _ (d/transact! conn [[:db/add [:block/uuid (uuid id)] :block/refs area]
++                                                       [:db/add [:block/uuid (uuid id)] :block/refs tags-property]])]
++                            id))
++                clean (tagged! "plain clean")
++                selfish (tagged! "plain self")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid selfish)] :block/refs [:block/uuid (uuid selfish)]]])
++                aliased (tagged! "plain aliased")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid aliased)] :block/alias area]])
++                untagged (block! self notes "plain untagged")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid untagged)] :block/refs tags-property]])
++                preview (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview")
++                listed (into {} (map (juxt :uuid #(set (map :uuid (:refs-dropped %))))) (:changed preview))
++                uuid-of #(str (:block/uuid (d/entity @conn %)))]
++          (is (not (contains? listed clean)) (pr-str preview))
++          (is (= #{selfish} (listed selfish)) "a self ref is stale")
++          (is (= #{(uuid-of area)} (listed aliased)) "an alias ref is stale")
++          (is (= #{(uuid-of tags-property)} (listed untagged)) "the Tags property without a tag is stale"))))))
 diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
-index 322089d..bbee154 100644
+index cd820a0..b08e888 100644
 --- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
 +++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
 @@ -22,6 +22,7 @@
