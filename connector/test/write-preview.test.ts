@@ -449,27 +449,69 @@ describe("write preview: Apply / Cancel", () => {
     expect(writes()).toEqual(["dry-run"]);
   });
 
-  // LC-107: a preview answered after the token's scope stopped covering the graph is still logged as a
-  // refused row against that graph (auditRefusal), with its reason; today lookupGraph's out-of-scope
-  // refusal is rethrown and no row is written.
-  it("a preview answered after the token's scope dropped the graph leaves a refused row with the graph's id and reason (LC-107)", async () => {
+  // LC-107: a preview answered after the token's scope stopped covering the graph is logged as a
+  // refused row against that graph (auditRefusal), and the caller still gets the scope refusal it got
+  // before, whatever the answer (r1-tests-1). The row holds the scope refusal without the token's
+  // covered aliases, and nothing the caller chose (r1-light-1).
+  it.each([
+    ["cancel", { action: "cancel" }],
+    ["decline", { action: "decline" }],
+    ["accept with apply false", { action: "accept", content: { apply: false } }],
+  ])(
+    "a preview answered (%s) after the token's scope dropped the graph answers the scope refusal and leaves a refused row against the graph (LC-107)",
+    async (_name, confirm) => {
+      syncHandler = server(() => PAGE_DRY, deletePage.response);
+      scope = { kind: "service", name: "ci", graphIds: new Set([WORK_ID]), access: "write" };
+      const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+      expect(first.result.resultType).toBe("input_required");
+      const before = await lastAuditId();
+      // The owner narrows the token (same name) before Claude answers the form.
+      scope = { kind: "service", name: "ci", graphIds: new Set(["99999999-9999-4999-8999-999999999999"]), access: "write" };
+      const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+        requestState: first.result.requestState,
+        inputResponses: { confirm },
+      });
+      expect(second.status).toBe(200);
+      expect(second.result.isError).toBe(true);
+      expect(second.result.content).toEqual([{ type: "text", text: "graph 'work' is outside service token 'ci''s scope (it covers: none)" }]);
+      expect(writes()).toEqual(["dry-run"]);
+      const rows = (
+        await env.DB.prepare("SELECT tool, graph_id, alias, status, dry_run, reason, addressed, pages, error FROM audit_log WHERE id > ? ORDER BY id")
+          .bind(before)
+          .all<any>()
+      ).results;
+      expect(rows).toEqual([
+        {
+          tool: "delete_page",
+          graph_id: WORK_ID,
+          alias: "work",
+          status: "refused",
+          dry_run: 0,
+          reason: null,
+          addressed: "[]",
+          pages: null,
+          error: "graph 'work' is outside service token 'ci''s scope",
+        },
+      ]);
+    },
+  );
+
+  it("a preview whose state was minted for another call, after the token's scope dropped the graph, answers the scope refusal (LC-107)", async () => {
     syncHandler = server(() => PAGE_DRY, deletePage.response);
     scope = { kind: "service", name: "ci", graphIds: new Set([WORK_ID]), access: "write" };
     const first = await modernCall("delete_page", PAGE_ARGS, FORM);
     expect(first.result.resultType).toBe("input_required");
     const before = await lastAuditId();
-    // The owner narrows the token (same name) before Claude answers the form.
     scope = { kind: "service", name: "ci", graphIds: new Set(["99999999-9999-4999-8999-999999999999"]), access: "write" };
-    const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+    const second = await modernCall("delete_page", { ...PAGE_ARGS, reason: "another reason" }, FORM, {
       requestState: first.result.requestState,
-      inputResponses: { confirm: { action: "cancel" } },
+      inputResponses: { confirm: { action: "accept", content: { apply: true } } },
     });
-    expect(second.status).toBe(200);
+    expect(second.result.isError).toBe(true);
+    expect(second.result.content).toEqual([{ type: "text", text: "graph 'work' is outside service token 'ci''s scope (it covers: none)" }]);
     expect(writes()).toEqual(["dry-run"]);
-    const rows = (
-      await env.DB.prepare("SELECT tool, graph_id, alias, status, dry_run, reason FROM audit_log WHERE id > ? ORDER BY id").bind(before).all<any>()
-    ).results;
-    expect(rows).toEqual([{ tool: "delete_page", graph_id: WORK_ID, alias: "work", status: "refused", dry_run: 0, reason: "tidy up" }]);
+    const rows = (await env.DB.prepare("SELECT graph_id, status, reason, error FROM audit_log WHERE id > ? ORDER BY id").bind(before).all<any>()).results;
+    expect(rows).toEqual([{ graph_id: WORK_ID, status: "refused", reason: null, error: "graph 'work' is outside service token 'ci''s scope" }]);
   });
 
   it("a forged or altered requestState is rejected by the SDK before the handler runs", async () => {

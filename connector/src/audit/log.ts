@@ -671,17 +671,12 @@ export function audited(
       }
     } catch (error) {
       refusal = error;
-      // Out of scope: the graph is the owner's, so the row is stored against it with the call's reason,
-      // and that graph's activity log lists it (LC-107). An invalid reason is not stored; the scope answers.
-      if (error instanceof OutOfScopeError) {
-        graphId = error.graphId;
-        try {
-          ({ reason } = takeReason(args));
-        } catch {
-          reason = undefined;
-        }
-      }
+      // Out of scope: the graph is the owner's, so the row is stored against it and that graph's activity
+      // log lists it (LC-107). Any token scoped to the graph reads that log, so the row keeps nothing the
+      // refused caller chose (reason, UUIDs, pages) and `fail` stores the error without its covered aliases.
+      if (error instanceof OutOfScopeError) graphId = error.graphId;
     }
+    const outside = refusal instanceof OutOfScopeError;
 
     const dryRun = isDryRun(tool, args);
     // A delete's dry run reads too, so it is refused as the real call would be; it keeps no snapshot.
@@ -697,7 +692,7 @@ export function audited(
       }
     }
     // Found by page whatever the outcome: the pages the call names and its snapshot read.
-    const known = [...pagesAddressed(args), ...snapshot.pages, ...pagesOf(snapshot.subject ? [snapshot.subject] : [])];
+    const known = outside ? [] : [...pagesAddressed(args), ...snapshot.pages, ...pagesOf(snapshot.subject ? [snapshot.subject] : [])];
 
     let id: number;
     try {
@@ -710,7 +705,7 @@ export function audited(
         reason: reason ?? null,
         client: ctx.client,
         session: ctx.session,
-        addressed: addressedBy(args),
+        addressed: outside ? [] : addressedBy(args),
         pages: known,
         before: snapshot.before,
       });
@@ -721,7 +716,8 @@ export function audited(
     const fail = async (error: unknown): Promise<unknown> => {
       const status = error instanceof ToolError && REFUSALS.has(error.status) ? "refused" : "error";
       try {
-        await ctx.log.finish(id, { status, error: messageOf(error), targets: snapshot.subject ? [snapshot.subject] : null, pages: known });
+        const stored = error instanceof OutOfScopeError ? error.logged : messageOf(error);
+        await ctx.log.finish(id, { status, error: stored, targets: snapshot.subject ? [snapshot.subject] : null, pages: known });
       } catch (finishError) {
         if (error instanceof ToolError) return new ToolError(`${unfinished(id, finishError)}\n${error.message}`, error.status);
       }
@@ -756,7 +752,9 @@ export function audited(
  * Logs a write call that was turned down before anything reached the sync server, and answers its
  * entry id: a write preview that was declined, cancelled or refused before its form (LC-42). The row is
  * `refused`, not a dry run, with `message` as its error; it holds no snapshot, as nothing was read for
- * it. Costs a pending row and its outcome (begin and finish) and the graph's D1 read.
+ * it. Costs a pending row and its outcome (begin and finish) and the graph's D1 read. When the token's
+ * scope no longer covers the graph, the row is stored as audited() stores an out-of-scope refusal and
+ * the OutOfScopeError is thrown, so the caller reads the scope refusal, not `message`.
  */
 export async function auditRefusal(
   ctx: AuditContext,
@@ -768,7 +766,29 @@ export async function auditRefusal(
   return withCallGraphs(async () => {
     try {
       if ((await ctx.log.ready()) === "missing") throw new ToolError(AUDIT_MIGRATION_MISSING, "audit-unavailable");
-      const graphId = await refusedGraphId(ctx.access, alias);
+      let graphId: string | null;
+      try {
+        graphId = (await lookupGraph(ctx.access, alias))?.graphId ?? null;
+      } catch (error) {
+        // The token's scope dropped the graph since its preview: the row is stored against the graph as
+        // audited() stores it (LC-107), and the scope refusal answers, as it did before (r1-tests-1).
+        if (!(error instanceof OutOfScopeError)) throw error;
+        const id = await ctx.log.begin({
+          at: Date.now(),
+          graphId: error.graphId,
+          alias,
+          tool,
+          dryRun: false,
+          reason: null,
+          client: ctx.client,
+          session: ctx.session,
+          addressed: [],
+          pages: [],
+          before: null,
+        });
+        await ctx.log.finish(id, { status: "refused", error: error.logged, targets: null, pages: [] });
+        throw error;
+      }
       const { reason } = takeReason(args);
       const pages = pagesAddressed(args);
       const id = await ctx.log.begin({
@@ -791,19 +811,6 @@ export async function auditRefusal(
       throw new ToolError(`audit log unavailable: ${messageOf(error)}; nothing was written`, "audit-unavailable");
     }
   });
-}
-
-/**
- * The graph id a refusal row is stored with: the alias's graph, also when a service token's scope
- * refuses it (LC-107), or null for an alias that names no graph.
- */
-async function refusedGraphId(access: AuditContext["access"], alias: string): Promise<string | null> {
-  try {
-    return (await lookupGraph(access, alias))?.graphId ?? null;
-  } catch (error) {
-    if (error instanceof OutOfScopeError) return error.graphId;
-    throw error;
-  }
 }
 
 /** The short client family `client` stores: never the User-Agent itself (design §3.8). */

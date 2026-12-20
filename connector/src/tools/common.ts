@@ -25,11 +25,14 @@ export class ToolError extends Error {
  * `scopedResolve`'s refusal of a graph the owner has but a service token doesn't cover. It carries the
  * graph's id so the audit row is stored against that graph (LC-107); the answer's text is unchanged,
  * and an alias that names no graph never reaches it, so the id is never in what the caller reads.
+ * `logged` is the error the row stores: any token scoped to that graph can read its activity log, so
+ * it leaves out the aliases the refused token covers (review r1-light-1).
  */
 export class OutOfScopeError extends ToolError {
   constructor(
     message: string,
     readonly graphId: string,
+    readonly logged: string,
   ) {
     super(message, "out-of-scope");
   }
@@ -171,10 +174,8 @@ export async function scopedResolve(store: GraphStore, alias: string): Promise<R
   if (graph === null || scope.kind === "oauth") return graph;
   if (!scope.graphIds.has(graph.graphId)) {
     const covered = await store.aliasesFor([...scope.graphIds]);
-    throw new OutOfScopeError(
-      `graph '${alias}' is outside service token '${scope.name}''s scope (it covers: ${covered.length > 0 ? covered.join(", ") : "none"})`,
-      graph.graphId,
-    );
+    const outside = `graph '${alias}' is outside service token '${scope.name}''s scope`;
+    throw new OutOfScopeError(`${outside} (it covers: ${covered.length > 0 ? covered.join(", ") : "none"})`, graph.graphId, outside);
   }
   const mode = effectiveMode(graph, scope);
   // A write token on a read-only graph keeps the plain refusal; a read or write-no-delete token names itself (spec §3.3).
