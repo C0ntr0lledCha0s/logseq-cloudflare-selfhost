@@ -1743,40 +1743,54 @@ describe("hand-written tools", () => {
     );
   });
 
-  it("create_page and connector_help say a title held by a hidden page is refused, how to show it again, and that a recycled one is restored with restored: true (LC-118)", async () => {
+  it("create_page and connector_help say a title held by a hidden page is refused, that the property tools can't show it again, and that a recycled one is restored with restored: true (LC-118)", async () => {
     const tools = await listTools();
     const create = tools.find((t) => t.name === "create_page");
     expect(create.description).toContain(
-      "A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. A title held by a page Logseq keeps hidden is refused with 409 and nothing is written: a page that is not in the Recycle bin (a built-in page such as Recycle, a page hidden with hide?, or a page under a hidden parent), or one in the Recycle bin that restoring would leave hidden. The error names the hidden page's title and UUID, and its existing entry has hidden: true. It also names the page whose logseq.property/hide? hides it: deleting that property (deleteBlockProperty on its UUID) shows the page again, except on a built-in page, which stays hidden, so choose another title.",
+      "A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. A title held by a page Logseq keeps hidden is refused with 409 and nothing is written: a page that is not in the Recycle bin (a built-in page such as Recycle, a page hidden with hide?, or a page under a hidden parent), or one in the Recycle bin that restoring would leave hidden. The error names the hidden page's title and UUID, and its existing entry has hidden: true. It also names the page whose logseq.property/hide? hides it and says to choose another title: the connector's property tools refuse a hidden page, so only the owner can clear that property, outside the connector. Once it is cleared, a page in the Recycle bin still needs this create again to restore it, and the error for one says so. A built-in page stays hidden.",
     );
     const help = (await callTool("connector_help", {})).text;
     expect(help).toContain(
-      "create_page refuses with a 409 a title held by a page Logseq keeps hidden (a built-in page such as Recycle, a page hidden with hide? or under a hidden parent, or a page in the Recycle bin that restoring would leave hidden), naming that page and its UUID with hidden: true in existing, and the page whose logseq.property/hide? hides it; delete_block_property of logseq.property/hide? on that UUID shows the page again, but a built-in page stays hidden, so choose another title for it.",
+      "create_page refuses with a 409 a title held by a page Logseq keeps hidden (a built-in page such as Recycle, a page hidden with hide? or under a hidden parent, or a page in the Recycle bin that restoring would leave hidden), naming that page and its UUID with hidden: true in existing, and the page whose logseq.property/hide? hides it; the property tools refuse a hidden page, so choose another title (only the owner can clear hide?, outside the connector, and a built-in page stays hidden).",
     );
-    // The tool connector_help names for unhiding is a write tool that exists.
-    expect(Object.hasOwn(SNAPSHOT_PLAN, "delete_block_property")).toBe(true);
   });
 
-  // Review r1-light-1: a claim that no tool can show a hidden page again was false, since
-  // delete_block_property (and set_block_property) clear logseq.property/hide?. Every tool's text is
-  // checked, writes from SNAPSHOT_PLAN and reads as every manifest tool without a plan entry, so a
-  // tool added later is covered too.
+  // Review r1-light-1: a claim that no tool can show a hidden page again was false for the raw API.
+  // Review r2-correctness-1 / r2-integrity-1 / r2-light-1: the advice that replaced it named
+  // delete_block_property, which the connector always refuses for a hidden page (its getBlocks
+  // pre-read leaves the page out). Every tool's text is checked, writes from SNAPSHOT_PLAN and reads as
+  // every manifest tool without a plan entry, so a tool added later is covered too. The tools that
+  // can't touch a hidden block are derived from SNAPSHOT_PLAN: every write whose pre-read is getBlocks.
   const NO_UNHIDE_CLAIM = /no (?:api )?tool (?:shows|unhides|restores|can show)[^.;]*hidden/i;
   const writeTools = Object.keys(SNAPSHOT_PLAN);
   const readTools = committedManifest.map((e) => e.name).filter((n) => !Object.hasOwn(SNAPSHOT_PLAN, n));
+  const camel = (name: string) => name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+  const hiddenRefusers = writeTools.filter((n) => SNAPSHOT_PLAN[n].source === "getBlocks");
+  /** Clauses that offer a getBlocks-guarded tool as the way to show a hidden page again. */
+  const refusedUnhideAdvice = (text: string) =>
+    text
+      .split(/(?<=[.;:])\s+/)
+      .filter((clause) => /hide\?|hidden/i.test(clause) && /show|unhide|visible/i.test(clause))
+      .filter((clause) => hiddenRefusers.some((n) => clause.includes(n) || clause.includes(camel(n))));
+  it("the tools that refuse a hidden block include every block property write", () => {
+    expect(hiddenRefusers).toEqual(expect.arrayContaining(["set_block_property", "delete_block_property", "batch_set_block_property", "batch_delete_block_property"]));
+  });
   it.each([...writeTools.map((n) => ["write", n]), ...readTools.map((n) => ["read", n])])(
-    "%s tool %s never says that no tool shows a hidden page again",
+    "%s tool %s never says that no tool shows a hidden page again, nor offers a tool that refuses a hidden block for it",
     async (_kind, name) => {
       const tool = (await listTools()).find((t) => t.name === name);
       const entry = committedManifest.find((e) => e.name === name);
       expect(tool ?? entry, `${name} is listed or in the manifest`).toBeDefined();
       const text = String(tool?.description ?? entry?.firstLine ?? "");
       expect(text).not.toMatch(NO_UNHIDE_CLAIM);
+      expect(refusedUnhideAdvice(text)).toEqual([]);
     },
   );
 
-  it("connector_help never says that no tool shows a hidden page again", async () => {
-    expect((await callTool("connector_help", {})).text).not.toMatch(NO_UNHIDE_CLAIM);
+  it("connector_help never says that no tool shows a hidden page again, nor offers a tool that refuses a hidden block for it", async () => {
+    const help = (await callTool("connector_help", {})).text;
+    expect(help).not.toMatch(NO_UNHIDE_CLAIM);
+    expect(refusedUnhideAdvice(help)).toEqual([]);
   });
 
   it("connector_help says the edit-stamp properties are set by the server and refused by the property tools", async () => {

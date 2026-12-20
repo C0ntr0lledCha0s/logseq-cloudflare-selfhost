@@ -1,5 +1,5 @@
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
-index fb99828..40095af 100644
+index fb99828..ef144f4 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
 @@ -2790,9 +2790,14 @@
@@ -19,7 +19,7 @@ index fb99828..40095af 100644
         (remove entity-util/hidden?)
         (filter #(or (page? %) (tag? %) (property? %)))
         (sort-by :db/id)))
-@@ -2836,6 +2841,38 @@
+@@ -2836,6 +2841,45 @@
                        holders)}
       409)))
  
@@ -33,8 +33,11 @@ index fb99828..40095af 100644
 +(defn- hidden-title-holder-response
 +  "409 for createPage when `title` is held by `holder`, a page Logseq keeps out of view that the
 +  create would hand back, restore into a page still hidden, or duplicate by name (LC-118): a 201
-+  would name a page no read shows, or make a second page with its name. Says how to show the page
-+  again: delete hide? from `carrier`, unless that is a built-in page, which stays hidden."
++  would name a page no read shows, or make a second page with its name. Names `carrier`, the page
++  whose hide? hides it, and says to choose another title: the connector's property tools refuse a
++  hidden page (their getBlocks pre-read leaves it out), so only the owner can clear hide?, outside
++  the connector, and a built-in page stays hidden. A recycled holder is restored by the create that
++  follows (review r2-correctness-1, r2-integrity-3)."
 +  [title holder carrier]
 +  (http/json-response
 +   nil
@@ -47,8 +50,12 @@ index fb99828..40095af 100644
 +                  (entity-util/built-in? carrier) (str "\"" (:block/title carrier) "\" is a built-in page Logseq keeps"
 +                                                       " hidden, so choose another title.")
 +                  :else (str (title-holder-kind carrier) " \"" (:block/title carrier) "\" (" (:block/uuid carrier)
-+                             ") has logseq.property/hide?: delete that property with delete_block_property on its"
-+                             " UUID to show it again, or choose another title.")))
++                             ") has logseq.property/hide?, which keeps it hidden. The connector's property tools"
++                             " refuse a hidden page, so choose another title, or ask the owner to clear that"
++                             " property outside the connector"
++                             (when (entity-util/recycled? holder)
++                               "; once it is cleared, creating this title again restores the page from the Recycle bin")
++                             ".")))
 +    :existing [{:uuid (uuid-string (:block/uuid holder))
 +                :kind (title-holder-kind holder)
 +                :title (:block/title holder)
@@ -58,7 +65,7 @@ index fb99828..40095af 100644
  ;; Readable write context (patch 0028): what a write touched, named for a reader by its page title,
  ;; breadcrumb and a snippet, beside its UUID. The block-changes feed shares feed-text and
  ;; feed-ancestors; item 28's audit log is meant to reuse block-context. Delete context is taken from
-@@ -3353,18 +3390,40 @@
+@@ -3353,18 +3397,40 @@
      :semantic/pages-create
      (p/let [body (body-clj request)
              holders (when (and (not e2ee?) (non-blank-string? (:title body)))
@@ -107,7 +114,7 @@ index fb99828..40095af 100644
      :semantic/pages-blocks
      (with-readable-page db e2ee? "page-id" (:page-id path-params)
 diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
-index 190ad70..c019078 100644
+index 190ad70..9ac3e78 100644
 --- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 +++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
 @@ -198,7 +198,7 @@
@@ -115,16 +122,16 @@ index 190ad70..c019078 100644
    {"listGraphs" ["List available graphs" "Returns cursor-paginated graphs available to the authenticated user, including E2EE-encrypted graphs flagged with graph-e2ee. Use the optional exact name filter to resolve a graph name to its UUID."]
     "listPages" ["List pages" "Returns a cursor-paginated list of page blocks in the graph. Private pages (tagged with a class titled Private, any case, or a class extending one) are left out."]
 -   "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. Not checked on E2EE graphs, whose names are ciphertext."]
-+   "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. The 409 for a title in use and the character checks are not made on E2EE graphs, whose names are ciphertext. A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. A title held by a page Logseq keeps hidden is refused with 409 and nothing is written: a page that is not in the Recycle bin (a built-in page such as Recycle, a page hidden with hide?, or a page under a hidden parent), or one in the Recycle bin that restoring would leave hidden. The error names the hidden page's title and UUID, and its existing entry has hidden: true. It also names the page whose logseq.property/hide? hides it: deleting that property (deleteBlockProperty on its UUID) shows the page again, except on a built-in page, which stays hidden, so choose another title. On an E2EE graph only the page the create would hand back or restore is checked."]
++   "createPage" ["Create a page" "Creates a page block with the supplied title. Refuses with 409 and writes nothing when a page, journal, tag or property already uses the title, compared case-insensitively as Logseq compares page names; the error names each one's kind, title and UUID, so there is no need to search before creating. Refuses with 400 and writes nothing when the title holds \"/\" or \"#\", which Logseq doesn't allow in a page title; the error names the character and the title. A \"/\" is allowed where Logseq allows it: in a journal title that the graph's journal title format reads as a date (17/11/2026 under dd/MM/yyyy, any case), which creates that journal, and in the title of a page in the Recycle bin, which is restored instead. The 409 for a title in use and the character checks are not made on E2EE graphs, whose names are ciphertext. A page in the Recycle bin with the title is restored under its own UUID, and the 201 says so with restored: true. A title held by a page Logseq keeps hidden is refused with 409 and nothing is written: a page that is not in the Recycle bin (a built-in page such as Recycle, a page hidden with hide?, or a page under a hidden parent), or one in the Recycle bin that restoring would leave hidden. The error names the hidden page's title and UUID, and its existing entry has hidden: true. It also names the page whose logseq.property/hide? hides it and says to choose another title: the connector's property tools refuse a hidden page, so only the owner can clear that property, outside the connector. Once it is cleared, a page in the Recycle bin still needs this create again to restore it, and the error for one says so. A built-in page stays hidden. On an E2EE graph only the page the create would hand back or restore is checked."]
     "listPageBlocks" ["List a page's blocks" "Returns a cursor-paginated list of the page's top-level blocks, including each selected block's descendant tree. Titles are stored text: a heading's level is not in them (getBlock or getPageOutline shows it). Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404, by UUID, title or journal date, as a hidden page does. A visible block's text still shows the title of a Private page it links."]
     "getPageOutline" ["Read a page as an outline" "Returns a page with its tags and property values, plus its block tree as a markdown outline: page and block references appear as [[titles]] instead of UUIDs, task status as [Status], a heading as its markdown prefix (## Section), a code block as a ```lang fence, a math block as $$…$$ and a quote block as > lines (none with a heading prefix), and other block property values (user and library properties, and built-ins the editor shows such as Priority and Deadline) as indented key:: value lines. A large page can be read in parts: depth expands only that many levels and names each block it folds with its UUID and descendant count, root reads one block's subtree, and limit or max-chars end the outline after a whole top-level block with a next-cursor to pass as cursor. Past the 2,000-block budget the outline stops after the last whole top-level block and answers truncated with a next-cursor. uuids, properties and queries make it leaner: each line's ((uuid)), only the property lines named, and Query blocks as one line. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404 and a Private root answers 400, as hidden ones do; the outline leaves out each Private block and everything under it, and folded counts leave them out too. When a Private block sits anywhere under the page (or the root block), the response adds private-omitted: true, however much of the outline the call reads, so a caller can tell the outline isn't the whole page. A visible block's text still shows the title of a Private page it links. Unavailable for E2EE graphs."]
     "listPageReferences" ["List references to a page" "Returns a cursor-paginated flat list of blocks and pages that reference the addressed page. Results are not recursively expanded. Private content is left out (LC-145): anything tagged with a class titled Private (any case) or a class extending one, and every block on such a page or under such a block. A Private page answers 404."]
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs
 new file mode 100644
-index 0000000..983cb77
+index 0000000..5c15474
 --- /dev/null
 +++ b/deps/db-sync/test/logseq/db_sync/semantic_create_page_hidden_holder_test.cljs
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,289 @@
 +(ns logseq.db-sync.semantic-create-page-hidden-holder-test
 +  "createPage on a title that only a hidden page holds (LC-118). title-holders drops every hidden
 +  holder, so the 409 never fires, and the outliner's create hands back an existing top-level page,
@@ -138,6 +145,7 @@ index 0000000..983cb77
 +            [clojure.string :as string]
 +            [datascript.core :as d]
 +            [logseq.common.config :as common-config]
++            [logseq.db :as ldb]
 +            [logseq.db-sync.test-sql :as test-sql]
 +            [logseq.db-sync.worker.handler.sync :as sync-handler]
 +            [logseq.db.frontend.entity-util :as entity-util]
@@ -146,9 +154,10 @@ index 0000000..983cb77
 +            [promesa.core :as p]))
 +
 +(defn- request!
-+  "One semantic API request through the real handler; returns [status body]."
-+  [self method path body]
-+  (p/let [url (str "http://localhost/semantic" path "?graph-id=graph-1")
++  "One semantic API request through the real handler; returns [status body]. With `e2ee?`, the
++  request is for an E2EE graph (graph-e2ee=true)."
++  [self method path body & [e2ee?]]
++  (p/let [url (str "http://localhost/semantic" path "?graph-id=graph-1" (when e2ee? "&graph-e2ee=true"))
 +          response (sync-handler/handle-http
 +                    self
 +                    (js/Request. url (clj->js (cond-> {:method method
@@ -213,7 +222,8 @@ index 0000000..983cb77
 +              (testing "a built-in page is not offered for unhiding (review r1-light-1)"
 +                (is (string/includes? (str (:error body)) "built-in page Logseq keeps hidden, so choose another title")
 +                    (pr-str body))
-+                (is (not (string/includes? (str (:error body)) "delete_block_property")) (pr-str body))))))))))
++                (is (not (string/includes? (str (:error body)) "delete_block_property")) (pr-str body))
++              (is (not (string/includes? (str (:error body)) "outside the connector")) (pr-str body))))))))))
 +
 +(deftest create-page-refuses-a-title-held-by-a-hide-page-test
 +  (async done
@@ -257,28 +267,34 @@ index 0000000..983cb77
 +            (is (= 201 fresh-status))
 +            (is (not (contains? fresh :restored)) (pr-str fresh))))))))
 +
-+;; Review r1-light-1: the 409 for a hide? page says how to show it again, and that advice works
-+;; through the real property handler.
-+(deftest create-page-hidden-refusal-names-the-unhide-call-and-it-works-test
++;; Review r1-light-1, r2-correctness-1: the 409 for a hide? page names the page whose hide? hides
++;; it, and says the connector's property tools refuse a hidden page (their getBlocks pre-read leaves
++;; it out), so it doesn't send Claude to a call that is always refused. Clearing the property outside
++;; the connector (the raw route here) shows the page again.
++(def ^:private unhide-advice
++  (str "has logseq.property/hide?, which keeps it hidden. The connector's property tools refuse a hidden"
++       " page, so choose another title, or ask the owner to clear that property outside the connector"))
++
++(deftest create-page-hidden-refusal-names-the-hide-carrier-and-not-a-refused-tool-test
 +  (async done
 +    (with-graph done
 +      (fn [{:keys [conn call]}]
 +        (p/let [[_ hidden] (call "POST" "/pages" {:title "Hidden Page"})
 +                _ (hide! conn (:uuid hidden))
 +                [status body] (call "POST" "/pages" {:title "Hidden Page"})
-+                _ (testing "the error names the property, the tool and the page's uuid"
++                _ (testing "the error names the property and the page's uuid, and no property tool"
 +                    (is (= 409 status) (pr-str body))
 +                    (is (string/includes? (str (:error body))
-+                                          (str "page \"Hidden Page\" (" (:uuid hidden) ") has logseq.property/hide?: "
-+                                               "delete that property with delete_block_property on its UUID to show it again, "
-+                                               "or choose another title"))
++                                          (str "page \"Hidden Page\" (" (:uuid hidden) ") " unhide-advice "."))
++                        (pr-str body))
++                    (is (not (re-find #"delete_block_property|set_block_property|deleteBlockProperty" (str (:error body))))
 +                        (pr-str body)))
 +                [delete-status delete-body] (call "DELETE" (str "/blocks/" (:uuid hidden) "/properties/"
 +                                                                (js/encodeURIComponent "logseq.property/hide?"))
 +                                                  nil)
 +                [get-status _] (call "GET" (str "/pages/" (:uuid hidden)) nil)
 +                [again-status again] (call "POST" "/pages" {:title "Hidden Page"})]
-+          (testing "following it shows the page again, and the title then reads as taken"
++          (testing "clearing it outside the connector shows the page again, and the title then reads as taken"
 +            (is (= 200 delete-status) (pr-str delete-body))
 +            (is (= 200 get-status))
 +            (is (= [409 (:uuid hidden)] [again-status (:uuid (first (:existing again)))]) (pr-str again))
@@ -300,7 +316,24 @@ index 0000000..983cb77
 +                  [_ body] (call "POST" "/pages" {:title "Both Page"})]
 +            (is (not (contains? body :restored)) (pr-str body))
 +            (is (string/includes? (str (:error body)) "in the Recycle bin") (pr-str body))
-+            (is (entity-util/recycled? (entity conn (:uuid both))) "the page is still in the Recycle bin")))))))
++            (is (entity-util/recycled? (entity conn (:uuid both))) "the page is still in the Recycle bin")
++            ;; Review r2-integrity-3: clearing hide? leaves the page in the Recycle bin (it still reads
++            ;; 404), so the error says the create that follows restores it, and that create does.
++            (testing "the error says creating the title again restores it once hide? is cleared"
++              (is (string/includes? (str (:error body))
++                                    (str "page \"Both Page\" (" (:uuid both) ") " unhide-advice
++                                         "; once it is cleared, creating this title again restores the page"
++                                         " from the Recycle bin."))
++                  (pr-str body)))
++            (p/let [[delete-status _] (call "DELETE" (str "/blocks/" (:uuid both) "/properties/"
++                                                         (js/encodeURIComponent "logseq.property/hide?"))
++                                            nil)
++                    [cleared-get _] (call "GET" (str "/pages/" (:uuid both)) nil)
++                    [status restored] (call "POST" "/pages" {:title "Both Page"})
++                    [get-status _] (call "GET" (str "/pages/" (:uuid both)) nil)]
++              (is (= [200 404] [delete-status cleared-get]) "clearing hide? alone leaves it in the Recycle bin")
++              (is (= [201 (:uuid both) true] [status (:uuid restored) (:restored restored)]) (pr-str restored))
++              (is (= 200 get-status) "the create restored it"))))))))
 +
 +;; Review r1-integrity-2: a page hidden through a hidden namespace parent isn't handed back by the
 +;; outliner (it isn't top level), which would create a second page with the same name. It is
@@ -341,6 +374,53 @@ index 0000000..983cb77
 +          (p/let [[status body] (call "POST" "/pages" {:title (:block/title property)})]
 +            (is (= 201 status) (pr-str [(:block/title property) body]))
 +            (is (not= (str (:block/uuid property)) (:uuid body)) (pr-str body))))))))
++
++;; Review r2-tests-1: on an E2EE graph the title-holder checks are skipped (names are ciphertext),
++;; but the page the outliner would hand back or restore is still checked after its planned
++;; tx-data: a hide? page, and a recycled page that also has hide?, are refused as hidden with
++;; nothing written, as on a plain graph.
++(defn- <encrypt [key value]
++  (p/let [iv (js/crypto.getRandomValues (js/Uint8Array. 12))
++          payload (.encrypt js/crypto.subtle #js {:name "AES-GCM" :iv iv} key
++                            (.encode (js/TextEncoder.) (ldb/write-transit-str value)))]
++    (ldb/write-transit-str [iv (js/Uint8Array. payload)])))
++
++(deftest create-page-on-an-e2ee-graph-refuses-a-hidden-page-it-would-hand-back-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn call]}]
++        (let [call (fn [method path body] (call method path body true))]
++          (p/let [key (.generateKey js/crypto.subtle #js {:name "AES-GCM" :length 256} true #js ["encrypt" "decrypt"])
++                  ;; The outliner finds an existing page by the lower-cased title it is given, so on
++                  ;; an E2EE graph it hands one back when the stored name is that of the ciphertext.
++                  [hidden-title both-title control-title]
++                  (p/all (map #(<encrypt key %) ["Hidden Page" "Both Page" "Control Page"]))
++                  encrypted (fn [title] {:title title :name (string/lower-case title)})
++                  hidden-body (encrypted hidden-title)
++                  both-body (encrypted both-title)
++                  control-body (encrypted control-title)
++                  [hidden-status hidden] (call "POST" "/pages" hidden-body)
++                  [both-status both] (call "POST" "/pages" both-body)
++                  _ (is (= [201 201] [hidden-status both-status]) (pr-str [hidden both]))
++                  _ (hide! conn (:uuid hidden))
++                  [delete-status delete-body] (call "DELETE" (str "/pages/" (:uuid both)) nil)
++                  _ (is (= 200 delete-status) (pr-str delete-body))
++                  _ (hide! conn (:uuid both))
++                  _ (is (entity-util/recycled? (entity conn (:uuid both))) "the page is in the Recycle bin")]
++            (p/doseq [[label body holder] [["a hide? page" hidden-body hidden]
++                                           ["a recycled page that also has hide?" both-body both]]]
++              (p/let [before (snapshot conn)
++                      [status refused] (call "POST" "/pages" body)]
++                (testing label
++                  (is (= 409 status) (pr-str refused))
++                  (is (some #(and (= (:uuid holder) (:uuid %)) (true? (:hidden %))) (:existing refused))
++                      (pr-str refused))
++                  (is (= before (snapshot conn)) "nothing is written")
++                  (is (entity-util/hidden? (entity conn (:uuid holder))) "the page is still hidden"))))
++            (p/let [[status created] (call "POST" "/pages" control-body)]
++              (testing "a title no page holds is still created"
++                (is (= 201 status) (pr-str created))
++                (is (not (contains? created :restored)) (pr-str created))))))))))
 diff --git a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
 index 1e4d90a..d120f6c 100644
 --- a/deps/db-sync/test/logseq/db_sync/semantic_write_guards_test.cljs
