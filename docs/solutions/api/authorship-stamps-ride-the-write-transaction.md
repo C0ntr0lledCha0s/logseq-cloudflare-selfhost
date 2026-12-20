@@ -4,8 +4,9 @@ area: api
 tags: [edit-stamps, editedBy, claudeEditedAt, authored-write, header, stamp-tx, cost, design-panel, reserved-ident]
 seen:
   - 2026-11-07 – item 29, patch 0034, design panel and review round 1 (r1-correctness-1)
+  - 2026-12-20 – item LC-105, patch 0072: a value-block edit stamped nothing because the holder's own datom did not change (see a-stamp-rule-that-skips-hidden-blocks-must-map-them-to-their-holder.md)
   - 2026-11-22 – item 49, patch 0050: edit stamps rejected as the "created by Claude" test for Query blocks
-promoted_to: []
+promoted_to: ["REVIEW.md"]
 ---
 
 ## Symptom
