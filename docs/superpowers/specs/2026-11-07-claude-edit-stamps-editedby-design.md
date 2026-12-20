@@ -328,3 +328,14 @@ The design read a choice's owners as a set (`(:block/closed-value-property choic
 ### As built: node deletes refuse on a conflict (patch 0068)
 
 The design stamped through `authored-write!`, whose first step refuses a stamp conflict. `delete_page`, `delete_tag` and `delete_property` go through `delete-node!` (patch 0011), which never calls `authored-write!`, so they ignored a conflict that block deletes refused with 409. `delete-node!` now runs the same check for a flagged request. The stamp 409 comes before the loss-acknowledgement 409 (`acknowledge-references`, `acknowledge-holders`). When a conflict is found, the delete is first tried on a dry-run copy, and the request is refused only if `check-stamp-schema` still finds a conflict on that copy. So deleting the conflicting property itself goes through, and the next flagged write succeeds; a conflict that the delete would leave (for example the claude choice's UUID held by a plain block) still refuses. Built-in refusals (400) still come before the stamp check. These deletes still stamp nothing, and the blocks whose links they rewrite stay unstamped (pinned by a test).
+
+### As built: a value block edit stamps its holder (patch 0072, LC-105)
+
+The target rule drops property value blocks (spec §4), and `update_block` and `batch_update_blocks` write only the value block's `:block/title`, so the holder's own datoms never changed and an edit to a text, URL or number value stamped nothing. The edit was missing from reads and the Claude Activity page. `stamp-tx` now maps a changed value block to the block or blocks that hold it, found through `:avet` on the value block's property ident (not `:block/parent`, which names the property for number and default value blocks), and stamps those in the write's own transaction.
+
+- **The value block keeps no stamp.** The exclusion stands; only the holder shows in reads.
+- **A shared number value block** stamps every holder.
+- **Nothing is stamped** when the holder is a page (pages are never stamp targets), for a property's default value block (its owner is the property) or for a choice (a rename is a schema edit).
+- **Audit log.** The snapshot still names the addressed value block, with `parent-id` set to the holder, and reads back. It was left unchanged.
+- **Stamp conflict.** The patch 0068 check still runs first in `authored-write!` and refuses with 409 on both routes, writing nothing.
+- **Side effect, untested.** `set_block_property`, `batch_set_block_property` and the delete variants aimed at a value block itself (for example `display-type`) write datoms on it, so they now stamp its holder through the same mapping. Not pinned by a test; a candidate for the backlog.
