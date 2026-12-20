@@ -7,8 +7,10 @@ import { type GraphAccess, graphFetch } from "../tools/semantic";
  * Before-snapshots (design 2026-11-07-connector-write-audit-log §3.4). Before a write that overwrites
  * something, `audited()` reads it with one GET through the same graph token and stores the server's
  * JSON as the row's `before`: `{source, truncated?, e2ee?, error?, data}`. A block or page delete must
- * keep its whole subtree, so one that can't be read in full is refused, naming the entry; any other
- * write keeps a cut-down snapshot or the read's error and goes ahead. Dry runs keep nothing, and only a delete's dry run reads (to be refused as the real call would be).
+ * keep its whole subtree, so one that can't be read in full (Private blocks under it included) is
+ * refused, naming the entry. Reads leave Private content out (patch 0067) but writes reach it, so an
+ * overwrite of a block the read doesn't return, or of a page getPage answers 404 for, is refused too,
+ * and so is one naming more blocks than getBlocks reads (100); any other write keeps a cut-down snapshot or the read's error and goes ahead. Dry runs keep nothing, and only a delete's dry run reads (to be refused as the real call would be).
  */
 
 /**
@@ -19,6 +21,12 @@ import { type GraphAccess, graphFetch } from "../tools/semantic";
  */
 export const SNAPSHOT_MAX_BYTES = 100 * 1024;
 const SNAPSHOT_MAX_LABEL = `${SNAPSHOT_MAX_BYTES / 1024} KB`;
+/**
+ * The key an outline (getPageOutline, getBlocks view=outline) sets, true, when a Private block sits
+ * anywhere under its page or root block (patch 0067). The outline leaves such blocks out, but a
+ * delete still removes them.
+ */
+export const PRIVATE_OMITTED = "private-omitted";
 /** getBlocks takes at most this many ids. */
 const GET_BLOCKS_MAX_IDS = 100;
 /** batch_insert_block_trees: the most pages named by title or date read with getPage, one GET each. */
@@ -37,6 +45,10 @@ export interface SnapshotRequest {
   ids?: string[];
   /** For a getBlocks read, each of `ids`' index in the call's list. */
   indexes?: number[];
+  /** For a getBlocks read, how a refusal names each of `ids` when not `entry <index>`. */
+  labels?: string[];
+  /** For a cut getBlocks read, the first id past those read, and how a refusal names it. */
+  unread?: { id: string; name: string };
 }
 
 export type SnapshotPlanEntry =
@@ -73,7 +85,7 @@ function entries(args: Record<string, unknown>, key: string): Record<string, unk
  * duplicate), in call order, at most 100. Titles, dates and other selectors can't name a block for
  * getBlocks; the write refuses what doesn't exist.
  */
-function blocksRead(given: unknown[], view: "summary" | "outline"): SnapshotRequest | null {
+function blocksRead(given: unknown[], view: "summary" | "outline", labels?: string[]): SnapshotRequest | null {
   const seen = new Set<string>();
   const ids: string[] = [];
   const indexes: number[] = [];
@@ -85,13 +97,16 @@ function blocksRead(given: unknown[], view: "summary" | "outline"): SnapshotRequ
   });
   if (ids.length === 0) return null;
   const read = ids.slice(0, GET_BLOCKS_MAX_IDS);
+  const name = (i: number) => labels?.[indexes[i]] ?? `entry ${indexes[i]}`;
   return {
     source: "getBlocks",
     path: "/blocks",
     query: { ids: read.join(","), view },
     ids: read,
     indexes: indexes.slice(0, GET_BLOCKS_MAX_IDS),
+    ...(labels ? { labels: read.map((_, i) => name(i)) } : {}),
     cut: ids.length > read.length,
+    ...(ids.length > read.length ? { unread: { id: ids[read.length], name: name(read.length) } } : {}),
   };
 }
 
@@ -106,9 +121,9 @@ function entityRead(source: SnapshotRequest["source"], kind: string, id: unknown
   return { source, path: `/${kind}/${encodeURIComponent(id)}${suffix}` };
 }
 
-const blockSummary = (ids: (args: Record<string, unknown>) => unknown[]) => ({
+const blockSummary = (ids: (args: Record<string, unknown>) => unknown[], labels?: (args: Record<string, unknown>) => string[]) => ({
   source: "getBlocks" as const,
-  read: (args: Record<string, unknown>) => blocksRead(ids(args), "summary"),
+  read: (args: Record<string, unknown>) => blocksRead(ids(args), "summary", labels?.(args)),
   keep: "title, tags, properties, parent-id, order and page-id of each addressed block",
 });
 
@@ -141,15 +156,17 @@ export const SNAPSHOT_PLAN: Readonly<Record<string, SnapshotPlanEntry>> = Object
   batch_set_block_property: blockSummary((a) => entries(a, "entries").map((e) => e["block-id"])),
   batch_delete_block_property: blockSummary((a) => entries(a, "entries").map((e) => e["block-id"])),
   move_blocks: blockSummary((a) => list(record(a.body)?.["block-ids"])),
-  batch_move_blocks: blockSummary((a) => entries(a, "moves").flatMap((m) => list(m["block-ids"]))),
+  // A refusal names moves[i].block-ids[j], not the id's place in the flattened list.
+  batch_move_blocks: blockSummary(
+    (a) => entries(a, "moves").flatMap((m) => list(m["block-ids"])),
+    (a) => entries(a, "moves").flatMap((m, i) => list(m["block-ids"]).map((_, j) => `moves[${i}].block-ids[${j}]`)),
+  ),
   // Entries that set properties replace the values of the block or page they name: by UUID through
   // getBlocks, by title or date (target-id or page) through getPage. Plain inserts overwrite nothing.
   batch_insert_block_trees: {
-    ...blockSummary((a) =>
-      entries(a, "entries")
-        .filter((e) => e.properties !== undefined)
-        .map((e) => e["target-id"]),
-    ),
+    // Entries without properties stay in the list as undefined (not read), so a refusal names the
+    // entry by its index in the call.
+    ...blockSummary((a) => entries(a, "entries").map((e) => (e.properties !== undefined ? e["target-id"] : undefined))),
     pages: (a) =>
       entries(a, "entries")
         .filter((e) => e.properties !== undefined)
@@ -277,17 +294,33 @@ function readEntries(read: Read): { index: number; id: string; entry: Record<str
   });
 }
 
+const UNREADABLE = "can't be read (Private, hidden, in the Recycle bin or not found)";
+const OVERWRITE_UNKEPT = ", so what the write would overwrite can't be kept; nothing was changed";
+
 /**
- * Refuses a block delete when the read didn't return a block it names: getBlocks hides blocks under a
- * deleted (Recycle bin) or hidden ancestor, which the delete still finds and removes.
+ * Refuses a block write when the read didn't return a block it names: getBlocks hides Private blocks
+ * (patch 0067) and blocks under a deleted (Recycle bin) or hidden ancestor, which the write still
+ * finds, so a delete would remove and an overwrite would change what the snapshot can't keep.
  */
-function checkFound(read: Read): void {
+function checkFound(read: Read, outcome = "; nothing was deleted"): void {
   if (read.request.source !== "getBlocks") return;
   const found = new Set(readEntries(read).map((f) => f.id.toLowerCase()));
   const ids = read.request.ids ?? [];
   const i = ids.findIndex((id) => !found.has(id.toLowerCase()));
   if (i >= 0) {
-    throw new ToolError(`entry ${read.request.indexes?.[i] ?? i}: ${ids[i]} can't be read (hidden, in the Recycle bin or not found); nothing was deleted`, "refused");
+    const name = read.request.labels?.[i] ?? `entry ${read.request.indexes?.[i] ?? i}`;
+    throw new ToolError(`${name}: ${ids[i]} ${UNREADABLE}${outcome}`, "refused");
+  }
+}
+
+/**
+ * Refuses a delete whose outline left Private blocks out (PRIVATE_OMITTED): the delete still removes
+ * them, so the snapshot isn't the whole subtree.
+ */
+function checkPrivate(read: Read): void {
+  const left = readEntries(read).find((f) => f.entry[PRIVATE_OMITTED] === true);
+  if (left) {
+    throw new ToolError(`entry ${left.index}: ${left.id} has Private blocks under it, which reads leave out, so its snapshot can't be whole; nothing was deleted`, "refused");
   }
 }
 
@@ -392,6 +425,13 @@ async function batchInsertSnapshot(access: GraphAccess, alias: string, request: 
       blocksError = messageOf(error);
     }
   }
+  if (blocks) {
+    try {
+      checkFound(blocks, OVERWRITE_UNKEPT);
+    } catch (error) {
+      throw new SnapshotRefusal(messageOf(error), snapshotOf(null, [blocks]));
+    }
+  }
   const pages: { page: string; read?: Read; error?: string }[] = [];
   for (const page of selectors.slice(0, PAGE_READS_MAX)) {
     try {
@@ -428,6 +468,15 @@ export async function takeSnapshot(access: GraphAccess, alias: string, tool: str
   const plan = snapshotClassFor(tool);
   if (plan.source === "none" || plan.source === "refresh_refs") return none;
   const request = plan.read(args);
+  // getBlocks reads 100 ids: a block past them could be Private (left out of reads) and its
+  // overwrite unrecorded, so the call is refused before any read.
+  if (request?.unread) {
+    const { id, name } = request.unread;
+    throw new ToolError(
+      `${name}: ${id} is past the ${GET_BLOCKS_MAX_IDS} blocks a write's snapshot can read${OVERWRITE_UNKEPT}. Split the call into parts of at most ${GET_BLOCKS_MAX_IDS} blocks`,
+      "refused",
+    );
+  }
   const selectors = distinctSelectors(plan.pages?.(args) ?? []);
   if (selectors.length > 0) return batchInsertSnapshot(access, alias, request, selectors);
   if (request === null) return none;
@@ -449,6 +498,7 @@ export async function takeSnapshot(access: GraphAccess, alias: string, tool: str
     }
     try {
       checkFound(read);
+      checkPrivate(read);
       checkWhole(read);
     } catch (error) {
       // Refused after a read: the pages it read still find the refusal in the log.
@@ -461,7 +511,16 @@ export async function takeSnapshot(access: GraphAccess, alias: string, tool: str
   try {
     read = await get(access, alias, request);
   } catch (error) {
+    // A page the read can't find (Private, say) is one the write may still overwrite: refused.
+    if (request.source === "getPage" && error instanceof ToolError && error.status === "http-404") {
+      throw new ToolError(`entry 0: ${String(args["page-id"])} ${UNREADABLE}${OVERWRITE_UNKEPT}`, "refused");
+    }
     return { before: JSON.stringify({ source: request.source, error: messageOf(error) }), pages: [] };
+  }
+  try {
+    checkFound(read, OVERWRITE_UNKEPT);
+  } catch (error) {
+    throw new SnapshotRefusal(messageOf(error), snapshotOf(null, [read]));
   }
   if (read.size > SNAPSHOT_MAX_BYTES) return snapshotOf(cutDown(read.request.source, read.parsed, false), [read]);
   return snapshotOf(wrap(read.request.source, { truncated: read.request.cut }, read.text), [read]);

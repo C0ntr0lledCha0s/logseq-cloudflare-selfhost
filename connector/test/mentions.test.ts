@@ -322,11 +322,12 @@ describe("get_mention in the contract", () => {
     expect(MENTION_HELP).toContain("logseq.class/Comment");
   });
 
-  it("says plainly that it doesn't filter Private content yet (LC-145), in the description and connector_help", async () => {
-    // getBlocks hides only hidden entities, so a mention on a Private page and its thread reach the routine.
+  it("says a Private mention is refused as not found (LC-145), in the description and connector_help", async () => {
+    // getBlocks lists Private ids under missing (patch 0067), so get_mention refuses them as not found.
     const tool = (await rpc(testEnv(), "tools/list", {})).tools.find((t: { name: string }) => t.name === "get_mention");
     for (const [where, text] of [["description", tool.description as string], ["connector_help", MENTION_HELP]]) {
-      expect(text, where).toContain("get_mention does not filter Private content yet (LC-145)");
+      expect(text, where).toMatch(/a mention on a Private page,? or under a Private block,? is refused as not found/i);
+      expect(text, where).not.toContain("does not filter Private content yet");
       expect(text, where).not.toMatch(/Private is not returned|Private never comes back/);
     }
     expect(tool.description).toContain(MENTION_DESCRIPTION);

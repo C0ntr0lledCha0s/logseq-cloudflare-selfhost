@@ -1,0 +1,25 @@
+# Weekly dependency updates, one grouped PR per ecosystem and directory. Security fixes arrive as
+# their own PRs when Dependabot alerts are on for the repository (Settings, Advanced Security).
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /connector
+    schedule:
+      interval: weekly
+    groups:
+      connector:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      scripts:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

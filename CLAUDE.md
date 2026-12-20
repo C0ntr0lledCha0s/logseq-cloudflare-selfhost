@@ -7,7 +7,7 @@ This repo self-hosts Logseq's DB sync server on Cloudflare, plus `logseq-connect
 | Path | What it is |
 |---|---|
 | `UPSTREAM_REF`, `patches/NNNN-*.patch` | The sync server is upstream `logseq/logseq` (`deps/db-sync`) at `UPSTREAM_REF`, with the numbered patches applied in order by `scripts/fetch-upstream.sh`. Every semantic API fix (handlers, routes, sync) is a patch. |
-| `connector/` | The MCP Worker (TypeScript, vitest with `@cloudflare/vitest-pool-workers`). Tools are generated from the vendored upstream `openapi.json` (`src/tools/semantic.ts`, `spec.mjs`), plus hand-written ones (`handwritten.ts`, `kb-index.ts`, `semantic-search.ts`, `assets.ts`). `connector_help` text and `tools-manifest.json` are part of the contract with Claude. |
+| `connector/` | The MCP Worker (TypeScript, vitest with `@cloudflare/vitest-plugin`). Tools are generated from the vendored upstream `openapi.json` (`src/tools/semantic.ts`, `spec.mjs`), plus hand-written ones (`handwritten.ts`, `kb-index.ts`, `semantic-search.ts`, `assets.ts`). `connector_help` text and `tools-manifest.json` are part of the contract with Claude. |
 | `connector/src/semantic/` | The semantic index: Workers AI embeddings, Vectorize, D1 state, cron indexer. |
 | `connector/migrations/` | D1 migrations (sign-ins, graph tokens and semantic state share one database). |
 | `scripts/` | Bash and Node build, deploy, backup and usage scripts. Every script has a `*.test.mjs` next to it. |

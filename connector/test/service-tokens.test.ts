@@ -109,12 +109,14 @@ const ACCESS_CHECK = "access = 'read' OR access = 'write-no-delete' OR access = 
  * the schema table, so they grow with every later migration's tables, indexes and triggers: here they
  * run on a database with every migration applied, 0010 included (15 more schema rows: 3 tables, their
  * 3 automatic primary-key indexes, 5 indexes and 4 triggers). The other three do not depend on them.
+ * The workerd that miniflare 5.20261216.0 runs meters the two schema statements a little lower than
+ * the one the header was measured on (26/0 and 81/11 on 0008's schema).
  */
 const MIGRATION_0008_COST: [number, number][] = [
   [1, 4], // CREATE TABLE service_tokens_new
   [2, 6], // INSERT ... SELECT: each row and its primary-key and name index entries
-  [42, 0], // DROP TABLE service_tokens: 27 on 0008's schema, plus one per later schema row
-  [145, 19], // ALTER TABLE ... RENAME: schema rows rewritten (86/12 on 0008's schema)
+  [41, 0], // DROP TABLE service_tokens: 26 on 0008's schema, plus one per later schema row
+  [140, 18], // ALTER TABLE ... RENAME: schema rows rewritten (81/11 on 0008's schema)
   [6, 3], // CREATE UNIQUE INDEX service_tokens_hash
 ];
 
@@ -751,13 +753,22 @@ function graphStore(db: D1Database = env.DB): GraphStore {
   return new GraphStore(db, env.GRAPH_TOKEN_KEY);
 }
 
+/**
+ * A getBlocks answer's blocks: one for each id asked for, so an overwrite's snapshot read finds what
+ * it names (an id a read leaves out refuses the write).
+ */
+function blocksAsked(url: string): { uuid: string; title: string }[] {
+  const ids = new URL(url).searchParams.get("ids");
+  return ids ? ids.split(",").map((uuid) => ({ uuid, title: "a" })) : [];
+}
+
 /** The test env with a SYNC stub that counts calls (answering an empty page or block), and semantic search on. */
 function scopeEnv(overrides: Partial<Env> = {}): Env {
   const sync = {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       syncCalls.push({ method: request.method, url: request.url });
-      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: [], missing: [] });
+      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: blocksAsked(request.url), missing: [] });
     },
   } as unknown as Fetcher;
   // AI and VECTORIZE only need to exist for semantic_search and semantic_index_status to be registered.
@@ -1179,7 +1190,7 @@ function httpEnv(overrides: Partial<Env> = {}): Env {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
       httpSync.push({ method: request.method, url: request.url, stamp: request.headers.get("x-logseq-edit-stamp") });
-      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: [], missing: [] });
+      return Response.json({ uuid: PAGE, kind: "page", title: "Notes", markdown: "", "block-count": 0, truncated: false, blocks: blocksAsked(request.url), missing: [] });
     },
   } as unknown as Fetcher;
   // AI and VECTORIZE only need to exist for the semantic tools to be registered.
