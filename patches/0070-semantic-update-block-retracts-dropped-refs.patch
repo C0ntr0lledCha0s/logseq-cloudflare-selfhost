@@ -1,0 +1,509 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index 6bf4e74..911c451 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -3438,6 +3438,33 @@
+              (do (broadcast-change! self)
+                  (http/json-response nil (with-context-or-unavailable body read) 201)))))))))
+ 
++(defn- unjustified-refs
++  "The stored :block/refs of block `e` in `db` that nothing on the block justifies any more (LC-117):
++  not its title, tags, link or property values, as outliner-core/rebuild-block-refs rebuilds them
++  for the app's refs pipeline, and not `prepared`'s refs (a ((uuid)) ref, which that rebuild doesn't
++  parse). As eids. The app's pipeline retracts these after every save; a server write runs
++  no pipeline, and save-block! only adds to the cardinality-many :block/refs. Nil for a reaction,
++  which the app's pipeline skips too."
++  [db e prepared]
++  (let [block (d/entity db e)]
++    (when-not (:logseq.property.reaction/target block)
++      (let [kept (into #{}
++                       (keep #(:db/id (d/entity db %)))
++                       (concat (outliner-core/rebuild-block-refs db block)
++                               (:block/refs prepared)))]
++        (->> (d/datoms db :eavt e :block/refs)
++             (map :v)
++             (remove kept)
++             vec)))))
++
++(defn- retract-unjustified-refs!
++  "Retracts the refs of block `e` that its saved title, tags and property values no longer justify,
++  in the write's own transaction: a title update drops the [[links]], #tags and ((uuid)) refs its new
++  title no longer holds, as the app's refs pipeline does (LC-117)."
++  [tx-conn e prepared]
++  (when-let [stale (seq (unjustified-refs @tx-conn e prepared))]
++    (ldb/transact! tx-conn (mapv #(vector :db/retract e :block/refs %) stale))))
++
+ (defn- refresh-candidates
+   "Body blocks (not pages or property values) of `page`, or of the whole graph, whose stored title
+   could hold an unresolved `#tag` or `[[link]]`, as [eid title] in eid order."
+@@ -3465,18 +3492,22 @@
+         existing (set (map :db/id (:block/tags block)))
+         added (->> (:block/tags prepared)
+                    (map #(d/entity db %))
+-                   (remove #(contains? existing (:db/id %))))]
++                   (remove #(contains? existing (:db/id %))))
++        ;; A stale ref a title update left before LC-117 is a change too.
++        dropped (map #(d/entity db %) (unjustified-refs db e prepared))]
+     ;; A heading prefix alone is not a change: refreshRefs fixes tags and links, not headings.
+     (when (or (not= (if (reads-heading? (display-type-ident block)) (:title (markdown-heading title)) title)
+                     (:block/title prepared))
+-              (seq added))
++              (seq added)
++              (seq dropped))
+       (let [show #(db-content/id-ref->title-ref % (map (fn [ref] (d/entity db ref)) (:block/refs prepared)))]
+         {:e e :title title
+-         :response {:uuid (str (:block/uuid block))
+-                    :page-id (str (get-in block [:block/page :block/uuid]))
+-                    :before (show title)
+-                    :after (show (:block/title prepared))
+-                    :tags (mapv :block/title added)}}))))
++         :response (cond-> {:uuid (str (:block/uuid block))
++                            :page-id (str (get-in block [:block/page :block/uuid]))
++                            :before (show title)
++                            :after (show (:block/title prepared))
++                            :tags (mapv :block/title added)}
++                     (seq dropped) (assoc :refs-dropped (mapv :block/title dropped)))}))))
+ 
+ (defn- refresh-refs
+   "Re-runs write-time title handling on blocks already in the graph, so inline tags resolve and
+@@ -3495,12 +3526,12 @@
+       (atomic-write! conn creator false :save-block
+                      (fn [tx-conn]
+                        (doseq [{:keys [e title]} changes]
+-                         (let [block (d/entity @tx-conn e)]
+-                           (outliner-core/save-block! tx-conn
+-                                                      (assoc (prepare-block-title! tx-conn false title
+-                                                                                   (display-type-ident block)
+-                                                                                   {:self-id (:block/uuid block)})
+-                                                             :block/uuid (:block/uuid block))))))))
++                         (let [block (d/entity @tx-conn e)
++                               prepared (prepare-block-title! tx-conn false title
++                                                              (display-type-ident block)
++                                                              {:self-id (:block/uuid block)})]
++                           (outliner-core/save-block! tx-conn (assoc prepared :block/uuid (:block/uuid block)))
++                           (retract-unjustified-refs! tx-conn e prepared))))))
+     (cond-> {:applied (boolean apply?) :changed (mapv :response changes)}
+       truncated? (assoc :truncated true))))
+ 
+@@ -3570,6 +3601,8 @@
+     (outliner-core/save-block! tx-conn
+                                (assoc prepared :block/uuid (:block/uuid block))
+                                :encrypted-title? e2ee? :encrypted-name (:name body))
++    ;; An E2EE title is ciphertext: the server can't tell which refs it holds, so it keeps them all.
++    (when-not e2ee? (retract-unjustified-refs! tx-conn (:db/id block) prepared))
+     (unverified! (keep (fn [[ident value]] (read-back-display @tx-conn (:db/id block) ident value))
+                        given))
+     ;; A Claude-made query is stored as sent and stays Clojure code.
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+index d9efca3..2030198 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/routes/semantic.cljs
+@@ -220,12 +220,12 @@
+                              " A page with more than 2000 blocks, or pages with more than 10000 together, are refused with 422 naming the page where the bound was passed. A page may end with no blocks; the app may add an empty block back when it is opened."
+                              " An apply takes 1 to 100 block-ids (UUIDs, each once, ignoring case) and refuses the whole call, naming block-ids[i] and writing nothing: 400 for an entry that isn't a UUID or repeats an earlier one, 404 for one that names no block (or one in the Recycle bin), and 409 when, judged again inside the write's transaction, the block is no longer blank (it has text), has children, is referenced, is in a template, is being edited in the app, is not on a listed page, is not a plain block or is Private. So only blocks that are still plain blank leaves on the named pages are deleted, never a block that changed since the dry run."
+                              " The apply deletes them all in one transaction, answers deleted, the graph's t after the write and, per page in request order, how many it deleted and how many blocks it still holds (remaining-blocks), and answers 500 naming any block still there afterwards.")]
+-   "batchUpdateBlocks" ["Update several block titles" "Replaces the titles of up to 100 blocks in one transaction, each entry as updateBlock would change one block: a title starting with # to ###### and a space becomes the block's heading, an unknown #word is stored escaped as \\# (listed under the entry's escaped), display-type and lang make a code, math or quote block whose title is stored verbatim, a text block whose whole title is one fence converts unless convert-fences=false, and only Query blocks Claude made can change. Every entry is checked before anything is written: a refused entry refuses the whole call, naming it (entry 2: invalid block-id or title), and a block may be named by one entry only. Each entry may give a target-label. The answer gives updated, each entry's result as updateBlock answers it (uuid, kind, stored title, escaped, display type, converted or kept) and each block's context under affected. dry-run applies the entries to a throwaway copy of the graph and answers the same, changing nothing. Unavailable for E2EE graphs (409); use updateBlock there."]
++   "batchUpdateBlocks" ["Update several block titles" "Replaces the titles of up to 100 blocks in one transaction, each entry as updateBlock would change one block: a title starting with # to ###### and a space becomes the block's heading, an unknown #word is stored escaped as \\# (listed under the entry's escaped), display-type and lang make a code, math or quote block whose title is stored verbatim, a text block whose whole title is one fence converts unless convert-fences=false, and only Query blocks Claude made can change. Every entry is checked before anything is written: a refused entry refuses the whole call, naming it (entry 2: invalid block-id or title), and a block may be named by one entry only. Each entry may give a target-label. The answer gives updated, each entry's result as updateBlock answers it (uuid, kind, stored title, escaped, display type, converted or kept) and each block's context under affected. dry-run applies the entries to a throwaway copy of the graph and answers the same, changing nothing. Each entry's block drops the refs its new title no longer holds, as updateBlock does. Unavailable for E2EE graphs (409); use updateBlock there."]
+    "batchMoveBlocks" ["Move blocks to several targets" "Applies up to 100 moves in order in one transaction, each like moveBlocks: its blocks go before, after, into the first-child or into the last-child position of its target. A block may be moved by one entry only. If any move is invalid or cannot be applied, none is. Each moved block is named under affected with where it was (from) and is (to). dry-run checks and applies the moves to a throwaway copy of the graph without changing it, and answers the same affected, with to read from that copy."]
+    "batchInsertBlockTrees" ["Insert block trees into several pages" (str "Applies up to 100 entries in order in one transaction. Each entry addresses a block or page by target-id, or a page by title with page (the page is created when no page has that name), sets the entry's properties on it, and inserts its block trees. Use it to build or fill several pages, with their tags and properties, in one call. " value-notes " Tags an earlier entry gives a page count for the later entries for that page. display-type and lang in an entry's properties are refused on a Query block's query (the block holding its text), which stays Clojure code, and are otherwise judged on the block's type once every entry has applied: lang needs code, and a property limited to the Code, Math or Quote tag judges the block by the type the batch leaves it with. If any entry is invalid, nothing is written. dry-run checks and applies the entries to a throwaway copy of the graph without changing it, and answers each entry's target and blocks as the real call would, with would-create on an entry whose page would be created and count, the blocks it would add. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note " " typed-block-note " " query-block-note)]
+    "getBlock" ["Get a block" "Returns one block or page by UUID, with its tags and property values (user and library properties, and built-ins the editor shows such as Status, Priority and Deadline), without loading an unbounded tree."]
+-   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text and the tags it gains, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
+-   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. " heading-note
++   "refreshRefs" ["Refresh links and tags" "Re-applies write-time title handling to blocks already in the graph: inline #tags naming an existing tag are applied, other # that Logseq would read as a tag are escaped as \\#, and [[links]] still stored as text are resolved, and a ref the block's title no longer holds (one an earlier title edit left behind) is dropped, listed under the block's refs-dropped. Covers one page's blocks when page-id is given, else the whole graph (page titles and property values are skipped, and code and math blocks keep their titles as stored). Returns each changed block's before and after text, the tags it gains and any refs-dropped, at most 200 per call (truncated is true when more remain; call again after applying). Previews without writing unless apply is true. Unavailable for E2EE graphs."]
++   "updateBlock" ["Update a block" (str "Replaces the title of one block identified by UUID. Inline #tags that name an existing tag are applied; any other # that Logseq would read as a tag (an issue number, an unknown word) is stored escaped as \\# so it stays text, and the response lists those tags under escaped. The block's references follow its new title: a [[link]], #tag, ((uuid)) block ref or embed the new title drops is removed from its refs, so the page it named no longer lists the block among its backlinks, while refs from the block's tags and property values stay (a code or math title holds no refs, so all of the old title's go; an E2EE title keeps them all). " heading-note
+                                                " To remove a block's heading, delete logseq.property/heading with deleteBlockProperty."
+                                                " A page's, tag's or property's title is a name, not block text: a title for one starting with # to ###### and whitespace is refused with 400 naming the title, and nothing changes. "
+                                                typed-block-note
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_display_type_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_display_type_test.cljs
+index fad4718..df62dc9 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_display_type_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_display_type_test.cljs
+@@ -774,8 +774,11 @@
+                   refs-before (:refs (stored conn id))
+                   response (update! self id {:title verbatim})]
+             (ok? response "update")
+-            (is (= (assoc (verbatim-code verbatim "c") :refs refs-before) (stored conn id))
+-                "stored verbatim, no heading, refs unchanged, no Example page")
++            ;; The fixture block holds no refs, so a verbatim title leaves it with none; one that
++            ;; held content refs drops them (LC-117, semantic-update-block-refs-test).
++            (is (= #{} refs-before) "the fixture holds no refs")
++            (is (= (verbatim-code verbatim "c") (stored conn id))
++                "stored verbatim, no heading, no refs, no Example page")
+             (is (= ["code" "c" verbatim] ((juxt :display-type :lang :title) (:body response))))
+             (is (nil? (get-in response [:body :escaped])))))))))
+ 
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
+new file mode 100644
+index 0000000..4f118b5
+--- /dev/null
++++ b/deps/db-sync/test/logseq/db_sync/semantic_update_block_refs_test.cljs
+@@ -0,0 +1,357 @@
++(ns logseq.db-sync.semantic-update-block-refs-test
++  "A title update must retract the content refs the new title drops (LC-117). The handler passes
++  the refs of the new title to outliner save-block!, which only adds to the cardinality-many
++  :block/refs, so a block 'see [[Example]]' updated to 'plain text' kept its backlink to Example.
++  Every content ref form is covered: a [[link]], a [[uuid]] link, an inline #tag, a ((uuid)) block or
++  page ref (stored since patch 0069) and an {{embed ((uuid))}}, on both update paths (updateBlock and
++  batchUpdateBlocks), and through refreshRefs' apply. Refs the title does not own survive: a tag set
++  through block/tags, a node property's value, and a ((uuid)) the new title keeps. A verbatim (code)
++  title drops the old content refs. Every call goes through handle-http, and refs are read from raw
++  :eavt datoms."
++  (:require [cljs.test :refer [async deftest is testing]]
++            [clojure.string :as string]
++            [datascript.core :as d]
++            [logseq.db-sync.test-sql :as test-sql]
++            [logseq.db-sync.worker.handler.e2ee :as e2ee-handler]
++            [logseq.db-sync.worker.handler.sync :as sync-handler]
++            [logseq.outliner.core :as outliner-core]
++            [logseq.db.sqlite.export :as sqlite-export]
++            [promesa.core :as p]))
++
++(defn- request!
++  "One semantic API request through the real handler; returns {:status :body}."
++  [self method path body]
++  (p/let [url (str "http://localhost" path (if (string/includes? path "?") "&" "?") "graph-id=graph-1")
++          response (sync-handler/handle-http
++                    self
++                    (js/Request. url (clj->js (cond-> {:method method
++                                                       :headers {"content-type" "application/json"}}
++                                                body (assoc :body (js/JSON.stringify (clj->js body)))))))
++          text (.text response)]
++    {:status (.-status response)
++     :body (when (seq text) (js->clj (js/JSON.parse text) :keywordize-keys true))}))
++
++(defn- ok!
++  "The body of the response `response` (a promise) resolves to, asserting its status."
++  [response status what]
++  (p/let [r response]
++    (assert (= status (:status r)) (str what ": " (pr-str r)))
++    (:body r)))
++
++(defn- entity [conn id] (d/entity @conn [:block/uuid (uuid (str id))]))
++
++(defn- ref-titles
++  "The titles of the entities the stored :block/refs datoms of block `id` point at, from raw :eavt."
++  [conn id]
++  (let [db @conn]
++    (->> (d/datoms db :eavt (:db/id (entity conn id)) :block/refs)
++         (map #(:block/title (d/entity db (:v %))))
++         set)))
++
++(defn- app-refs!
++  "Adds the refs the app's worker pipeline adds after a write to block `id`: the real
++  outliner-core/rebuild-block-refs, which counts :block/tags and property values. A server property
++  write runs no pipeline, so a block synced from the app holds these refs and an API-written one does
++  not; this gives the block the app's state."
++  [conn id]
++  (let [block (entity conn id)
++        refs (set (outliner-core/rebuild-block-refs @conn block))]
++    (d/transact! conn (mapv (fn [ref] [:db/add (:db/id block) :block/refs ref]) refs))))
++
++(defn- sequentially
++  "Calls `f` on each of `xs` in order, each after the previous one's promise settles."
++  [xs f]
++  (reduce (fn [acc x] (p/then acc (fn [_] (f x)))) (p/resolved nil) xs))
++
++(defn- with-graph
++  "A graph with pages Notes, Example and Elsewhere, tags Topic and Area, block Target on Notes and a
++  node property forClient, all made through the API."
++  [done run]
++  (-> (p/let [conn (sqlite-export/create-conn)
++              self #js {:conn conn :sql (test-sql/make-sql) :schema-ready true}
++              notes (ok! (request! self "POST" "/semantic/pages" {:title "Notes"}) 201 "Notes")
++              example (ok! (request! self "POST" "/semantic/pages" {:title "Example"}) 201 "Example")
++              elsewhere (ok! (request! self "POST" "/semantic/pages" {:title "Elsewhere"}) 201 "Elsewhere")
++              _ (ok! (request! self "POST" "/semantic/tags" {:title "Topic"}) 201 "Topic")
++              _ (ok! (request! self "POST" "/semantic/tags" {:title "Area"}) 201 "Area")
++              _ (ok! (request! self "POST" "/semantic/tags" {:title "Big Topic"}) 201 "Big Topic")
++              for-client (ok! (request! self "POST" "/semantic/properties" {:title "forClient" :type "node"}) 201 "forClient")
++              target (str (random-uuid))
++              _ (ok! (request! self "POST" "/semantic/block-trees"
++                               {:target-id (:uuid notes) :blocks [{:uuid target :title "Target"}]})
++                     201 "Target")]
++        (run {:conn conn :self self :notes (:uuid notes) :example (:uuid example)
++              :elsewhere (:uuid elsewhere) :target target :for-client (:ident for-client)}))
++      (p/catch #(is false (str % (some-> % .-stack))))
++      (p/finally done)))
++
++(defn- block!
++  "A fresh block on Notes with `title`, inserted through POST /semantic/block-trees."
++  [self notes title]
++  (p/let [id (str (random-uuid))]
++    (ok! (request! self "POST" "/semantic/block-trees" {:target-id notes :blocks [{:uuid id :title title}]})
++         201 (str "insert " title))
++    id))
++
++;; Each update path writes `body` (a title, with display-type or other keys) to block `id`.
++(def ^:private update-paths
++  [["updateBlock (PATCH /semantic/blocks/:id)"
++    (fn [self id body]
++      (request! self "PATCH" (str "/semantic/blocks/" id) body))]
++   ["batchUpdateBlocks (POST /semantic/block-updates/batch)"
++    (fn [self id body]
++      (request! self "POST" "/semantic/block-updates/batch" {:entries [(assoc body :block-id id)]}))]])
++
++(defn- each-path!
++  "Runs `run` with each update path's label and write fn, in order."
++  [run]
++  (sequentially update-paths (fn [[label update!]] (testing label (run update!)))))
++
++(defn- title-of
++  "`title`, or, when it is a fn, `title` called with the graph's ids map."
++  [title ids]
++  (if (fn? title) (title ids) title))
++
++;; Before the fix every case keeps the old content refs, e.g. for 'see [[Example]]' -> 'plain text':
++;;   expected: #{}  actual: #{"Example"}
++(deftest update-retracts-the-content-refs-the-new-title-drops-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes] :as ids}]
++        (let [cases [["a [[link]] dropped" "see [[Example]]" "plain text" #{}]
++                     ["a [[uuid]] link dropped" #(str "see [[" (:example %) "]]") "plain text" #{}]
++                     ["an inline #tag dropped" "x #Topic" "plain text" #{}]
++                     ["a ((uuid)) block ref dropped" #(str "see ((" (:target %) "))") "plain text" #{}]
++                     ["a ((uuid)) page ref dropped" #(str "see ((" (:elsewhere %) "))") "plain text" #{}]
++                     ["an {{embed ((uuid))}} dropped" #(str "{{embed ((" (:target %) "))}}") "plain text" #{}]
++                     ["a link swapped for another" "see [[Example]]" "now [[Elsewhere]]" #{"Elsewhere"}]
++                     ["the link dropped, the tag kept" "see [[Example]] #Topic" "kept #Topic" #{"Topic"}]
++                     ["the tag dropped, the link kept" "see [[Example]] #Topic" "kept [[Example]]" #{"Example"}]
++                     ["one of two ((uuid)) refs dropped" #(str "((" (:target %) ")) and ((" (:elsewhere %) "))")
++                      #(str "only ((" (:target %) "))") #{"Target"}]]]
++          (each-path!
++           (fn [update!]
++             (sequentially cases
++                           (fn [[label before after expected]]
++                             (testing label
++                               (p/let [id (block! self notes (title-of before ids))
++                                       response (update! self id {:title (title-of after ids)})]
++                                 (is (= 200 (:status response)) (pr-str response))
++                                 (is (= expected (ref-titles conn id))))))))))))))
++
++;; Before the fix: the block now titled 'plain text' is still listed among Example's backlinks.
++(deftest update-removes-the-block-from-the-dropped-pages-backlinks-test
++  (async done
++    (with-graph done
++      (fn [{:keys [self notes example]}]
++        (each-path!
++         (fn [update!]
++           (p/let [id (block! self notes "see [[Example]]")
++                   linked (ok! (request! self "GET" (str "/semantic/pages/" example "/backlinks") nil) 200 "backlinks")
++                   _ (ok! (update! self id {:title "plain text"}) 200 "update")
++                   after (ok! (request! self "GET" (str "/semantic/pages/" example "/backlinks") nil) 200 "backlinks")]
++             (is (string/includes? (pr-str linked) id) "listed while the title links Example")
++             (is (not (string/includes? (pr-str after) id)) (str "not listed once the title drops it: " (pr-str after))))))))))
++
++;; Refs the title does not own survive a title change: those the app's pipeline stores for a tag set
++;; through block/tags and for a node property's value. Each case also drops a content ref, so it
++;; fails before the fix on the dropped ref, e.g.
++;;   expected: #{"Area" "Tags"}  actual: #{"Area" "Tags" "Example"}
++(deftest update-keeps-refs-from-tags-and-property-values-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes for-client]}]
++        (each-path!
++         (fn [update!]
++           (p/do
++             (testing "a tag set through block/tags (not inline)"
++               (p/let [id (block! self notes "see [[Example]]")
++                       _ (ok! (request! self "POST" "/semantic/block-properties/batch-set"
++                                        {:entries [{:block-id id :property-id "block/tags" :value ["Area"]}]})
++                              200 "tag")
++                       _ (app-refs! conn id)
++                       refs-before (ref-titles conn id)
++                       _ (ok! (update! self id {:title "plain text"}) 200 "update")]
++                 (is (contains? refs-before "Area") (pr-str refs-before))
++                 (is (= (disj refs-before "Example") (ref-titles conn id)))
++                 (is (= #{"Area"} (set (map :block/title (:block/tags (entity conn id))))) "the tag itself stays")))
++             (testing "a node property's value"
++               (p/let [id (block! self notes "see [[Elsewhere]]")
++                       _ (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/" (js/encodeURIComponent for-client))
++                                        {:value "Example"})
++                              200 "property")
++                       _ (app-refs! conn id)
++                       refs-before (ref-titles conn id)
++                       _ (ok! (update! self id {:title "plain text"}) 200 "update")]
++                 (is (contains? refs-before "Example") (pr-str refs-before))
++                 (is (= (disj refs-before "Elsewhere") (ref-titles conn id))))))))))))
++
++;; Controls that pass before and after the fix: a kept ref stays, and nothing new is stored for a
++;; self ref, an unknown uuid or plain text.
++(deftest update-controls-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes] :as ids}]
++        (let [unknown (str (random-uuid))
++              cases [["a ((uuid)) the new title keeps" #(str "see ((" (:target %) "))") #(str "again ((" (:target %) "))") #{"Target"}]
++                     ["a [[link]] the new title keeps" "see [[Example]]" "still [[Example]]" #{"Example"}]
++                     ["plain text to plain text" "plain" "plain text" #{}]
++                     ["an unknown ((uuid))" "plain" (str "see ((" unknown "))") #{}]]]
++          (each-path!
++           (fn [update!]
++             (p/do
++               (sequentially cases
++                             (fn [[label before after expected]]
++                               (testing label
++                                 (p/let [id (block! self notes (title-of before ids))
++                                         response (update! self id {:title (title-of after ids)})]
++                                   (is (= 200 (:status response)) (pr-str response))
++                                   (is (= expected (ref-titles conn id)))))))
++               (testing "a self ((uuid))"
++                 (p/let [id (block! self notes "plain")
++                         response (update! self id {:title (str "me ((" id "))")})]
++                   (is (= 200 (:status response)) (pr-str response))
++                   (is (= #{} (ref-titles conn id)))))))))))))
++
++;; A verbatim (code or math) title adds no refs, so the old content refs must go too. Before the fix:
++;;   expected: #{}  actual: #{"Example"}
++(deftest update-to-a-verbatim-title-drops-the-old-content-refs-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (each-path!
++         (fn [update!]
++           (sequentially [["code" {:display-type "code"}] ["math" {:display-type "math"}]]
++                         (fn [[label extra]]
++                           (testing label
++                             (p/let [id (block! self notes "see [[Example]] #Topic")
++                                     response (update! self id (merge {:title "x = [[Example]]"} extra))]
++                               (is (= 200 (:status response)) (pr-str response))
++                               (is (= #{} (ref-titles conn id)))))))))))))
++
++;; refreshRefs' apply writes through the same add-only save. A block holding a stale ref left by a
++;; title update made before this fix (added here as that update left it) ends with exactly the refs
++;; its title justifies. Before the fix:
++;;   expected: #{"Elsewhere"}  actual: #{"Elsewhere" "Example"}
++(deftest refresh-refs-apply-retracts-stale-content-refs-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example]}]
++        (p/let [id (block! self notes "now [[Elsewhere]]")
++                ;; The stale datom an update to this title left before the fix.
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid id)] :block/refs [:block/uuid (uuid example)]]])
++                _ (is (= #{"Elsewhere" "Example"} (ref-titles conn id)) "the stale state")
++                response (ok! (request! self "POST" "/semantic/refresh-refs" {:apply true}) 200 "refresh")]
++          (is (true? (:applied response)))
++          (is (= #{"Elsewhere"} (ref-titles conn id)) (pr-str response)))))))
++
++;; The other content ref forms: a multi-word #[[tag]], a labelled [x](((uuid))) and a journal link.
++(deftest update-retracts-the-other-content-ref-forms-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes] :as ids}]
++        (let [cases [["a #[[multi word]] tag dropped" "x #[[Big Topic]]" "plain text" #{}]
++                     ["a labelled [x](((uuid))) dropped" #(str "see [this](((" (:target %) ")))") "plain text" #{}]
++                     ["a journal link dropped" "on [[Dec 20th, 2026]]" "plain text" #{}]]]
++          (each-path!
++           (fn [update!]
++             (sequentially cases
++                           (fn [[label before after expected]]
++                             (testing label
++                               (p/let [id (block! self notes (title-of before ids))
++                                       refs-before (ref-titles conn id)
++                                       response (update! self id {:title (title-of after ids)})]
++                                 (is (seq refs-before) (str "the title stored a ref: " (pr-str refs-before)))
++                                 (is (= 200 (:status response)) (pr-str response))
++                                 (is (= expected (ref-titles conn id))))))))))))))
++
++;; A ref the app's pipeline stores for a property value survives for every property type: the
++;; property key's ref always, and the value's for a node, a date (its journal) and a datetime (its
++;; day's journal). Each case drops [[Example]], which goes.
++(deftest update-keeps-refs-from-every-property-type-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (p/let [journal (ok! (request! self "POST" "/semantic/pages" {:title "Dec 20th, 2026"}) 201 "journal")
++                kinds [["Owner" {:type "default"} "Ann"]
++                       ["Size" {:type "default" :choices [{:title "Small"} {:title "Large"}]} "Large"]
++                       ["Site" {:type "url"} "https://sync.example.com"]
++                       ["Estimate" {:type "number"} 3]
++                       ["Done" {:type "checkbox"} true]
++                       ["Day" {:type "date"} (:uuid journal)]
++                       ["When" {:type "datetime"} (.getTime (js/Date. 2026 11 20 12))]]
++                created (p/all (map (fn [[title schema]]
++                                      (ok! (request! self "POST" "/semantic/properties" (assoc schema :title title))
++                                           201 title))
++                                    kinds))]
++          (each-path!
++           (fn [update!]
++             (sequentially (map vector kinds created)
++                           (fn [[[title _ value] property]]
++                             (testing title
++                               (p/let [id (block! self notes "see [[Example]]")
++                                       _ (ok! (request! self "PUT" (str "/semantic/blocks/" id "/properties/"
++                                                                        (js/encodeURIComponent (:ident property)))
++                                                        {:value value})
++                                              200 (str "set " title))
++                                       _ (app-refs! conn id)
++                                       refs-before (ref-titles conn id)
++                                       _ (ok! (update! self id {:title "plain text"}) 200 "update")]
++                                 (is (contains? refs-before title) (pr-str refs-before))
++                                 (when (#{"Day" "When"} title)
++                                   (is (contains? refs-before "Dec 20th, 2026") (pr-str refs-before)))
++                                 (is (= (disj refs-before "Example") (ref-titles conn id))))))))))))))
++
++;; One batch of several entries: each entry's dropped refs go, and an untouched block keeps its own.
++(deftest batch-of-several-entries-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (p/let [a (block! self notes "see [[Example]]")
++                b (block! self notes "x #Topic and [[Elsewhere]]")
++                untouched (block! self notes "keep [[Example]]")
++                _ (ok! (request! self "POST" "/semantic/block-updates/batch"
++                                 {:entries [{:block-id a :title "plain a"}
++                                            {:block-id b :title "now [[Elsewhere]]"}]})
++                       200 "batch")]
++          (is (= #{} (ref-titles conn a)))
++          (is (= #{"Elsewhere"} (ref-titles conn b)))
++          (is (= #{"Example"} (ref-titles conn untouched))))))))
++
++;; An E2EE title is ciphertext, so the server can't tell which refs it holds: it keeps them all.
++(deftest e2ee-update-keeps-the-refs-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes]}]
++        (p/let [id (block! self notes "see [[Example]]")
++                response (p/with-redefs [e2ee-handler/encrypted-package? (constantly true)]
++                           (request! self "PATCH" (str "/semantic/blocks/" id "?graph-e2ee=true")
++                                     {:title "ciphertext"}))]
++          (is (= 200 (:status response)) (pr-str response))
++          (is (= "ciphertext" (:block/title (entity conn id))) "the write landed")
++          (is (= #{"Example"} (ref-titles conn id))))))))
++
++;; A preview names the stale refs it would drop and writes nothing.
++(deftest refresh-refs-preview-names-the-refs-it-would-drop-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example]}]
++        (p/let [id (block! self notes "now [[Elsewhere]]")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid id)] :block/refs [:block/uuid (uuid example)]]])
++                response (ok! (request! self "POST" "/semantic/refresh-refs" {}) 200 "preview")]
++          (is (false? (:applied response)))
++          (is (= [["Example"]] (map :refs-dropped (filter #(= id (:uuid %)) (:changed response)))) (pr-str response))
++          (is (= #{"Elsewhere" "Example"} (ref-titles conn id)) "nothing written"))))))
++
++;; The app's pipeline computes no refs for a reaction; neither does a server write.
++(deftest reaction-keeps-its-refs-test
++  (async done
++    (with-graph done
++      (fn [{:keys [conn self notes example target]}]
++        (p/let [id (block! self notes "see [[Example]]")
++                _ (d/transact! conn [[:db/add [:block/uuid (uuid id)] :logseq.property.reaction/target
++                                      [:block/uuid (uuid target)]]
++                                     [:db/add [:block/uuid (uuid id)] :logseq.property.reaction/emoji-id "+1"]])
++                response (request! self "PATCH" (str "/semantic/blocks/" id) {:title "plain text"})]
++          (is (= 200 (:status response)) (pr-str response))
++          (is (contains? (ref-titles conn id) "Example")))))))
+diff --git a/deps/db-sync/test/logseq/db_sync/test_runner.cljs b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+index 322089d..bbee154 100644
+--- a/deps/db-sync/test/logseq/db_sync/test_runner.cljs
++++ b/deps/db-sync/test/logseq/db_sync/test_runner.cljs
+@@ -22,6 +22,7 @@
+             [logseq.db-sync.semantic-graph-schema-test]
+             [logseq.db-sync.semantic-block-changes-test]
+             [logseq.db-sync.semantic-block-refs-test]
++            [logseq.db-sync.semantic-update-block-refs-test]
+             [logseq.db-sync.semantic-choice-values-test]
+             [logseq.db-sync.semantic-headings-test]
+             [logseq.db-sync.semantic-node-value-read-test]
