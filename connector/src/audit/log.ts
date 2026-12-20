@@ -1,6 +1,6 @@
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { auditRetentionDays } from "../config";
-import { ToolError, lookupGraph, resolveGraph, withCallGraphs } from "../tools/common";
+import { OutOfScopeError, ToolError, lookupGraph, resolveGraph, withCallGraphs } from "../tools/common";
 import { type AffectedTarget, describeWrite, takeReason } from "../tools/readable";
 import type { TokenScope } from "../auth/service-tokens";
 import type { GraphAccess } from "../tools/semantic";
@@ -671,6 +671,16 @@ export function audited(
       }
     } catch (error) {
       refusal = error;
+      // Out of scope: the graph is the owner's, so the row is stored against it with the call's reason,
+      // and that graph's activity log lists it (LC-107). An invalid reason is not stored; the scope answers.
+      if (error instanceof OutOfScopeError) {
+        graphId = error.graphId;
+        try {
+          ({ reason } = takeReason(args));
+        } catch {
+          reason = undefined;
+        }
+      }
     }
 
     const dryRun = isDryRun(tool, args);
@@ -758,7 +768,7 @@ export async function auditRefusal(
   return withCallGraphs(async () => {
     try {
       if ((await ctx.log.ready()) === "missing") throw new ToolError(AUDIT_MIGRATION_MISSING, "audit-unavailable");
-      const graphId = (await lookupGraph(ctx.access, alias))?.graphId ?? null;
+      const graphId = await refusedGraphId(ctx.access, alias);
       const { reason } = takeReason(args);
       const pages = pagesAddressed(args);
       const id = await ctx.log.begin({
@@ -781,6 +791,19 @@ export async function auditRefusal(
       throw new ToolError(`audit log unavailable: ${messageOf(error)}; nothing was written`, "audit-unavailable");
     }
   });
+}
+
+/**
+ * The graph id a refusal row is stored with: the alias's graph, also when a service token's scope
+ * refuses it (LC-107), or null for an alias that names no graph.
+ */
+async function refusedGraphId(access: AuditContext["access"], alias: string): Promise<string | null> {
+  try {
+    return (await lookupGraph(access, alias))?.graphId ?? null;
+  } catch (error) {
+    if (error instanceof OutOfScopeError) return error.graphId;
+    throw error;
+  }
 }
 
 /** The short client family `client` stores: never the User-Agent itself (design §3.8). */

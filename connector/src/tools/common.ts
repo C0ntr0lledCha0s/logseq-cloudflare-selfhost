@@ -21,6 +21,20 @@ export class ToolError extends Error {
   }
 }
 
+/**
+ * `scopedResolve`'s refusal of a graph the owner has but a service token doesn't cover. It carries the
+ * graph's id so the audit row is stored against that graph (LC-107); the answer's text is unchanged,
+ * and an alias that names no graph never reaches it, so the id is never in what the caller reads.
+ */
+export class OutOfScopeError extends ToolError {
+  constructor(
+    message: string,
+    readonly graphId: string,
+  ) {
+    super(message, "out-of-scope");
+  }
+}
+
 /** A string that is a valid graph alias, or undefined. */
 export function aliasArg(args: unknown): string | undefined {
   const graph = (args as { graph?: unknown } | undefined)?.graph;
@@ -157,9 +171,9 @@ export async function scopedResolve(store: GraphStore, alias: string): Promise<R
   if (graph === null || scope.kind === "oauth") return graph;
   if (!scope.graphIds.has(graph.graphId)) {
     const covered = await store.aliasesFor([...scope.graphIds]);
-    throw new ToolError(
+    throw new OutOfScopeError(
       `graph '${alias}' is outside service token '${scope.name}''s scope (it covers: ${covered.length > 0 ? covered.join(", ") : "none"})`,
-      "out-of-scope",
+      graph.graphId,
     );
   }
   const mode = effectiveMode(graph, scope);

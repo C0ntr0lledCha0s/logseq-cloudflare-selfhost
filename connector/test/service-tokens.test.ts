@@ -19,6 +19,7 @@ import { createConnector } from "../src/index";
 import { type ServiceProps, isolateTools, mcpApiHandler, mcpHandler } from "../src/mcp";
 import { type RequestScope, lookupGraph, requestScope, withCallGraphs } from "../src/tools/common";
 import { ALWAYS_DELETE, DRY_RUN_TOOLS, deleteReason } from "../src/tools/deletes.mjs";
+import { REASON_MAX } from "../src/tools/readable";
 
 interface Measured {
   sql: string;
@@ -945,6 +946,79 @@ describe("scope", () => {
         error: "graph 'notes' is outside service token 'nightly''s scope (it covers: archive, work)",
       },
     ]);
+  });
+
+  // LC-107: a refusal for an alias the owner has, outside the token's scope, is stored against that
+  // graph (graph_id set, reason kept), so the graph's activity log lists it. An alias that names no
+  // graph stays graph_id NULL, and the answers read exactly as before.
+  it("out of scope: every write tool's refused row carries the targeted graph's id and its reason (LC-107)", async () => {
+    const writes = (await tools(WRITE_NIGHTLY)).filter((t) => t.annotations?.readOnlyHint !== true);
+    expect(writes.map((t) => t.name).sort()).toEqual(WRITES_IN_MANIFEST);
+    for (const tool of writes) {
+      const result = await call(tool.name, { ...argsFor(tool, "notes"), reason: "r" }, WRITE_NIGHTLY);
+      expect(result, tool.name).toEqual({ isError: true, text: "graph 'notes' is outside service token 'nightly''s scope (it covers: archive, work)" });
+    }
+    expect(syncCalls).toEqual([]);
+    const rows = (await env.DB.prepare("SELECT tool, graph_id, alias, status, reason, client FROM audit_log ORDER BY id").all<any>()).results;
+    expect(rows.map((r) => r.tool).sort()).toEqual(WRITES_IN_MANIFEST);
+    for (const row of rows) {
+      expect(row, row.tool).toEqual({ tool: row.tool, graph_id: NOTES, alias: "notes", status: "refused", reason: "r", client: "service:ci" });
+    }
+  });
+
+  it("out of scope: get_activity_log for the targeted graph lists the refusal; an unknown alias stays graph_id NULL and answers as before (LC-107)", async () => {
+    const outside = "graph 'notes' is outside service token 'ci''s scope (it covers: work)";
+    expect(await call("update_block", { graph: "notes", "block-id": B1, reason: "r", body: { title: "x" } }, READ_CI)).toEqual({ isError: true, text: outside });
+    // An alias that names no graph the owner has: no graph id to store, and the same answer as today.
+    expect(await call("update_block", { graph: "nosuch", "block-id": B1, reason: "r", body: { title: "x" } }, READ_CI)).toEqual({
+      isError: true,
+      text: "unknown graph 'nosuch' — call list_graphs for the connected aliases",
+    });
+    expect(syncCalls).toEqual([]);
+    // The owner reads the graph's activity under OAuth: the refusal is listed against it.
+    const listed = await rpc("tools/call", { name: "get_activity_log", arguments: { graph: "notes", status: "refused" } });
+    expect(listed.isError, JSON.stringify(listed.content)).toBeFalsy();
+    const json = JSON.parse(listed.content[1].text);
+    expect(json.entries.map((e: any) => [e.tool, e.status, e.reason, e.error])).toEqual([["update_block", "refused", "r", outside]]);
+    const raw = (await env.DB.prepare("SELECT graph_id, alias, kind, status, reason, error FROM audit_log WHERE kind = 'write' ORDER BY id").all<any>()).results;
+    expect(raw).toEqual([
+      { graph_id: NOTES, alias: "notes", kind: "write", status: "refused", reason: "r", error: outside },
+      {
+        graph_id: null,
+        alias: "nosuch",
+        kind: "write",
+        status: "refused",
+        reason: "r",
+        error: "unknown graph 'nosuch' — call list_graphs for the connected aliases",
+      },
+    ]);
+  });
+
+  it("out of scope with an invalid reason: the scope refusal answers as before, stored against the graph with no reason (LC-107)", async () => {
+    const outside = "graph 'notes' is outside service token 'ci''s scope (it covers: work)";
+    // The schema refuses a non-string reason before the handler; an over-long one reaches takeReason.
+    const reason = "x".repeat(REASON_MAX + 1);
+    expect(await call("update_block", { graph: "notes", "block-id": B1, reason, body: { title: "x" } }, READ_CI)).toEqual({ isError: true, text: outside });
+    expect(syncCalls).toEqual([]);
+    const raw = (await env.DB.prepare("SELECT graph_id, status, reason, error FROM audit_log ORDER BY id").all<any>()).results;
+    expect(raw).toEqual([{ graph_id: NOTES, status: "refused", reason: null, error: outside }]);
+  });
+
+  it("cost: an out-of-scope write refusal reads 3 D1 rows and writes 3, with the graph id stored (LC-107)", async () => {
+    const { db, measured } = meteredFirst();
+    const e = scopeEnv({ DB: db });
+    const args = { graph: "notes", "block-id": B1, reason: "r", body: { title: "x" } };
+    // Warm the isolate (its audit probe runs once), then count one refusal.
+    await call("update_block", args, READ_CI, e);
+    measured.length = 0;
+    await call("update_block", args, READ_CI, e);
+    expect(measured.map((m) => [m.sql.replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" "), m.rowsRead, m.rowsWritten])).toEqual([
+      [expect.stringMatching(/^SELECT graph_id, mode,/), 1, 0],
+      ["SELECT alias FROM", 1, 0],
+      [expect.stringMatching(/^INSERT INTO audit_log/), 0, 2],
+      [expect.stringMatching(/^UPDATE audit_log SET/), 1, 1],
+    ]);
+    expect((await env.DB.prepare("SELECT graph_id FROM audit_log ORDER BY id DESC LIMIT 1").first<any>())?.graph_id).toBe(NOTES);
   });
 
   it("a second lookup of an out-of-scope alias in the same call refuses too: nothing unscoped is cached (review focus 4)", async () => {

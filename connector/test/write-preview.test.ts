@@ -449,6 +449,29 @@ describe("write preview: Apply / Cancel", () => {
     expect(writes()).toEqual(["dry-run"]);
   });
 
+  // LC-107: a preview answered after the token's scope stopped covering the graph is still logged as a
+  // refused row against that graph (auditRefusal), with its reason; today lookupGraph's out-of-scope
+  // refusal is rethrown and no row is written.
+  it("a preview answered after the token's scope dropped the graph leaves a refused row with the graph's id and reason (LC-107)", async () => {
+    syncHandler = server(() => PAGE_DRY, deletePage.response);
+    scope = { kind: "service", name: "ci", graphIds: new Set([WORK_ID]), access: "write" };
+    const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+    expect(first.result.resultType).toBe("input_required");
+    const before = await lastAuditId();
+    // The owner narrows the token (same name) before Claude answers the form.
+    scope = { kind: "service", name: "ci", graphIds: new Set(["99999999-9999-4999-8999-999999999999"]), access: "write" };
+    const second = await modernCall("delete_page", PAGE_ARGS, FORM, {
+      requestState: first.result.requestState,
+      inputResponses: { confirm: { action: "cancel" } },
+    });
+    expect(second.status).toBe(200);
+    expect(writes()).toEqual(["dry-run"]);
+    const rows = (
+      await env.DB.prepare("SELECT tool, graph_id, alias, status, dry_run, reason FROM audit_log WHERE id > ? ORDER BY id").bind(before).all<any>()
+    ).results;
+    expect(rows).toEqual([{ tool: "delete_page", graph_id: WORK_ID, alias: "work", status: "refused", dry_run: 0, reason: "tidy up" }]);
+  });
+
   it("a forged or altered requestState is rejected by the SDK before the handler runs", async () => {
     syncHandler = server(() => PAGE_DRY, deletePage.response);
     const first = await modernCall("delete_page", PAGE_ARGS, FORM);
