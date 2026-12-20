@@ -60,6 +60,28 @@ afterEach(() => {
 });
 
 /** Whether a sync request is a dry run: `dry-run=true` in the query or the body. */
+/** env.DB, except that statements matching `fails` reject with `message` (a transient D1 failure). */
+function dbFailing(fails: RegExp, message: string): D1Database {
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (!fails.test(sql)) return target.prepare(sql);
+          const failing = {
+            bind: () => failing,
+            run: () => Promise.reject(new Error(message)),
+            all: () => Promise.reject(new Error(message)),
+            first: () => Promise.reject(new Error(message)),
+          };
+          return failing;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 function dryRun(r: { url: URL; body: string }): boolean {
   if (r.url.searchParams.get("dry-run") === "true") return true;
   try {
@@ -513,6 +535,45 @@ describe("write preview: Apply / Cancel", () => {
     const rows = (await env.DB.prepare("SELECT graph_id, status, reason, error FROM audit_log WHERE id > ? ORDER BY id").bind(before).all<any>()).results;
     expect(rows).toEqual([{ graph_id: WORK_ID, status: "refused", reason: null, error: "graph 'work' is outside service token 'ci''s scope" }]);
   });
+
+  // r2-correctness-1: the refused row's own D1 write failing must not hide the scope refusal behind
+  // "audit log unavailable". An UPDATE that fails leaves the row pending against the graph, and the
+  // caller reads the unfinished-entry line ahead of the scope refusal, as audited()'s fail() answers.
+  // An INSERT that fails stores nothing, and the caller reads the scope refusal as before LC-107.
+  it.each([
+    ["UPDATE", /^\s*UPDATE audit_log/, "pending"],
+    ["INSERT", /^\s*INSERT INTO audit_log/, null],
+  ] as const)(
+    "a preview answered after the token's scope dropped the graph still answers the scope refusal when the refused row's %s fails (r2-correctness-1)",
+    async (_name, failing, stored) => {
+      syncHandler = server(() => PAGE_DRY, deletePage.response);
+      scope = { kind: "service", name: "ci", graphIds: new Set([WORK_ID]), access: "write" };
+      const first = await modernCall("delete_page", PAGE_ARGS, FORM);
+      expect(first.result.resultType).toBe("input_required");
+      const before = await lastAuditId();
+      scope = { kind: "service", name: "ci", graphIds: new Set(["99999999-9999-4999-8999-999999999999"]), access: "write" };
+      const second = await modernCall(
+        "delete_page",
+        PAGE_ARGS,
+        FORM,
+        { requestState: first.result.requestState, inputResponses: { confirm: { action: "cancel" } } },
+        testEnv({ DB: dbFailing(failing, "D1_ERROR: network connection lost") }),
+      );
+      expect(writes()).toEqual(["dry-run"]);
+      const rows = (await env.DB.prepare("SELECT id, graph_id, status FROM audit_log WHERE id > ? ORDER BY id").bind(before).all<any>()).results;
+      const refusal = "graph 'work' is outside service token 'ci''s scope (it covers: none)";
+      expect(second.result.isError).toBe(true);
+      if (stored === null) {
+        expect(rows).toEqual([]);
+        expect(second.result.content).toEqual([{ type: "text", text: refusal }]);
+      } else {
+        expect(rows).toEqual([{ id: rows[0].id, graph_id: WORK_ID, status: stored }]);
+        expect(second.result.content).toEqual([
+          { type: "text", text: `Audit log entry ${rows[0].id} could not be completed: D1_ERROR: network connection lost\n${refusal}` },
+        ]);
+      }
+    },
+  );
 
   it("a forged or altered requestState is rejected by the SDK before the handler runs", async () => {
     syncHandler = server(() => PAGE_DRY, deletePage.response);

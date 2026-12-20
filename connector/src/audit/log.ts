@@ -754,7 +754,8 @@ export function audited(
  * `refused`, not a dry run, with `message` as its error; it holds no snapshot, as nothing was read for
  * it. Costs a pending row and its outcome (begin and finish) and the graph's D1 read. When the token's
  * scope no longer covers the graph, the row is stored as audited() stores an out-of-scope refusal and
- * the OutOfScopeError is thrown, so the caller reads the scope refusal, not `message`.
+ * the OutOfScopeError is thrown, so the caller reads the scope refusal, not `message`, even when the
+ * row's own D1 write fails.
  */
 export async function auditRefusal(
   ctx: AuditContext,
@@ -773,20 +774,32 @@ export async function auditRefusal(
         // The token's scope dropped the graph since its preview: the row is stored against the graph as
         // audited() stores it (LC-107), and the scope refusal answers, as it did before (r1-tests-1).
         if (!(error instanceof OutOfScopeError)) throw error;
-        const id = await ctx.log.begin({
-          at: Date.now(),
-          graphId: error.graphId,
-          alias,
-          tool,
-          dryRun: false,
-          reason: null,
-          client: ctx.client,
-          session: ctx.session,
-          addressed: [],
-          pages: [],
-          before: null,
-        });
-        await ctx.log.finish(id, { status: "refused", error: error.logged, targets: null, pages: [] });
+        // The row's own D1 failure never hides the scope refusal (r2-correctness-1): a failed INSERT
+        // stores nothing and answers it as before LC-107; a failed UPDATE leaves the row pending and
+        // leads with the unfinished-entry line, as audited()'s fail() does.
+        let id: number;
+        try {
+          id = await ctx.log.begin({
+            at: Date.now(),
+            graphId: error.graphId,
+            alias,
+            tool,
+            dryRun: false,
+            reason: null,
+            client: ctx.client,
+            session: ctx.session,
+            addressed: [],
+            pages: [],
+            before: null,
+          });
+        } catch {
+          throw error;
+        }
+        try {
+          await ctx.log.finish(id, { status: "refused", error: error.logged, targets: null, pages: [] });
+        } catch (finishError) {
+          throw new ToolError(`${unfinished(id, finishError)}\n${error.message}`, error.status);
+        }
         throw error;
       }
       const { reason } = takeReason(args);
