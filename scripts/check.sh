@@ -2,7 +2,10 @@
 # Usage: check.sh [--upstream]
 # The lanes' gate (see docs/lanes/README.md). Runs every check this checkout can run, names each
 # check it skipped and why, warns naming each scripts test that skipped itself, and exits 1 if
-# any check that ran failed.
+# any check that ran failed. Two checks only inform: the raw write inventory lists semantic.cljs
+# writes that run outside authored-write!/atomic-write! (scripts/list-raw-writes.mjs), and the
+# patch-number check warns when patches/ numbers clash with or skip numbers on origin/main and other
+# fetched branches (scripts/patch-numbers.mjs). Both print in the summary and never fail the gate.
 #   --upstream  also run upstream db-sync's own suite in .upstream (needed when patches/ changed),
 #               then query its release bundle (scripts/release-query-check.mjs) when it is built
 # CHECK_ROOT overrides the repository root (for tests).
@@ -60,12 +63,35 @@ fi
 # The scripts' tests print TAP here (stdout is a pipe), so a test that skipped itself, for
 # example because the last build removed what it needs, can be named in the summary.
 tests_log="$(mktemp)"
-trap 'rm -f "$tests_log"' EXIT
+raw_log="$(mktemp)"
+patch_log="$(mktemp)"
+trap 'rm -f "$tests_log" "$raw_log" "$patch_log"' EXIT
 run "scripts unit tests" bash -c 'npm test 2>&1 | tee "$1"; exit "${PIPESTATUS[0]}"' _ "$tests_log"
 skipped_tests=()
 while IFS= read -r line; do
   skipped_tests+=("$line")
 done < <(sed -nE 's/^[[:space:]]*ok [0-9]+ - (.*) # SKIP[[:space:]]*(.*)$/\1\t\2/p' "$tests_log")
+
+# Writes in the patched semantic handler that run outside authored-write!/atomic-write!: a guard
+# or stamp added to either wrapper doesn't reach them (LC-104: delete-node! from patch 0011 to PR
+# 39). It reads .upstream as last fetched, so re-run scripts/fetch-upstream.sh after a patch change.
+if [ -f .upstream/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs ]; then
+  run "raw write inventory" bash -c 'node scripts/list-raw-writes.mjs .upstream | tee "$1"; exit "${PIPESTATUS[0]}"' _ "$raw_log"
+else
+  skip "raw write inventory" ".upstream missing: scripts/fetch-upstream.sh .upstream"
+fi
+
+# Parallel lanes number patches independently (LC-116). Exit 3 means it could not compare (no
+# fetched origin/main, e.g. offline), with the reason on a "skip:" line.
+echo "== patch numbers"
+node scripts/patch-numbers.mjs >"$patch_log" 2>&1
+patch_status=$?
+cat "$patch_log"
+case "$patch_status" in
+  0) results+=("ok       patch numbers") ;;
+  3) skip "patch numbers" "$(sed -n 's/^skip: //p' "$patch_log" | tail -n 1)" ;;
+  *) results+=("FAILED   patch numbers"); failed=1 ;;
+esac
 
 if [ -f connector/vendor/openapi.json ] && [ -f connector/vendor/semantic_api_tools.mjs ]; then
   [ -d connector/node_modules ] || npm --prefix connector ci --silent
@@ -88,6 +114,12 @@ fi
 echo
 echo "== summary"
 printf '%s\n' "${results[@]}"
+raw_writes="$(grep -c '^  - ' "$raw_log" || true)"
+if [ "${raw_writes:-0}" -gt 0 ]; then
+  echo "NOTE     $raw_writes write(s) in semantic.cljs run outside authored-write!/atomic-write!; a guard added to either wrapper doesn't reach them:"
+  grep '^  - ' "$raw_log"
+fi
+grep '^WARNING' "$patch_log" || true
 # A skipped test proves nothing, so the gate names each one. It warns rather than fails: a
 # checkout without a build can still run the rest.
 if [ "${#skipped_tests[@]}" -gt 0 ]; then
