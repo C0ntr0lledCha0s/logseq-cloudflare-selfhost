@@ -196,3 +196,14 @@ The owner approved this spec with these answers:
 3. Keep the admin bypass as an escape hatch for when CI itself is broken.
 4. No CI ancestor check (§3.3): the strict ruleset is enough.
 5. Revisit merge queues if the repository moves to an organisation.
+
+## As built
+
+The result follows the design, with these differences and additions.
+
+- **`fetch-upstream.sh`.** The patch list is held in an array, with a guard so an empty `patches/` directory still works under `set -u`. The real apply is captured the same way as the `--check`, as §3.4 intended, so either step's reason reaches stderr. Stdout still carries only the `applied <name>` lines.
+- **`ci.yml`.** The `pull_request:` trigger is removed and the comment above `on:` now explains why (one build per push, no fork check, bump dispatch). The old comment about default-token PRs went with it. Nothing else in the file changed.
+- **README §1.8.** Besides the points in §3.5, the bump sentence now says a push made with the default token starts no workflow, which is why the bump workflow dispatches `ci`. The section also says an admin bypass merges without the up-to-date guarantee, and that the first-time POST stays while a later change uses the PUT (a second POST would create a duplicate).
+- **`scripts/ci-workflow.test.mjs`.** It reads README §1.8 from the `### 1.8` heading to the next heading and checks the strict explanation, the Update branch instructions, the PUT, the read-back that must print `true` and the `patch failed:` paragraph, as well as the `ci.yml` triggers and the ruleset JSON. Eight one-line mutations were each seen red.
+- **Not done in this stage.** The `docs/solutions` entry (§3.5) is written in the compound step. Nothing is applied to GitHub, so strict is not live until the owner runs the PUT and the read-back prints `true`.
+- **Contract.** No tool, `connector_help`, manifest or §11.8 change, as designed. Logseq skill note: none.
