@@ -27,6 +27,8 @@ Measured evidence for "noise":
 
 None to 0071 or 0072. The lane closed LC-105's bound failure as not-a-bug. The sound options, in order: (1) bound deterministic work (datoms read, blocks judged) with a counter and keep a wall-clock line only as a generous guard tied to the Durable Object CPU limit; (2) time a fixed calibration workload in the same process and bound the ratio; (3) at least take more warm runs (nine or more) and print a machine-speed covariate. Any absolute bound is justified from a recorded base distribution, never from one lane's numbers, and is not loosened without that evidence.
 
+Applied in the same PR: the release check takes the dry-run median over nine warm runs (`BLANK_WARM_RUNS`) and prints the load and core count beside the timings; `scripts/check.sh --upstream` warns in its summary when the load was at least half the cores before it started; the investigator (step 10) and lane-bug's probes check a timing report for noise first. The bound stays 500 ms. A deterministic work count or a same-process calibration ratio would need the handler to report its work, and is not done yet.
+
 ## How to catch it next time
 
 - A failure that appears only when two changes are combined, while each alone passes, is not yet an interaction. First read which code the measured path reaches (does it call the new function at all?), then measure.
