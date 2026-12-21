@@ -65,6 +65,32 @@ test("fails cleanly when a patch does not apply", { skip }, (t) => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /patch failed: 0002-bad\.patch/);
   assert.equal(existsSync(dest), false);
+
+  // The message says where the bad patch sits in the series the script saw
+  // (the shell glob's sorted order), and at which upstream ref.
+  const series = readdirSync(patches)
+    .filter((n) => n.endsWith(".patch"))
+    .sort();
+  const k = series.indexOf("0002-bad.patch") + 1;
+  const n = series.length;
+  const ref = readFileSync(join(root, "UPSTREAM_REF"), "utf8").trim();
+  assert.ok(k > 0 && n > k, `0002-bad.patch at ${k} of ${n}`);
+  assert.match(
+    r.stderr,
+    new RegExp(`patch failed: 0002-bad\\.patch \\(patch ${k} of ${n}, upstream ${ref}\\)`),
+  );
+  // git's own reason, on stderr and indented, not on stdout.
+  assert.match(r.stderr, /^ {2}\S.*patch does not apply/m);
+  assert.doesNotMatch(r.stdout, /patch does not apply|error:/);
+  // The fix: line names both remedies.
+  assert.match(r.stderr, /^fix: .*git merge origin\/main/m);
+  assert.match(r.stderr, /rebase 0002-bad\.patch onto upstream/);
+  // Patches before the bad one still report on stdout, and nothing after it.
+  const applied = r.stdout.split("\n").filter((l) => l.startsWith("applied "));
+  assert.deepEqual(
+    applied,
+    series.slice(0, k - 1).map((p) => `applied ${p}`),
+  );
 });
 
 test("removes dest when the fetch fails", { skip }, (t) => {
