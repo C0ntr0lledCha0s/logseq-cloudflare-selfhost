@@ -50,7 +50,7 @@ function setup({ vendor = false, upstream = false, releaseBundle = false, nodeMo
     } catch {}
     return { ...r, calls };
   };
-  return { run, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  return { run, root, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test("skips the connector checks and names the fix when connector/vendor is missing", () => {
@@ -215,5 +215,79 @@ test("--upstream runs upstream's suite before the scripts tests, so a fresh buil
     assert.match(r.stdout, /ok +scripts unit tests/);
   } finally {
     cleanup();
+  }
+});
+
+// node is stubbed: these cases answer per script, as list-raw-writes.mjs and patch-numbers.mjs would.
+const nodeAnswers = ({ raw = "", rawExit = 0, patches = "", patchesExit = 0 } = {}) => `case "$1" in
+  scripts/list-raw-writes.mjs) printf '%s' '${raw}'; exit ${rawExit} ;;
+  scripts/patch-numbers.mjs) printf '%s' '${patches}'; exit ${patchesExit} ;;
+esac`;
+
+function withSemantic(t) {
+  const file = join(t.root, ".upstream", "deps", "db-sync", "src", "logseq", "db_sync", "worker", "handler");
+  mkdirSync(file, { recursive: true });
+  writeFileSync(join(file, "semantic.cljs"), "");
+}
+
+test("lists handler writes outside authored-write!/atomic-write! in the summary when .upstream has the handler", () => {
+  const t = setup({ stubs: { node: nodeAnswers({ raw: "  - delete-node! (semantic.cljs:3276): outliner-page/delete! conn (reached from handle-pages)\n" }) } });
+  try {
+    withSemantic(t);
+    const r = t.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.calls, /^node scripts\/list-raw-writes\.mjs \.upstream$/m);
+    const summary = r.stdout.split("== summary")[1];
+    assert.match(summary, /ok +raw write inventory/);
+    assert.match(summary, /NOTE +1 write\(s\) in semantic\.cljs run outside authored-write!\/atomic-write!/);
+    assert.match(summary, /  - delete-node! \(semantic\.cljs:3276\)/);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("names the raw write inventory as skipped without .upstream, and prints no NOTE when nothing is listed", () => {
+  const a = setup({ stubs: { node: nodeAnswers() } });
+  try {
+    const r = a.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /skipped +raw write inventory \(\.upstream missing: scripts\/fetch-upstream\.sh \.upstream\)/);
+    assert.doesNotMatch(r.calls, /list-raw-writes/);
+    withSemantic(a);
+    const clean = a.run();
+    assert.match(clean.stdout, /ok +raw write inventory/);
+    assert.doesNotMatch(clean.stdout, /NOTE/);
+  } finally {
+    a.cleanup();
+  }
+});
+
+test("repeats patch-number warnings in the summary without failing, and names the skip when offline", () => {
+  const warn = setup({ stubs: { node: nodeAnswers({ patches: "WARNING  0067-mine.patch: number 0067 is also used on origin/fix/x by 0067-theirs.patch; one of them must renumber\npatch numbers: checked against origin/main and 1 other fetched branch (as last fetched)\n" }) } });
+  try {
+    const r = warn.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.calls, /^node scripts\/patch-numbers\.mjs$/m);
+    const summary = r.stdout.split("== summary")[1];
+    assert.match(summary, /ok +patch numbers/);
+    assert.match(summary, /WARNING +0067-mine\.patch: number 0067 is also used on origin\/fix\/x/);
+  } finally {
+    warn.cleanup();
+  }
+  const offline = setup({ stubs: { node: nodeAnswers({ patches: "skip: origin/main not fetched (offline or no origin remote): git fetch origin\n", patchesExit: 3 }) } });
+  try {
+    const r = offline.run();
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /skipped +patch numbers \(origin\/main not fetched \(offline or no origin remote\): git fetch origin\)/);
+  } finally {
+    offline.cleanup();
+  }
+  const broken = setup({ stubs: { node: nodeAnswers({ patchesExit: 1 }) } });
+  try {
+    const r = broken.run();
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stdout, /FAILED +patch numbers/);
+  } finally {
+    broken.cleanup();
   }
 });

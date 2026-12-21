@@ -22,6 +22,9 @@ Your job is to make the next bug or feature cheaper than this one. You get the l
 
 You may only edit `docs/solutions/**`, `REVIEW.md` and the *Gotchas* and *Conventions* sections of `CLAUDE.md`.
 
+8. **Commit on the lane's branch, in the lane's worktree.** The prompt names both. Just before you commit, run `git -C <worktree> rev-parse --abbrev-ref HEAD` and `git -C <worktree> rev-parse --show-toplevel`, and report them. If either differs, don't commit: say "wrong tree". LC-104's learnings commit landed on `chore/lanes-retro-private-reads` in another worktree because the compounder started there.
+9. **Don't file what is already done.** The lane gives you the items a later commit on the branch already addressed, each with its sha. Don't file them as backlog.
+
 ## Retro (you propose these)
 
 Look at how the lane ran: rounds used, findings refuted versus confirmed, re-checks that came back open, stages that blocked, checks that were skipped, and time lost on the environment. Propose changes to `.claude/workflows/*`, `.claude/agents/*`, `.claude/skills/*` or `scripts/check.sh`. Give each proposal the evidence from this run. Don't apply them: the owner decides. Also return suggestions for the owner's own Logseq skill, which lives outside this repo. Never write to Logseq.
