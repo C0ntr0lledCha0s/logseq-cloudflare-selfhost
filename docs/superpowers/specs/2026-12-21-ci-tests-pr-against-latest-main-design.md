@@ -186,3 +186,13 @@ Rollback: set strict back to `false` and re-apply, and restore the `pull_request
 3. Should an admin bypass of a behind PR be allowed at all? Removing the bypass actor would make strict absolute, but it also removes your escape hatch when CI itself is broken.
 4. Is a CI ancestor check (§3.3) wanted as belt and braces in addition to the ruleset, at the cost of a deeper fetch per run?
 5. Merge queues are not offered on user-owned repositories (from GitHub's documentation; not tested against this repository). If you ever move it to an organisation, do you want this revisited?
+
+### Owner's answers (2026-12-21)
+
+The owner approved this spec with these answers:
+
+1. Fork PRs getting no CI is fine. Drop the `pull_request` trigger.
+2. The PR body gives the exact PUT command. It is run only on the owner's say-so, after merge; the lane applies nothing to GitHub.
+3. Keep the admin bypass as an escape hatch for when CI itself is broken.
+4. No CI ancestor check (§3.3): the strict ruleset is enough.
+5. Revisit merge queues if the repository moves to an organisation.
