@@ -1,12 +1,14 @@
 name: ci
 
 on:
-  pull_request:
+  # CI runs on pushes to branches, not on pull_request: the ruleset requires a
+  # PR's head to be up to date with main, so the push run on that head already
+  # tests what lands, and the build runs once per push. A fork's PR gets no
+  # check. The bump workflow dispatches CI on its PR branch, because a push
+  # made with the default token starts no workflow.
   push:
     branches-ignore:
       - main
-  # The bump workflow dispatches CI on its PR branch: PRs opened with the
-  # default token don't trigger pull_request runs without approval.
   workflow_dispatch:
   workflow_call:
     inputs:
