@@ -985,6 +985,26 @@ describe("Private content (LC-145, patch 0067)", () => {
     }
   });
 
+  it("clearing logseq.property/hide? on a hidden page is refused for every block property write, so create_page's 409 offers none of them (LC-118)", async () => {
+    // getBlocks leaves a hide? page out (find-readable-entity drops hidden entities), so the pre-read
+    // refuses the write that would show it again: review r2-correctness-1 found the 409 offering it.
+    const unread = `entry 0: ${B1} can't be read (Private, hidden, in the Recycle bin or not found), so what the write would overwrite can't be kept; nothing was changed`;
+    const cases: [string, Record<string, unknown>][] = [
+      ["delete_block_property", { "block-id": B1, "property-id": "logseq.property/hide?" }],
+      ["set_block_property", { "block-id": B1, "property-id": "logseq.property/hide?", body: { value: false } }],
+      ["batch_delete_block_property", { body: { entries: [{ "block-id": B1, "property-id": "logseq.property/hide?" }] } }],
+      ["batch_set_block_property", { body: { entries: [{ "block-id": B1, "property-id": "logseq.property/hide?", value: false }] } }],
+    ];
+    for (const [name, args] of cases) {
+      syncCalls = [];
+      serve((path, url) => (path === "/blocks" ? Response.json({ blocks: [], missing: [B1] }) : fixtures(path, url)));
+      const { result, row } = await audited(name, args);
+      expect(result, name).toEqual({ isError: true, text: unread });
+      expect(row, name).toMatchObject({ status: "refused", error: unread, before: null });
+      expect(writes(), name).toEqual([]);
+    }
+  });
+
   it("batch_move_blocks names the refused block by its move and its place in that move's block-ids", async () => {
     // block-ids flatten across moves for the read; the refusal names moves[i].block-ids[j], not the
     // flattened position, so the entry it names is one the call has.

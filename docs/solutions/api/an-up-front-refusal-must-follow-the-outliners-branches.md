@@ -4,7 +4,8 @@ area: api
 tags: [createPage, refusal, recycle-bin, restore, title, slash, journal, outliner-create, handler-guard]
 seen:
   - 2026-11-17 – item 40, patch 0039, stage 6 (s-6-1); the journal-format and createTag/batch asymmetries were deferred as should-fix
-promoted_to: []
+  - 2026-12-20 – LC-118, patch 0071: the outliner's "existing" branch handed back a hidden page and createPage answered 201; see `create-page-hands-back-a-hidden-page-the-title-guard-skips.md`
+promoted_to: ["REVIEW.md"]
 ---
 
 ## Symptom
