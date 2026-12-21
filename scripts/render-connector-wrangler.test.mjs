@@ -136,7 +136,7 @@ test("semantic search on adds the AI and Vectorize bindings, the cron and the ca
   assert.deepEqual(out.triggers, { crons: [KB_INDEX_CRON, SEMANTIC_CRON] });
   assert.equal(SEMANTIC_CRON, "* * * * *");
   assert.equal(out.vars.SEMANTIC_MAX_VECTORS, "13000");
-  assert.equal(out.vars.SEMANTIC_DAILY_SECTION_BLOCKS, "4000");
+  assert.equal(out.vars.SEMANTIC_DAILY_SECTION_BLOCKS, String(settings.connector.semanticSearch.dailySectionBlocks));
   // The rest of the config is as with it off.
   assert.deepEqual(out.d1_databases, render().d1_databases);
   assert.deepEqual(out.services, render().services);
@@ -148,7 +148,7 @@ test("semantic search keeps template vars and refuses a template that sets the c
     OTHER: "x",
     AUDIT_RETENTION_DAYS: "90",
     SEMANTIC_MAX_VECTORS: "13000",
-    SEMANTIC_DAILY_SECTION_BLOCKS: "4000",
+    SEMANTIC_DAILY_SECTION_BLOCKS: String(settings.connector.semanticSearch.dailySectionBlocks),
   });
   assert.throws(
     () => render({ template: `{ "vars": { "SEMANTIC_MAX_VECTORS": "1" } }`, semanticSearch: true }),
