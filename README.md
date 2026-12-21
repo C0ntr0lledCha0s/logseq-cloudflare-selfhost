@@ -294,11 +294,31 @@ gh api -X POST 'repos/{owner}/{repo}/environments/production/deployment-branch-p
   -f name=main -f type=branch
 ```
 
-Because every push to `main` deploys, also protect `main` with the ruleset in [`.github/rulesets/protect-main.json`](.github/rulesets/protect-main.json). It blocks deletion and force pushes, requires a pull request, and requires the `check` CI job to pass. Repository admins can still bypass it through a pull request. The weekly bump PRs are opened with the default token, so their `pull_request` CI run waits for approval (it shows as "action required" and can be ignored). The bump workflow starts `ci` on the PR branch with `workflow_dispatch` instead, and that run supplies the required `check` status. Import it via **Settings → Rules → Rulesets → New ruleset → Import a ruleset**, or:
+Because every push to `main` deploys, also protect `main` with the ruleset in [`.github/rulesets/protect-main.json`](.github/rulesets/protect-main.json). It blocks deletion and force pushes, requires a pull request, and requires the `check` CI job to pass on a branch that is up to date with `main`. A green `check` on a branch that is behind `main` says nothing about the code that would land, because the merge combines it with commits the run never saw; a stale green once let patches 0071 and 0072 meet on `main` untested. CI runs on pushes to branches, not on `pull_request`, so each push builds once and a pull request from a fork gets no `check` and cannot merge. The weekly bump PRs are opened with the default token, which starts no push run, so the bump workflow starts `ci` on the PR branch with `workflow_dispatch`, and that run supplies the required `check` status.
+
+When a PR shows "This branch is out-of-date with the base branch", press **Update branch** on the PR, or run `git fetch origin && git merge origin/main` on the branch and push. Either way the push starts a new `ci` run, and its `check` on the updated head is the one that lets the PR merge. Repository admins can still bypass the ruleset through a pull request. Keep that for when CI itself is broken: a bypass merges without the up-to-date guarantee, so `main` can deploy a combination nothing tested.
+
+Import the ruleset via **Settings → Rules → Rulesets → New ruleset → Import a ruleset**, or the first time:
 
 ```bash
 gh api -X POST 'repos/{owner}/{repo}/rulesets' --input .github/rulesets/protect-main.json
 ```
+
+After the JSON changes, re-apply it to the existing ruleset (a second POST would create a duplicate):
+
+```bash
+id=$(gh api 'repos/{owner}/{repo}/rulesets' --jq '.[]|select(.name=="Protect main").id')
+gh api -X PUT "repos/{owner}/{repo}/rulesets/$id" --input .github/rulesets/protect-main.json
+```
+
+Then read the setting back. It must print `true`; anything else means GitHub is not enforcing up-to-date branches, so re-run the PUT:
+
+```bash
+gh api "repos/{owner}/{repo}/rulesets/$id" \
+  --jq '.rules[]|select(.type=="required_status_checks").parameters.strict_required_status_checks_policy'
+```
+
+**A patch that no longer applies.** `scripts/fetch-upstream.sh` (run locally and by CI) stops with `patch failed: <name> (patch i of n, upstream <ref>)`, git's reason indented below it, and a `fix:` line. Usually `main` has moved since the branch was cut, for example a bump changed `UPSTREAM_REF` or a newer patch landed: run `git fetch origin && git merge origin/main` and run it again. If the upstream ref or an earlier patch changed what your patch touches, rebase the patch onto the upstream ref with the patches before it applied, then regenerate it.
 
 Allow the weekly bump workflow to open its pull request: **Settings → Actions → General → Workflow permissions → tick "Allow GitHub Actions to create and approve pull requests"**. Or:
 
