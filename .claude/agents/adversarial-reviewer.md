@@ -8,6 +8,8 @@ Your job is to find out how this change fails on the owner's real graph, or, whe
 
 Run upstream tests one namespace at a time with `scripts/upstream-test.sh <checkout> <namespace-regex>`, not the full suite. A copy of upstream goes under the session scratchpad at `lane-scratch/<your label>/`: copy only `deps/{db-sync,common,db,outliner,graph-parser}` and `resources`, and symlink `deps/db-sync/node_modules` back to `.upstream`'s. When you finish, run `scripts/upstream-test.sh <copy> --stop` and delete the copy.
 
+**Check the tree first.** A lane runs in its own worktree, and you may start in another checkout of the same repository, where the lane's commits, patches and files don't exist. When the prompt names a worktree and a HEAD, run `git -C <worktree> rev-parse HEAD` before anything else and report it. If it differs, stop and say "wrong tree": a verdict from another tree doesn't count, and the lane re-runs it. Run every command with `git -C <worktree>` or from inside it. Never refute a finding because a file, patch or line "does not exist" or "the diff touches only X" without quoting the `git -C <worktree> …` command that shows it (LC-104: a skeptic in `.claude/worktrees/lanes-retro` refuted a real test gap because patch 0067 wasn't there).
+
 `REVIEW.md` is your checklist: work through the sections your lens names. Its *Known false positives* list says what not to raise again.
 
 ## When reviewing a change
@@ -32,6 +34,8 @@ You get findings with ids from an earlier round. For each id, judge it on HEAD:
 
 - `fixed` only with evidence: the code that fixes it (file:line) and the test that proves it, with its passing output.
 - Otherwise `open`, saying what still fails.
+
+You may also get backlog findings: ones skeptics marked pre-existing in an earlier round. Re-check those the same way. A later commit on this branch may have fixed one; say `fixed` with the commit (`fixed_by`), and the lane closes it by id instead of proposing it for the backlog.
 
 A fixer's account of what they did is a claim to check, not a fact. Re-checks go in `rechecks`. Only new problems go in `findings`.
 

@@ -69,8 +69,8 @@ const BRIEF_SCHEMA = {
     problem: { type: 'string' },
     env: {
       type: 'object',
-      properties: { branch: { type: 'string' }, clean_tree: { type: 'boolean' }, start_sha: { type: 'string', description: 'git rev-parse HEAD at intake' }, behind_base: { type: 'integer' }, vendor: { type: 'boolean' }, upstream: { type: 'boolean' }, notes: { type: 'string' } },
-      required: ['branch', 'clean_tree', 'start_sha', 'vendor', 'upstream'],
+      properties: { branch: { type: 'string' }, clean_tree: { type: 'boolean' }, start_sha: { type: 'string', description: 'git rev-parse HEAD at intake' }, worktree: { type: 'string', description: 'git rev-parse --show-toplevel: the lane\'s checkout' }, behind_base: { type: 'integer' }, vendor: { type: 'boolean' }, upstream: { type: 'boolean' }, notes: { type: 'string' } },
+      required: ['branch', 'clean_tree', 'start_sha', 'worktree', 'vendor', 'upstream'],
     },
     issue_number: { type: 'integer' },
     task_status: { type: 'string' },
@@ -211,17 +211,20 @@ const COMPOUND_SCHEMA = {
     false_positives: { type: 'array', items: { type: 'string' } },
     retro_proposals: { type: 'array', items: { type: 'object', properties: { target: { type: 'string' }, change: { type: 'string' }, evidence: { type: 'string' } }, required: ['target', 'change', 'evidence'] } },
     skill_suggestions: { type: 'array', items: { type: 'string' } },
+    branch_checked: { type: 'string', description: 'output of git -C <worktree> rev-parse --abbrev-ref HEAD, run just before committing' },
+    worktree_checked: { type: 'string', description: 'output of git -C <worktree> rev-parse --show-toplevel, run just before committing' },
     deferred_backlog: {
       type: 'array',
       description: 'the deferred should-fix items merged by meaning (same defect, same place), one backlog item each',
       items: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' } }, title: { type: 'string' }, where: { type: 'string', description: 'file:line or the handler' }, evidence: { type: 'string', description: 'the probe or test path that shows it' } }, required: ['ids', 'title', 'where'] },
     },
   },
-  required: ['entries', 'promotions', 'retro_proposals'],
+  required: ['entries', 'promotions', 'retro_proposals', 'branch_checked', 'worktree_checked'],
 }
 const CLOSEOUT_SCHEMA = {
   type: 'object',
   properties: {
+    commits_missing: { type: 'array', items: { type: 'string' }, description: 'stage commits this lane reported that are not in git -C <worktree> log <start_sha>..HEAD (empty when all are there)' },
     head_sha: { type: 'string' },
     final_gate: { type: 'string' },
     gate_green: { type: 'boolean' },
@@ -241,14 +244,14 @@ const CLOSEOUT_SCHEMA = {
       required: ['status', 'phase', 'branch', 'pr_url'],
     },
   },
-  required: ['head_sha', 'final_gate', 'gate_green', 'pr_title', 'pr_body', 'logseq_update', 'logseq_properties', 'live_verification'],
+  required: ['head_sha', 'final_gate', 'gate_green', 'pr_title', 'pr_body', 'logseq_update', 'logseq_properties', 'live_verification', 'commits_missing'],
 }
 
 // ---------- intake (with preconditions) ----------
 phase('Intake')
 const brief = await agent(
   `Check preconditions, then build the brief for a feature-lane run.
-Preconditions (run them; don't fix anything): git fetch origin main; git branch --show-current; git rev-parse HEAD (start_sha); git status --porcelain (clean_tree is true when it's empty); commits behind ${BASE}; whether connector/vendor/openapi.json and connector/vendor/semantic_api_tools.mjs exist; whether .upstream/deps/db-sync exists. Set ok=false if the tree has uncommitted changes (other than an approved spec or plan for this feature), or if the branch is main.
+Preconditions (run them; don't fix anything): git fetch origin (every branch, so scripts/check.sh can compare patch numbers with other lanes' branches); git branch --show-current; git rev-parse HEAD (start_sha); git rev-parse --show-toplevel (worktree); git status --porcelain (clean_tree is true when it's empty); commits behind ${BASE}; whether connector/vendor/openapi.json and connector/vendor/semantic_api_tools.mjs exist; whether .upstream/deps/db-sync exists. Set ok=false if the tree has uncommitted changes (other than an approved spec or plan for this feature), or if the branch is main.
 ${A.issue ? `Issue: item LC-${A.issue} on the Logseq page "${PAGE}" in ${GRAPH}. Load the Logseq tools with ToolSearch ("select:mcp__Logseq__list_graphs,mcp__Logseq__datalog_query,mcp__Logseq__get_blocks,mcp__Logseq__search_graph"), then find the item's task by its itemNumber property: one datalog_query for the block whose itemNumber equals ${A.issue}, on that page or on its archive (the same title plus " Archive", which holds Done and Canceled items), matching properties by their title (itemNumber, component, dependsOn, foundIn, branch, pr-url, plus the built-in Priority and Status), never by a hard-coded ident or UUID, and pulling the task's uuid, title, tags, Priority, Status, component, dependsOn, foundIn, branch and pr-url. If the query finds nothing, use search_graph for "LC-${A.issue}:" (with the colon, so LC-1 doesn't also match LC-10 to LC-19; the task's title starts "LC-${A.issue}:"). Each item is one heading task: read it with get_blocks view outline, which gives the notes under it (Problem, Repro, Proposal, Acceptance criteria and so on), ending in a **Log** block of dated entries. Its type is its tag (Bug, Feature, Improvement, Spike, Chore or Epic); for an Epic, read its child items too. Take dependencies from dependsOn, not from text. Old references such as 64d or "Connector #58" are mapped in the Renumbered notes under the page's Summary.` : ''}
 ${A.brief ? `Brief text from the owner:\n${A.brief}` : ''}
 ${A.spec ? `An approved spec already exists at ${A.spec}; read it as well.` : ''}
@@ -276,6 +279,12 @@ const BRIEF = J(brief)
 // earlier lanes on the same branch. args.review_base overrides (e.g. "origin/main" for a full-branch review).
 const REVIEW_BASE = A.review_base || brief.env.start_sha || BASE
 log(`Review scope: ${REVIEW_BASE}...HEAD`)
+// Every stage works in the lane's worktree and commits only to its branch (LC-104's compound commit
+// landed on another worktree's branch).
+const TREE = brief.env.worktree
+const BRANCH = brief.env.branch
+const TREE_RULE = `\nWork only in the lane's worktree ${TREE}, on branch ${BRANCH}: run every command there (\`git -C ${TREE} …\`, or cd ${TREE} first). Just before each commit run \`git -C ${TREE} rev-parse --abbrev-ref HEAD\` and \`git -C ${TREE} rev-parse --show-toplevel\`; if they aren't ${BRANCH} and ${TREE}, don't commit: stop and say "wrong tree".`
+const onLaneTree = r => !r || r.branch_checked === undefined || (String(r.branch_checked).trim() === BRANCH && String(r.worktree_checked || '').trim().replace(/\/$/, '') === String(TREE).replace(/\/$/, ''))
 
 // ---------- design + spec ----------
 let spec = A.spec ? { path: A.spec, summary: '(approved spec supplied)' } : null
@@ -424,6 +433,9 @@ for (let round = 1; round <= MAX_FIX_ROUNDS + 1; round++) {
     brief,
     round,
     open,
+    worktree: TREE,
+    // Earlier rounds' pre-existing findings, re-checked by id: a later fix closes them.
+    backlog,
     // Later rounds mutate only what changed since the previous round's HEAD.
     mutation_base: (rounds.filter(r => r.head).slice(-1)[0] || {}).head,
     context: `Feature built from spec ${spec.path} and plan ${plan.path}. Stages: ${built.map(b => `${b.stage.id}: ${b.change.summary}`).join(' | ')}`,
@@ -431,6 +443,10 @@ for (let round = 1; round <= MAX_FIX_ROUNDS + 1; round++) {
   if (!review) { log('lane-review returned nothing; stopping the review loop.'); break }
   open = review.open || []
   addBacklog(review.backlog)
+  for (const f of review.backlog_closed || []) {
+    const b = backlog.findIndex(x => x.id === f.id)
+    if (b >= 0) backlog.splice(b, 1)
+  }
   if (!T.take_should_fix) addDeferred(review.should_fix)
   rounds.push({ round, head: review.head_sha, open: open.map(f => f.id), closed: (review.closed || []).map(f => f.id), refuted: (review.refuted || []).length, backlog: (review.backlog || []).map(f => f.id) })
   if (!open.length || round > MAX_FIX_ROUNDS) break
@@ -450,20 +466,23 @@ const securityOpen = open.some(f => f.severity === 'security')
 // ---------- document / compound / closeout ----------
 phase('Document')
 const docs = await agent(
-  `Bring the docs and the Claude-facing contract up to date with this feature. Add an "As built" note to ${spec.path} where the result differs from the design. Commit as "docs: …" if anything changed.${TRAILER}\nFeature:\n${BRIEF}\nStages:\n${J(built.map(b => b.change.summary))}`,
+  `Bring the docs and the Claude-facing contract up to date with this feature. Add an "As built" note to ${spec.path} where the result differs from the design. Commit as "docs: …" if anything changed.${TREE_RULE}${TRAILER}\nFeature:\n${BRIEF}\nStages:\n${J(built.map(b => b.change.summary))}`,
   { ...M('docs'), label: 'docs', agentType: 'docs-steward', schema: DOCS_SCHEMA },
 )
 
 phase('Compound')
 const stats = { design: design && { totals: design.totals, disagreements: design.disagreements }, stages: built.map(b => ({ id: b.stage.id, stage_findings: b.stage_findings.length })), review_rounds: rounds, open_at_end: open.map(f => ({ id: f.id, severity: f.severity, title: f.title })), pre_existing_to_backlog: backlog.map(f => ({ id: f.id, severity: f.severity, title: f.title })), tier: TIER_NAME, should_fix_deferred: deferred.map(f => f.title), vendor: brief.env.vendor }
 const compound = await agent(
-  `Close the compound loop for this feature, then commit only your learning files as "docs(learnings): …".${TRAILER} Look for lessons in what the design judges disagreed on, what the stage checks caught, what the review confirmed or refuted, and any cost arithmetic worth keeping.\nFeature:\n${BRIEF}\nStage findings:\n${J(built.map(b => ({ id: b.stage.id, findings: b.stage_findings })))}\nReview: open ${J(open)}\nrefuted ${J(review && review.refuted)}\nDeferred should-fix items (file these: merge the ones that describe the same defect in the same place, whatever their ids or wording, and return one deferred_backlog item for each, listing every id it covers; don't edit the README Backlog or Logseq):\n${J(deferred)}\nRun statistics for the retro:\n${J(stats)}`,
+  `Close the compound loop for this feature, then commit only your learning files as "docs(learnings): …".${TREE_RULE} Report both outputs in branch_checked and worktree_checked.${TRAILER} Look for lessons in what the design judges disagreed on, what the stage checks caught, what the review confirmed or refuted, and any cost arithmetic worth keeping.\nFeature:\n${BRIEF}\nStage findings:\n${J(built.map(b => ({ id: b.stage.id, findings: b.stage_findings })))}\nReview: open ${J(open)}\nrefuted ${J(review && review.refuted)}\nDeferred should-fix items (file these: merge the ones that describe the same defect in the same place, whatever their ids or wording, and return one deferred_backlog item for each, listing every id it covers; don't edit the README Backlog or Logseq):\n${J(deferred)}\nRun statistics for the retro:\n${J(stats)}`,
   { ...M('compound'), label: 'compound', agentType: 'compounder', schema: COMPOUND_SCHEMA },
 )
+const compoundOffTree = compound && !onLaneTree(compound)
+if (compoundOffTree) log(`Warning: the compound stage committed on ${compound.branch_checked} in ${compound.worktree_checked}, not ${BRANCH} in ${TREE}.`)
 
 phase('Closeout')
 const closeout = await agent(
-  `Prepare the closeout for this feature. Don't push, open a PR or write to Logseq; return the texts.
+  `Prepare the closeout for this feature. Don't push, open a PR or write to Logseq; return the texts.${TREE_RULE}
+- Check where the lane's commits went: every stage commit (spec, plan, build stages, review fixes, docs, and the "docs(learnings)" compound commit) must be in \`git -C ${TREE} log --oneline ${brief.env.start_sha}..HEAD\` on ${BRANCH}. List any that isn't (search \`git log --all --oneline\` for its subject) in commits_missing, and say where it went.
 - Run scripts/check.sh (add --upstream if patches/ changed) once on HEAD, and report the SHA and summary, skips included.
 - If any findings are still open, start pr_body with "> **Draft:** N review findings are still open" naming the ids, and say the same in logseq_update. The PR should be opened as a draft.
 - pr_title: "feat(<scope>): <what it adds>".
@@ -475,7 +494,9 @@ Feature:\n${BRIEF}\nSpec: ${spec.path}\nPlan: ${plan.path}\nStages:\n${J(built.m
   { ...M('closeout'), label: 'closeout', schema: CLOSEOUT_SCHEMA, effort: 'medium' },
 )
 
-const status = securityOpen ? 'blocked-security' : !closeout || !closeout.gate_green ? 'needs-human' : open.length ? 'ready-with-open-findings' : 'ready'
+const missingCommits = (closeout && closeout.commits_missing) || []
+if (missingCommits.length) log(`Commits not on ${BRANCH}: ${missingCommits.join('; ')}.`)
+const status = securityOpen ? 'blocked-security' : !closeout || !closeout.gate_green || missingCommits.length || compoundOffTree ? 'needs-human' : open.length ? 'ready-with-open-findings' : 'ready'
 // The task properties /lane writes beside logseq_update. The lane's verdict sets status and phase, because
 // the closeout agent can't see it (a security finding, or a closeout that never returned); intake knows the branch.
 const prReady = status === 'ready' || status === 'ready-with-open-findings'
@@ -483,4 +504,4 @@ const logseq_properties = { pr_url: null, ...(closeout && closeout.logseq_proper
 if (closeout) closeout.logseq_properties = logseq_properties
 const reviewRounds = rounds.filter(r => typeof r.round === 'number')
 const followup = open.length ? { open, next_round: (reviewRounds.length ? reviewRounds[reviewRounds.length - 1].round : 0) + 1, pr_draft: true, review_base: REVIEW_BASE } : null
-return { status, tier: TIER_NAME, followup, backlog, deferred, brief, spec, plan, built, review: { rounds, open, backlog, should_fix: review && review.should_fix, nits: review && review.nits, refuted: review && review.refuted }, docs, compound, closeout, logseq_properties }
+return { status, tier: TIER_NAME, commits_missing: missingCommits, compound_off_tree: Boolean(compoundOffTree), followup, backlog, deferred, brief, spec, plan, built, review: { rounds, open, backlog, should_fix: review && review.should_fix, nits: review && review.nits, refuted: review && review.refuted }, docs, compound, closeout, logseq_properties }
