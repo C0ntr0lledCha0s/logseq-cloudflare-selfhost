@@ -1,0 +1,218 @@
+diff --git a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+index fb99828..0adcb8f 100644
+--- a/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
++++ b/deps/db-sync/src/logseq/db_sync/worker/handler/semantic.cljs
+@@ -2437,16 +2437,35 @@
+   (and (:block/page entity)
+        (nil? (:logseq.property/created-from-property entity))))
+ 
++(defn- value-block-holders
++  "The entities whose property `e` (a db id in `after`) holds the value of, when `e` is a property
++  value block (it has :logseq.property/created-from-property and is not a closed value), else [e].
++  Editing a value block's title changes what its holders' property reads, so the stamp goes on them
++  (LC-105). Holders are read from :avet on the property's ident, not :block/parent, which names the
++  property for number and default value blocks; a shared number value block has several. A closed
++  value (choice) maps to nothing: renaming a choice is a schema edit, not an edit of every block
++  that holds it."
++  [after e]
++  (let [property-id (:v (first (d/datoms after :eavt e :logseq.property/created-from-property)))]
++    (cond
++      (nil? property-id) [e]
++      (seq (d/datoms after :eavt e :block/closed-value-property)) []
++      :else (if-let [ident (:db/ident (d/entity after property-id))]
++              (map :e (d/datoms after :avet ident e))
++              []))))
++
+ (defn- stamp-tx
+   "The stamp datoms for a flagged write: editedBy = the claude choice and claudeEditedAt = `now` on
+   each block a datom of the write's `tx-data` qualifies (stamp-qualifying-datom?) and that is a
+-  stamp-target? in `after`, two datoms per block however many of its datoms qualify."
++  stamp-target? in `after`, two datoms per block however many of its datoms qualify. A qualifying
++  datom on a property value block stamps the value block's holders instead (value-block-holders)."
+   [after tx-data now]
+   (when-let [choice-id (:db/id (d/entity after [:block/uuid editedby-choice-uuid]))]
+     (into []
+           (comp (filter stamp-qualifying-datom?)
+                 (map :e)
+                 (distinct)
++                (mapcat #(value-block-holders after %))
+                 (filter #(stamp-target? (d/entity after %)))
+                 (mapcat (fn [e] [[:db/add e editedby-ident choice-id]
+                                  [:db/add e :user.property/claude-editedAt now]])))
+diff --git a/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs b/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
+index 595f0f6..e5f01cc 100644
+--- a/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
++++ b/deps/db-sync/test/logseq/db_sync/semantic_edit_stamps_test.cljs
+@@ -1961,3 +1961,172 @@
+              (is (= before (snapshot conn)) "nothing is transacted"))))
+        (p/catch #(is false (str % (some-> % .-stack))))
+        (p/finally done))))
++
++;; LC-105: a flagged update_block or batch_update_blocks on a property value block (the hidden block
++;; holding a text, url or number value) changes what its holder's property reads, so the holder is
++;; stamped, in the write's own transaction. The value block itself stays unstamped (patch 0034's rule):
++;; no read or Activity query shows it. Each value type that stores its value in a value block is
++;; covered; choices are closed values and node, date, datetime and checkbox values are not value
++;; blocks. A page holder and a number value shared by two holders are left to the spec.
++(def ^:private value-block-types
++  ;; [label ident schema stored-value new-title expected-read]
++  [["text" mood-ident nil "happy" "sad"]
++   ["url" :user.property/site {:logseq.property/type :url} "https://example.com/a" "https://example.com/b"]
++   ["number" :user.property/count {:logseq.property/type :number} 3 "4"]])
++
++(defn- value-block-of
++  "The db id of the value block `holder` (UUID) holds for property `ident`."
++  [db holder ident]
++  (:v (first (d/datoms db :eavt (:db/id (d/entity db [:block/uuid holder])) ident))))
++
++(defn- set-value! [self id ident value]
++  (request! self "PUT" (str "/semantic/blocks/" id "/properties/" (js/encodeURIComponent (subs (str ident) 1)))
++            {:value value} :headers signed))
++
++(defn- check-holders-stamped!
++  "That the traced write stamped exactly the holders `expected` (UUIDs) and no value block, each with
++  the claude choice and a claudeEditedAt inside the call's window, in the transaction that wrote
++  `value-ids`' titles."
++  [conn {:keys [response reports t0 t1]} expected value-ids]
++  (let [db @conn
++        choice-id (:db/id (d/entity db [:block/uuid choice-uuid]))
++        title-tx (some #(when (and (contains? (set value-ids) (:e %)) (= :block/title (:a %)) (:added %)) (:tx %))
++                       (mapcat :tx-data reports))
++        all (stamps db)]
++    (is (<= 200 (:status response) 299) (pr-str response))
++    (is (= 1 (count reports)) "the write's transactions")
++    (is (some? title-tx) "the value block's title was written")
++    (is (= (set expected) (set (keys all))) "exactly the holders are stamped")
++    (doseq [v value-ids]
++      (is (empty? (d/datoms db :eavt v at-ident)) "the value block keeps no stamp of its own")
++      (is (empty? (d/datoms db :eavt v by-ident))))
++    (doseq [id expected
++            :let [{:keys [by at by-tx at-tx]} (get all id)]]
++      (testing (str (title conn id))
++        (is (= choice-id by) "editedBy is the claude choice")
++        (is (and (number? at) (<= t0 at t1)) (str "claudeEditedAt " at " is in [" t0 ", " t1 "]"))
++        (is (= title-tx by-tx at-tx) "the stamp shares the write's tx id")))))
++
++;; Before the fix nothing was stamped, e.g. for update_block on a text value block:
++;;   expected: (= (set expected) (set (keys all)))  actual: (not (= #{#uuid "…"} #{}))
++(deftest editing-a-value-block-stamps-its-holder-test
++  (async done
++   (-> (p/doseq [[[type-label ident schema stored new-title] route]
++                 (for [t value-block-types route [:update-block :batch-update]] [t route])]
++         (p/let [{:keys [conn self a b] :as graph} (seed-stamp-graph)
++                 _ (when schema (user-property! conn ident schema (name ident)))
++                 set-a (set-value! self a ident stored)
++                 ;; B holds its own value of mood: a bystander the write must not stamp.
++                 _ (set-mood! self b "calm")
++                 v (value-block-of @conn a ident)
++                 v-uuid (:block/uuid (d/entity @conn v))
++                 _ (is (= 200 (:status set-a)) (pr-str set-a))
++                 _ (is (some? (:logseq.property/created-from-property (d/entity @conn v))) "a value block")
++                 traced (traced! conn #(case route
++                                         :update-block (update-block! self v-uuid new-title stamped)
++                                         :batch-update (request! self "POST" "/semantic/block-updates/batch"
++                                                                 {:entries [{:block-id (str v-uuid) :title new-title}]}
++                                                                 :headers stamped)))]
++           (testing (str (clojure.core/name route) ", a " type-label " value block")
++             (is (= new-title (str (:block/title (d/entity @conn v)))) "the edit was stored")
++             (check-holders-stamped! conn traced #{a} [v])
++             (is (nil? (get (stamps @conn) (:b graph))) "the bystander is not stamped"))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; One batch editing two holders' value blocks and a plain block stamps both holders and the plain
++;; block, all in the batch's one transaction.
++;; Before the fix only the plain block was stamped:
++;;   expected: (= (set expected) (set (keys all)))  actual: (not (= #{a b c} #{c}))
++(deftest a-batch-of-value-block-edits-stamps-every-holder-test
++  (async done
++   (-> (p/let [{:keys [conn self a b c]} (seed-stamp-graph)
++               _ (user-property! conn :user.property/count {:logseq.property/type :number} "count")
++               _ (set-mood! self a "happy")
++               _ (set-value! self b :user.property/count 3)
++               va (value-block-of @conn a mood-ident)
++               vb (value-block-of @conn b :user.property/count)
++               traced (traced! conn #(request! self "POST" "/semantic/block-updates/batch"
++                                               {:entries [{:block-id (str (:block/uuid (d/entity @conn va))) :title "sad"}
++                                                          {:block-id (str (:block/uuid (d/entity @conn vb))) :title "9"}
++                                                          {:block-id (str c) :title "C edited"}]}
++                                               :headers stamped))]
++         (check-holders-stamped! conn traced #{a b c} [va vb]))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; Guard (passes before the fix): the patch 0068 conflict check still refuses a flagged value-block
++;; edit with nothing written, whichever entity the stamp would land on.
++(deftest a-value-block-edit-refuses-on-a-stamp-conflict-test
++  (async done
++   (-> (p/doseq [route [:update-block :batch-update]]
++         (p/let [{:keys [conn self a]} (seed-stamp-graph)
++                 _ (set-mood! self a "happy")
++                 v (value-block-of @conn a mood-ident)
++                 v-uuid (:block/uuid (d/entity @conn v))
++                 _ (user-property! conn nil {} "editedBy")
++                 before (snapshot conn)
++                 response (case route
++                            :update-block (update-block! self v-uuid "sad" stamped)
++                            :batch-update (request! self "POST" "/semantic/block-updates/batch"
++                                                    {:entries [{:block-id (str v-uuid) :title "sad"}]}
++                                                    :headers stamped))]
++           (testing (clojure.core/name route)
++             (is (= 409 (:status response)) (pr-str response))
++             (is (= before (snapshot conn)) "nothing is transacted")
++             (is (= "happy" (:block/title (d/entity @conn v))))
++             (is (empty? (stamps @conn))))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++;; The other value blocks the same mapping meets. A page holder stays unstamped (pages are never
++;; stamp targets); a property's default-value block maps to the property, which is not a block, so
++;; nothing is stamped; a choice (closed value) maps to no holder, so renaming it stamps none of the
++;; blocks that hold it; a number value block two holders share stamps both.
++(deftest value-blocks-whose-holder-is-not-a-block-stamp-nothing-test
++  (async done
++   (-> (p/doseq [kind [:page-holder :default-value :choice]]
++         (p/let [{:keys [conn self a notes]} (seed-stamp-graph)
++                 v (case kind
++                     :page-holder (p/let [r (set-mood! self notes "happy")]
++                                    (is (= 200 (:status r)) (pr-str r))
++                                    (value-block-of @conn notes mood-ident))
++                     :default-value (p/let [_ (outliner-property/create-property-text-block!
++                                               conn (:db/id (d/entity @conn mood-ident))
++                                               :logseq.property/default-value "happy" {})]
++                                      (:db/id (:logseq.property/default-value (d/entity @conn mood-ident))))
++                     :choice (p/let [_ (user-property! conn :user.property/feeling {} "feeling")
++                                     _ (outliner-property/upsert-closed-value! conn :user.property/feeling {:value "happy"})
++                                     choice (first (closed-values @conn (d/entity @conn :user.property/feeling)))
++                                     r (request! self "PUT" (str "/semantic/blocks/" a "/properties/"
++                                                                 (js/encodeURIComponent "user.property/feeling"))
++                                                 {:value "happy"} :headers signed)]
++                                     (is (= 200 (:status r)) (pr-str r))
++                                     (is (= [(:db/id choice)]
++                                            (map :v (d/datoms @conn :eavt (:db/id (d/entity @conn [:block/uuid a]))
++                                                              :user.property/feeling)))
++                                         "A holds the choice")
++                                     (:db/id choice)))
++                 _ (is (some? (:logseq.property/created-from-property (d/entity @conn v))) "a value block")
++                 v-uuid (:block/uuid (d/entity @conn v))
++                 response (update-block! self v-uuid "sad" stamped)]
++           (testing (clojure.core/name kind)
++             (is (= 200 (:status response)) (pr-str response))
++             (is (= "sad" (db-property/property-value-content (d/entity @conn v))) "the edit was stored")
++             (is (empty? (stamps @conn)) "nothing is stamped"))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))
++
++(deftest a-shared-number-value-block-stamps-each-holder-test
++  (async done
++   (-> (p/let [{:keys [conn self a b c]} (seed-stamp-graph)
++               _ (user-property! conn :user.property/count {:logseq.property/type :number} "count")
++               _ (set-value! self a :user.property/count 3)
++               _ (set-value! self b :user.property/count 3)
++               va (value-block-of @conn a :user.property/count)
++               _ (is (= va (value-block-of @conn b :user.property/count)) "A and B share one value block")
++               traced (traced! conn #(update-block! self (:block/uuid (d/entity @conn va)) "4" stamped))]
++         (check-holders-stamped! conn traced #{a b} [va])
++         (is (nil? (get (stamps @conn) c))))
++       (p/catch #(is false (str % (some-> % .-stack))))
++       (p/finally done))))

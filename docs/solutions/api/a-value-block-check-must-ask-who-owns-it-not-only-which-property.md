@@ -4,6 +4,7 @@ area: api
 tags: [value-block, ownership, shared-ref, uuid, text-property, url-property, delete-blocks, silent-loss, refused-by-type, own-values-only]
 seen:
   - 2026-11-19 – item 34 (connector #34), patch 0047; one skeptic first refuted it because the app's picker shares values, the second confirmed
+  - 2026-12-20 – LC-105, patch 0072: holder lookup for stamps uses :avet on the property ident because :block/parent names the property for number and default value blocks
 promoted_to: []
 ---
 
