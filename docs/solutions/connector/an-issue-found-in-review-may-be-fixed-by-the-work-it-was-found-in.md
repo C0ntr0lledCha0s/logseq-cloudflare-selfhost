@@ -6,6 +6,7 @@ seen:
   - 2026-11-19 – item 46 (batch_insert_block_trees annotated additive; already DESTRUCTIVE at HEAD, lane found no bug)
   - 2026-11-20 – item 47 (set_block_property on a property's hidden classes stored Root; patch 0045 already refused it on every write path, lane found no bug)
   - 2026-11-20 – item 56 (F1 includes? timing check failed once at 103 ms at the PR 52 stage 6 gate; review round 1 of the same PR added max-fn-bindings, so the 422 now answers in 1 to 2 ms, lane found no bug)
+  - 2026-12-21 – LC-105 (dry-run bound 527 and 543 ms was machine noise, not 0071+0072; see cost/a-wall-clock-bound-with-ten-percent-headroom-fails-on-noise-not-on-code.md)
 promoted_to: ["CLAUDE.md Gotchas"]
 ---
 
