@@ -5,7 +5,8 @@
 # any check that ran failed. Two checks only inform: the raw write inventory lists semantic.cljs
 # writes that run outside authored-write!/atomic-write! (scripts/list-raw-writes.mjs), and the
 # patch-number check warns when patches/ numbers clash with or skip numbers on origin/main and other
-# fetched branches (scripts/patch-numbers.mjs). Both print in the summary and never fail the gate.
+# fetched branches (scripts/patch-numbers.mjs). Both print in the summary and never fail the gate,
+# as does a warning that the release bundle's timings ran on a busy machine (load of half the cores).
 #   --upstream  also run upstream db-sync's own suite in .upstream (needed when patches/ changed),
 #               then query its release bundle (scripts/release-query-check.mjs) when it is built
 # CHECK_ROOT overrides the repository root (for tests).
@@ -42,6 +43,13 @@ skip() {
 }
 
 [ -d node_modules ] || npm ci --silent
+# The release check's timing bounds are wall-clock: another lane's bench on the same machine slows
+# them without any code change. The load is read before this gate's own suites add to it, and the
+# summary warns when it is at least half the cores.
+busy=""
+load="${CHECK_LOADAVG:-$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)}"
+cores="${CHECK_NPROC:-$(nproc 2>/dev/null || echo 1)}"
+if awk -v l="$load" -v c="$cores" 'BEGIN { exit !(l >= c / 2) }'; then busy="$load on $cores cores"; fi
 # With --upstream, upstream's suite runs first: scripts/build.sh deletes worker/dist/worker-test.js
 # and this suite rebuilds it, so the scripts tests that need it (bench, release bundle) run
 # rather than skip themselves.
@@ -51,6 +59,9 @@ if [ "$upstream" = 1 ]; then
     # Queries the release bundle deploy ships (its Datascript seeds from the test build just
     # compiled). It tests the bundle as last built: rebuild with scripts/build.sh after a patch change.
     if [ -f .upstream/deps/db-sync/worker/dist/worker/main.js ]; then
+      if [ -n "$busy" ]; then
+        load_warning="WARNING  the release bundle's timings ran at load $busy (other work shared the machine when the gate started); re-run them on an idle machine before you read a timing failure as a regression"
+      fi
       run "release bundle query check" node scripts/release-query-check.mjs .upstream
     else
       skip "release bundle query check" "release bundle missing: scripts/build.sh .upstream"
@@ -120,6 +131,7 @@ if [ "${raw_writes:-0}" -gt 0 ]; then
   grep '^  - ' "$raw_log"
 fi
 grep '^WARNING' "$patch_log" || true
+[ -n "${load_warning:-}" ] && echo "$load_warning"
 # A skipped test proves nothing, so the gate names each one. It warns rather than fails: a
 # checkout without a build can still run the rest.
 if [ "${#skipped_tests[@]}" -gt 0 ]; then

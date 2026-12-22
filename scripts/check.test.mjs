@@ -41,7 +41,8 @@ function setup({ vendor = false, upstream = false, releaseBundle = false, nodeMo
   }
   const run = (args = [], env = {}) => {
     const r = spawnSync("bash", [script, ...args], {
-      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, CHECK_ROOT: root, ...env },
+      // An idle load unless a test sets one, so the busy-machine warning never depends on this machine.
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, CHECK_ROOT: root, CHECK_LOADAVG: "0.00", CHECK_NPROC: "4", ...env },
       encoding: "utf8",
     });
     let calls = "";
@@ -131,6 +132,28 @@ test("--upstream queries the release bundle when it is built, or names the skip 
   } finally {
     built.cleanup();
     unbuilt.cleanup();
+  }
+});
+
+test("--upstream warns in the summary when the machine is busy before the release timings, without failing", () => {
+  const { run, cleanup } = setup({ upstream: true, releaseBundle: true });
+  try {
+    const busy = run(["--upstream"], { CHECK_LOADAVG: "2.70", CHECK_NPROC: "4" });
+    assert.equal(busy.status, 0, busy.stdout + busy.stderr);
+    const summary = busy.stdout.slice(busy.stdout.indexOf("== summary"));
+    assert.match(summary, /WARNING +the release bundle's timings ran at load 2\.70 on 4 cores/);
+    assert.match(summary, /re-run them on an idle machine before you read a timing failure as a regression/);
+    const idle = run(["--upstream"], { CHECK_LOADAVG: "1.90", CHECK_NPROC: "4" });
+    assert.doesNotMatch(idle.stdout, /timings ran at load/, "under half the cores is idle enough");
+    const noBundle = setup({ upstream: true });
+    try {
+      const r = noBundle.run(["--upstream"], { CHECK_LOADAVG: "9.00", CHECK_NPROC: "4" });
+      assert.doesNotMatch(r.stdout, /timings ran at load/, "no warning when the release check is skipped");
+    } finally {
+      noBundle.cleanup();
+    }
+  } finally {
+    cleanup();
   }
 });
 
