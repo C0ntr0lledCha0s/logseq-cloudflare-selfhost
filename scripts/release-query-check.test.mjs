@@ -107,17 +107,27 @@ test("the dry-run bound at the caps is 500 ms", async () => {
 });
 
 test("checkBlankDryRun passes a quick answer listing 100 of 5,000 across 5 pages, and fails a refusal, a wrong count or a slow answer", async () => {
-  const { checkBlankDryRun, BLANK_MS } = await import(script);
+  const { checkBlankDryRun, BLANK_MS, BLANK_WARM_RUNS } = await import(script);
   const ids = ["p1", "p2", "p3", "p4", "p5"];
   const entry = (uuid, n) => ({ page: uuid, uuid, "would-delete": Array.from({ length: n }, (_, i) => ({ uuid: `${uuid}-${i}`, parent: uuid })), kept: { "has-children": 0, referenced: 0, "being-edited": 0, examples: [] }, "skipped-private": 0 });
   const good = { "dry-run": true, t: 9, total: 5000, listed: 100, pages: [entry("p1", 100), ...ids.slice(1).map((u) => entry(u, 0))], note: "…" };
-  assert.match(await checkBlankDryRun(fakeStub({ status: 200, body: good }), ids), /median \d+ ms/);
+  const stub = fakeStub({ status: 200, body: good });
+  let sent = 0;
+  const counted = { fetch: (...a) => { sent++; return stub.fetch(...a); } };
+  const note = await checkBlankDryRun(counted, ids);
+  assert.equal(sent, 1 + BLANK_WARM_RUNS, "one cold run, then the warm runs");
+  assert.match(note, new RegExp(`median \\d+ ms of ${BLANK_WARM_RUNS} warm runs; load \\d+\\.\\d\\d on \\d+ cores`));
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 422, body: { error: "page-ids[4]: the call is over 10000 blocks" } }), ids), /HTTP 422/);
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 200, body: { ...good, total: 4999 } }), ids), /total 4999, expected 5000/);
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 200, body: { ...good, listed: 99 } }), ids), /listed 99, expected 100/);
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 200, body: { ...good, pages: [entry("p1", 101), ...good.pages.slice(1)] } }), ids), /would-delete holds 101/);
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 200, body: { ...good, pages: [...good.pages].reverse() } }), ids), /pages in the order/);
   await assert.rejects(checkBlankDryRun(fakeStub({ status: 200, body: good, delay: BLANK_MS + 20 }), ids), /expected under 500 ms/);
+});
+
+test("the dry-run bound takes the median of nine warm runs, so one slow run on a busy machine can't fail it", async () => {
+  const { BLANK_WARM_RUNS } = await import(script);
+  assert.equal(BLANK_WARM_RUNS, 9);
 });
 
 test("the apply bound at the caps is 15 s, half the Durable Object's 30 s CPU limit", async () => {

@@ -50,7 +50,7 @@
 // do if the bundle kept the :client ex-data key.
 // Then it seeds deleteBlankBlocks' caps (blankFixture: 5 pages of 2,000
 // blocks, 10,000 in all, half of them blank leaves) and checks that a dry run over all five lists
-// 100 of the 5,000 blank leaves, in request order, within BLANK_MS (500 ms, the median of three
+// 100 of the 5,000 blank leaves, in request order, within BLANK_MS (500 ms, the median of nine
 // warm runs), then that three applies, each of the 100 ids a fresh dry run listed (in reverse order,
 // none adjacent), delete exactly those from the first page within BLANK_APPLY_MS (15,000 ms, half
 // the Durable Object's CPU limit, the median). Last, on two graphs of its own, it checks getSyncStatus
@@ -72,7 +72,7 @@
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { cpus, loadavg, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WIDTH_SHAPES, findBuild, loadBuild, widthQuery } from "./bench-datalog-query.mjs";
@@ -84,6 +84,12 @@ export const NAMED_MS = 300;
 export const F1_MS = 100;
 /** A deleteBlankBlocks dry run at its caps (10,000 blocks scanned) must answer within this many ms. */
 export const BLANK_MS = 500;
+/**
+ * Warm runs behind BLANK_MS's median. On a shared 4-core machine one dry run varied by about 90 ms
+ * between the 10th and 90th percentile, so a median of three failed 500 ms on unchanged code
+ * (docs/solutions/cost/a-wall-clock-bound-with-ten-percent-headroom-fails-on-noise-not-on-code.md).
+ */
+export const BLANK_WARM_RUNS = 9;
 /**
  * A deleteBlankBlocks apply of 100 ids on the same pages within this many ms: half the Durable
  * Object's 30 s CPU limit. Nearly all of it is the outliner's delete-blocks! of 100 non-adjacent
@@ -888,13 +894,14 @@ async function seedBlank(stub) {
 }
 
 /**
- * Sends a deleteBlankBlocks dry run over `pageIds` four times: each must answer 200 with the
- * fixture's counts (5,000 blank leaves, 100 listed, all on the first page, the pages in request
- * order), and the median of the last three within BLANK_MS. Returns the timings as a note.
+ * Sends a deleteBlankBlocks dry run over `pageIds` once cold and BLANK_WARM_RUNS times warm: each
+ * must answer 200 with the fixture's counts (5,000 blank leaves, 100 listed, all on the first page,
+ * the pages in request order), and the median of the warm runs within BLANK_MS. Returns the
+ * timings and the machine's load as a note.
  */
 export async function checkBlankDryRun(stub, pageIds) {
   const expected = (BLANK.pages * BLANK.blocksPerPage) / 2;
-  const runs = await timed(() => call(stub, "POST", "/semantic/blank-blocks/delete", { "page-ids": pageIds, "dry-run": true }), 4);
+  const runs = await timed(() => call(stub, "POST", "/semantic/blank-blocks/delete", { "page-ids": pageIds, "dry-run": true }), 1 + BLANK_WARM_RUNS);
   for (const { res } of runs) {
     if (res.status !== 200) throw new Error(`HTTP ${res.status}: ${res.text.slice(0, 300)}`);
     const body = res.json;
@@ -905,8 +912,10 @@ export async function checkBlankDryRun(stub, pageIds) {
     const listed = body.pages.map((p) => p["would-delete"].length);
     if (listed[0] !== 100 || listed.slice(1).some((n) => n !== 0)) throw new Error(`would-delete holds ${listed.join(", ")} per page, expected 100 on the first`);
   }
-  const warm = runs.slice(1).map((r) => r.ms).sort((a, b) => a - b)[1];
-  const note = `${runs[0].ms} ms, then ${runs.slice(1).map((r) => r.ms).join(", ")} ms (median ${warm} ms)`;
+  const warm = runs.slice(1).map((r) => r.ms).sort((a, b) => a - b)[Math.floor(BLANK_WARM_RUNS / 2)];
+  // The load says whether other work (another lane's bench) shared the machine during the timing.
+  const load = `load ${loadavg()[0].toFixed(2)} on ${cpus().length} cores`;
+  const note = `${runs[0].ms} ms, then ${runs.slice(1).map((r) => r.ms).join(", ")} ms (median ${warm} ms of ${BLANK_WARM_RUNS} warm runs; ${load})`;
   if (warm > BLANK_MS) throw new Error(`answered after ${note}, expected under ${BLANK_MS} ms`);
   return note;
 }

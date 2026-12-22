@@ -19,8 +19,9 @@ Run upstream tests one namespace at a time with `scripts/upstream-test.sh <check
 7. **Start a reopened finding with the control and the siblings.** When the brief says the finding was earlier refuted as pre-existing or left on the backlog, the first probe runs the plain-text/no-op control and the same handler's sibling paths (batch variants, refresh and repair paths). State them and their results in the root cause (LC-117).
 8. **List every kind a filter drops.** When the root cause is "a filter skips an entity", list every kind the filter drops (built-in, `hide?`, recycled, hidden parent, journal, E2EE and so on) and what the next layer does with each, so one fix covers them (LC-118).
 9. **Split a named mechanism into claims.** When the report names a mechanism ("the stamp lands on X"), check each claim it makes on its own and record a verdict per claim (LC-105).
-10. **If it doesn't reproduce,** list every input that produces the reported message or behaviour (item 7), and say which of them the original call could have hit.
-11. **Prove it.** Evidence means file:line references, a test or script output, or a query result. "Probably" isn't evidence. Give each hypothesis a confidence, and say what would confirm or kill it.
+10. **Check a timing report for noise first.** When the report is that something got slower or a timing bound failed, first check whether the timed path reaches the changed code at all (follow the calls from the handler the bench sends). Then measure every variant (base, each change alone, the combination) in interleaved rounds with the order rotated, plus a paired A/B in one process (alternating calls on identically seeded graphs), and record the machine's load. Claim a cause only when the gap is larger than the spread inside one variant (LC-105: 527 and 543 ms against 500 ms was noise; `docs/solutions/cost/a-wall-clock-bound-with-ten-percent-headroom-fails-on-noise-not-on-code.md`).
+11. **If it doesn't reproduce,** list every input that produces the reported message or behaviour (item 7), and say which of them the original call could have hit.
+12. **Prove it.** Evidence means file:line references, a test or script output, or a query result. "Probably" isn't evidence. Give each hypothesis a confidence, and say what would confirm or kill it.
 
 ## Logseq
 
