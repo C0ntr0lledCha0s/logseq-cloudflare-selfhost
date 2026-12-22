@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -65,6 +67,108 @@ test("fails cleanly when a patch does not apply", { skip }, (t) => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /patch failed: 0002-bad\.patch/);
   assert.equal(existsSync(dest), false);
+
+  // The message says where the bad patch sits in the series the script saw
+  // (the shell glob's sorted order), and at which upstream ref.
+  const series = readdirSync(patches)
+    .filter((n) => n.endsWith(".patch"))
+    .sort();
+  const k = series.indexOf("0002-bad.patch") + 1;
+  const n = series.length;
+  const ref = readFileSync(join(root, "UPSTREAM_REF"), "utf8").trim();
+  assert.ok(k > 0 && n > k, `0002-bad.patch at ${k} of ${n}`);
+  assert.match(
+    r.stderr,
+    new RegExp(`patch failed: 0002-bad\\.patch \\(patch ${k} of ${n}, upstream ${ref}\\)`),
+  );
+  // git's own reason, on stderr and indented, not on stdout.
+  assert.match(r.stderr, /^ {2}\S.*patch does not apply/m);
+  assert.doesNotMatch(r.stdout, /patch does not apply|error:/);
+  // The fix: line names both remedies.
+  assert.match(r.stderr, /^fix: .*git merge origin\/main/m);
+  assert.match(r.stderr, /rebase 0002-bad\.patch onto upstream/);
+  // Patches before the bad one still report on stdout, and nothing after it.
+  const applied = r.stdout.split("\n").filter((l) => l.startsWith("applied "));
+  assert.deepEqual(
+    applied,
+    series.slice(0, k - 1).map((p) => `applied ${p}`),
+  );
+});
+
+// A patch can pass `git apply --check` and still fail in the real apply (a
+// write error in dest, say). A git shim first on PATH passes every call through
+// to the real git, except the real apply of the first patch, which it fails
+// with a known message. That reason must reach stderr, indented under the
+// `patch failed:` line, and not stdout.
+test("reports the reason when the real apply fails after the check passed", { skip }, (t) => {
+  const tmp = tempDir(t);
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  assert.ok(realGit, "no git on PATH");
+  const bin = join(tmp, "bin");
+  mkdirSync(bin);
+  const shim = join(bin, "git");
+  writeFileSync(
+    shim,
+    `#!/usr/bin/env bash
+apply=0; check=0
+for a in "$@"; do
+  [ "$a" = apply ] && apply=1
+  [ "$a" = --check ] && check=1
+done
+last="\${*: -1}"
+if [ "$apply" = 1 ] && [ "$check" = 0 ] && [ "$(basename "$last")" = "$SHIM_FAIL_PATCH" ]; then
+  echo "error: simulated write failure" >&2
+  exit 1
+fi
+exec "${realGit}" "$@"
+`,
+  );
+  chmodSync(shim, 0o755);
+  const series = readdirSync(join(root, "patches"))
+    .filter((n) => n.endsWith(".patch"))
+    .sort();
+  const dest = join(tmp, "up");
+  const r = run(dest, {
+    PATH: `${bin}:${process.env.PATH}`,
+    SHIM_FAIL_PATCH: series[0],
+  });
+  assert.equal(r.status, 1, r.stderr);
+  const name = series[0].replace(/\./g, "\\.");
+  assert.match(
+    r.stderr,
+    new RegExp(`^patch failed: ${name} \\(patch 1 of ${series.length}, upstream \\S+\\)\\n  error: simulated write failure$`, "m"),
+  );
+  assert.doesNotMatch(r.stderr, /^error: simulated write failure/m, "reason went out uncaptured");
+  assert.doesNotMatch(r.stdout, /simulated write failure/);
+  assert.equal(existsSync(dest), false);
+});
+
+// CI passes the ref as an argument (a bump run passes the new upstream ref),
+// and that is where patches stop applying. The message must name the ref the
+// script fetched, not the pinned UPSTREAM_REF.
+test("names a ref passed as an argument in the failure", { skip }, (t) => {
+  const tmp = tempDir(t);
+  const patches = join(tmp, "patches");
+  mkdirSync(patches);
+  writeFileSync(
+    join(patches, "0000-bad.patch"),
+    `--- a/${patchedFile}
++++ b/${patchedFile}
+@@ -1,3 +1,3 @@
+-this context can never match
++nor this
+ neither this
+ nor this one
+`,
+  );
+  const pinned = readFileSync(join(root, "UPSTREAM_REF"), "utf8").trim();
+  const ref = "refs/heads/master";
+  assert.notEqual(ref, pinned);
+  const r = run(join(tmp, "up"), { PATCHES_DIR: patches }, [ref]);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /^patch failed: 0000-bad\.patch \(patch 1 of 1, upstream refs\/heads\/master\)$/m);
+  assert.match(r.stderr, /^fix: .*rebase 0000-bad\.patch onto upstream refs\/heads\/master /m);
+  assert.ok(!r.stderr.includes(pinned), "the message names the pinned UPSTREAM_REF");
 });
 
 test("removes dest when the fetch fails", { skip }, (t) => {

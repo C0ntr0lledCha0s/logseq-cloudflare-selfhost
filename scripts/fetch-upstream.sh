@@ -43,10 +43,21 @@ git -C "$dest" fetch -q --depth 1 origin "$ref"
 git -C "$dest" checkout -q FETCH_HEAD
 
 shopt -s nullglob
-for patch in "$patches_dir"/*.patch; do
+patches=("$patches_dir"/*.patch)
+n=${#patches[@]}
+i=0
+for patch in ${patches[@]+"${patches[@]}"}; do
+  i=$((i + 1))
   name="$(basename "$patch")"
-  if ! git -C "$dest" apply --check "$patch" 2>&1 || ! git -C "$dest" apply "$patch"; then
-    echo "patch failed: $name" >&2
+  # Capture git's reason (from the check, or from the real apply, which can
+  # fail too) so it goes to stderr with the failure, not to stdout.
+  if ! reason="$(git -C "$dest" apply --check "$patch" 2>&1)" ||
+    ! reason="$(git -C "$dest" apply "$patch" 2>&1)"; then
+    {
+      echo "patch failed: $name (patch $i of $n, upstream $ref)"
+      printf '%s\n' "$reason" | sed 's/^/  /'
+      echo "fix: if main has moved since this branch was cut, merge it (git fetch origin && git merge origin/main) and run again; if the upstream ref or an earlier patch changed, rebase $name onto upstream $ref with the patches before it applied, then regenerate it."
+    } >&2
     exit 1
   fi
   echo "applied $name"
