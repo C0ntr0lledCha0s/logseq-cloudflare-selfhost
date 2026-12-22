@@ -466,7 +466,7 @@ const securityOpen = open.some(f => f.severity === 'security')
 // ---------- document / compound / closeout ----------
 phase('Document')
 const docs = await agent(
-  `Bring the docs and the Claude-facing contract up to date with this feature. Add an "As built" note to ${spec.path} where the result differs from the design. Commit as "docs: …" if anything changed.${TREE_RULE}${TRAILER}\nFeature:\n${BRIEF}\nStages:\n${J(built.map(b => b.change.summary))}`,
+  `Bring the docs and the Claude-facing contract up to date with this feature. Add an "As built" note to ${spec.path} where the result differs from the design. If the feature changed a workflow trigger or a mechanism other files rely on, grep the other workflows, scripts and docs for comments that explain the old mechanism and fix them (LC-169). Commit as "docs: …" if anything changed.${TREE_RULE}${TRAILER}\nFeature:\n${BRIEF}\nStages:\n${J(built.map(b => b.change.summary))}`,
   { ...M('docs'), label: 'docs', agentType: 'docs-steward', schema: DOCS_SCHEMA },
 )
 
