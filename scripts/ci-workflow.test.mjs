@@ -124,7 +124,7 @@ test("README 1.8 requires PRs up to date with main, explains CI on pushes, and d
   assert.ok(!/action required/i.test(s), "1.8 still mentions 'action required'");
   assert.match(s, /up to date with `main`/, "1.8 does not say the branch must be up to date with main");
   assert.match(s, /every push to `main` deploys/i, "1.8 does not say why (every push to main deploys)");
-  assert.match(s, /fork/i, "1.8 does not say a fork's PR gets no check");
+  assert.match(s, /pull request from a fork gets no `check` and cannot merge/, "1.8 does not say a fork's PR gets no check and cannot merge");
   assert.match(s, /\*\*Update branch\*\*/, "1.8 does not name the Update branch button");
   assert.ok(s.includes("git fetch origin && git merge origin/main"), "1.8 does not give the merge to update a PR");
   assert.match(s, /bypass/i, "1.8 does not name the admin bypass");

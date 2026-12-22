@@ -125,9 +125,10 @@ jobs:
             cat "$note" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Runs started by the default token don't trigger pull_request CI
-      # (it waits for approval), but workflow_dispatch is allowed. This puts
-      # the required `check` status on the PR's head commit.
+      # ci runs on branch pushes, but a push made with the default token
+      # starts no workflow, so the bump branch gets no push run. A
+      # workflow_dispatch is allowed: it puts the required `check` status on
+      # the PR's head commit. Removing this step leaves bump PRs unmergeable.
       - name: Run CI on the bump branch
         if: steps.bump.outputs.mode != 'skip'
         env:
