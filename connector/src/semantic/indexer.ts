@@ -35,7 +35,38 @@ export const DAILY_BLOCKS_ERROR = "daily section write budget reached; continues
 export const SECTIONS_PAUSED_ERROR =
   "section writes are paused: connector.semanticSearch.dailySectionBlocks is 0; set it above 0 and deploy to carry on (README 11.11)";
 
-/** A failed Workers AI or Vectorize call: recorded on the graph and retried by the next run. */
+/** How long a graph's section step waits after it failed with its sections already embedded. */
+export const SECTION_RETRY_MS = 60 * 60 * 1000;
+const SECTION_FAILED = /^section step failed after embedding \d+ sections; retries after (\S+): /;
+
+/**
+ * The section step's error when a write failed after Workers AI had embedded its chunks (the Vectorize
+ * upsert or delete, or the D1 commit). The embeds are paid for and nothing is stored, so a retry every
+ * minute spent the whole day's neurons on the same pages (LC-146, 2026-12-19 to 21). The error carries
+ * its own retry time, and the step does nothing for the graph until then.
+ */
+export function sectionFailedError(embedded: number, retryAt: number, cause: string): string {
+  return `section step failed after embedding ${embedded} sections; retries after ${new Date(retryAt).toISOString()}: ${cause}`;
+}
+
+/** When a state held by `sectionFailedError` may run its section step again, or null for any other state. */
+export function sectionRetryAt(state: Pick<IndexState, "status" | "error">): number | null {
+  const at = state.status === "error" && state.error !== null ? SECTION_FAILED.exec(state.error)?.[1] : undefined;
+  return at === undefined ? null : Date.parse(at);
+}
+
+/** A write that failed after the step's chunks were embedded. */
+export class AfterEmbedError extends Error {
+  constructor(
+    readonly embedded: number,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "AfterEmbedError";
+  }
+}
+
+/** A failed Workers AI, Vectorize or section-commit call: recorded on the graph and retried by the next run. */
 export class BindingError extends Error {
   constructor(what: string, cause: unknown) {
     super(`${what} failed: ${cause instanceof Error ? cause.message : String(cause)}`);
@@ -125,9 +156,9 @@ interface SectionResult {
   refused: number;
 }
 
-/** A state the section step set that a feed page carries over: `full`, or a daily budget's error. */
+/** A state the section step set that a feed page carries over: `full`, a daily budget's error, or a failure waiting for its retry time. */
 function heldBySectionStep(state: IndexState): boolean {
-  return state.status === "full" || (state.status === "building" && (state.error === DAILY_BUDGET_ERROR || state.error === DAILY_BLOCKS_ERROR || state.error === SECTIONS_PAUSED_ERROR));
+  return sectionRetryAt(state) !== null || state.status === "full" || (state.status === "building" && (state.error === DAILY_BUDGET_ERROR || state.error === DAILY_BLOCKS_ERROR || state.error === SECTIONS_PAUSED_ERROR));
 }
 
 /**
@@ -288,6 +319,8 @@ class Run {
     const { store, bindings } = this.deps;
     const result: SectionResult = { state, embedded: 0, sections: 0, refused: 0 };
     if (state.t === null) return result;
+    const retryAt = sectionRetryAt(state);
+    if (retryAt !== null && this.now() < retryAt) return result;
     const graphId = state.graphId;
     const dirtyPages = await store.dirtyPages(graphId, SECTION_PAGES_PER_RUN);
     if (dirtyPages.length === 0) {
@@ -396,19 +429,27 @@ class Run {
       ...refusals.flatMap((r) => r.deleteIds),
     ];
     if (chunks.length + deleteIds.length > 0) await this.checkDimensions();
+    const vectors: number[][] = [];
     if (chunks.length > 0) {
       // A page with more changed chunks than one call takes is taken alone, in calls of the limit.
-      const vectors: number[][] = [];
       for (let i = 0; i < chunks.length; i += SECTION_EMBEDS_PER_RUN) {
         const slice = chunks.slice(i, i + SECTION_EMBEDS_PER_RUN).map((c) => c.text);
         vectors.push(...(await binding("Workers AI embedding", () => bindings.embedder.embed(slice))));
       }
-      await binding("Vectorize upsert", () =>
-        this.index.upsert(chunks.map((c, i) => ({ id: c.vectorId, values: vectors[i], namespace: graphId }))),
-      );
     }
-    if (deleteIds.length > 0) await binding("Vectorize delete", () => this.index.deleteByIds(deleteIds));
-    await store.commitSectionStep(taken.map((t) => t.commit), refusals);
+    try {
+      if (chunks.length > 0) {
+        await binding(`Vectorize upsert of ${chunks.length} vectors`, () =>
+          this.index.upsert(chunks.map((c, i) => ({ id: c.vectorId, values: vectors[i], namespace: graphId }))),
+        );
+      }
+      if (deleteIds.length > 0) await binding(`Vectorize delete of ${deleteIds.length} ids`, () => this.index.deleteByIds(deleteIds));
+      // A D1 failure here used to leave the cron run by throwing, with nothing recorded on the graph.
+      await binding(`D1 section commit of ${taken.length} pages`, () => store.commitSectionStep(taken.map((t) => t.commit), refusals));
+    } catch (error) {
+      if (chunks.length > 0) throw new AfterEmbedError(chunks.length, error);
+      throw error;
+    }
     result.embedded = chunks.length;
     result.sections = taken.length;
     result.refused = refusals.length;
@@ -507,7 +548,7 @@ export async function runIndexer(deps: IndexerDeps): Promise<RunReport> {
     }
     // The section step (it does nothing before the full listing completes), unless a feed failure
     // stopped the graph.
-    const stopped = state.status === "error" || state.status === "skipped-e2ee";
+    const stopped = (state.status === "error" && sectionRetryAt(state) === null) || state.status === "skipped-e2ee";
     if (result.status !== "rate-limited" && !stopped) {
       try {
         const step = await run.sections(state);
@@ -516,7 +557,10 @@ export async function runIndexer(deps: IndexerDeps): Promise<RunReport> {
         result.sections += step.sections;
         result.refused += step.refused;
       } catch (error) {
-        const next = failedState(state, error, graph.alias, deps.env);
+        const next =
+          error instanceof AfterEmbedError
+            ? { ...state, status: "error" as const, error: sectionFailedError(error.embedded, run.now() + SECTION_RETRY_MS, error.message) }
+            : failedState(state, error, graph.alias, deps.env);
         if (next === "rate-limited") result.status = "rate-limited";
         else {
           if (!sameState(state, next)) await deps.store.save(next);

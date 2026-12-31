@@ -29,7 +29,7 @@ import {
   workersAiEmbedder,
 } from "../src/semantic/config";
 import { documentText, parseFeedPage, toDocument, vectorId } from "../src/semantic/document";
-import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, SECTIONS_PAUSED_ERROR, runIndexer } from "../src/semantic/indexer";
+import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, SECTIONS_PAUSED_ERROR, SECTION_RETRY_MS, runIndexer } from "../src/semantic/indexer";
 import {
   type MemoryOptions,
   type RankingSignal,
@@ -2987,6 +2987,65 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       await drain(today + DAY_MS);
       expect(await dirtyRows()).toEqual([]);
       expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+    });
+
+    // LC-146, 2026-12-19 to 21: in production a write after the embedding failed on every run. The
+    // embeds were paid for, nothing was stored or counted, and the retry each minute spent the whole
+    // day's 10,000 neurons on the same pages for two days.
+    it("a Vectorize upsert that fails after the embedding is recorded with its retry time; the step embeds nothing for the graph until then, a feed page keeps the error, and the retry builds the page", async () => {
+      const at = Date.UTC(2026, 11, 20, 12);
+      const page = work.addPage("zz Stuck");
+      work.addBlock(page, "zz stuck first");
+      const original = index.upsert.bind(index);
+      index.upsert = async () => {
+        throw new Error("vectorize says no");
+      };
+      const runs = async (from: number, n: number) => {
+        for (let i = 0; i < n; i++) {
+          await expireLeases();
+          await runAt(from + i * 60_000);
+        }
+      };
+      await runs(at, 3);
+      const failed = await semanticStore().state(WORK_ID);
+      expect(failed?.status).toBe("error");
+      expect(failed?.error).toMatch(/^section step failed after embedding 1 sections; retries after 2026-12-20T13:0[0-2]:00\.000Z: Vectorize upsert of 1 vectors failed: vectorize says no$/);
+      const embedsAfterFailure = embedder.calls.length;
+      expect(embedsAfterFailure).toBe(1);
+
+      // Within the hour: no embedding, and a feed page with a change carries the error over.
+      const other = work.addPage("zz Other");
+      work.addBlock(other, "zz other note");
+      await runs(at + 5 * 60_000, 20);
+      expect(embedder.calls.length).toBe(embedsAfterFailure);
+      expect((await semanticStore().state(WORK_ID))?.error).toBe(failed?.error);
+      expect((await dirtyRows()).length).toBe(2);
+      const status = JSON.parse((await callTool(semanticEnv(), "semantic_index_status", { graph: "work" })).text);
+      expect(status).toMatchObject({ status: "error", error: failed?.error });
+
+      // After the retry time, with the write working again.
+      index.upsert = original;
+      await runs(at + SECTION_RETRY_MS + 3 * 60_000, 3);
+      expect(await dirtyRows()).toEqual([]);
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+    });
+
+    it("a D1 section commit that fails after the embedding is recorded on the graph instead of ending the cron run", async () => {
+      const at = Date.UTC(2026, 11, 20, 12);
+      const page = work.addPage("zz Stuck");
+      work.addBlock(page, "zz stuck first");
+      const store = semanticStore();
+      store.commitSectionStep = async () => {
+        throw new Error("D1_ERROR: too many somethings");
+      };
+      for (let i = 0; i < 3; i++) {
+        await expireLeases();
+        await runAt(at + i * 60_000, 10_000, store);
+      }
+      const failed = await semanticStore().state(WORK_ID);
+      expect(failed?.status).toBe("error");
+      expect(failed?.error).toMatch(/^section step failed after embedding 1 sections; retries after \S+: D1 section commit of 1 pages failed: D1_ERROR: too many somethings$/);
+      expect(embedder.calls.length).toBe(1);
     });
 
     it("an edit inside a built section counts no block rows: only rows whose section id changes are written", async () => {
