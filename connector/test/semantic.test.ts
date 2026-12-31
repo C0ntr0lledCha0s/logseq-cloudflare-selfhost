@@ -27,6 +27,7 @@ import {
   type SemanticBindings,
   semanticBindings,
   workersAiEmbedder,
+  VECTORIZE_DELETE_IDS,
 } from "../src/semantic/config";
 import { documentText, parseFeedPage, toDocument, vectorId } from "../src/semantic/document";
 import { DAILY_BLOCKS_ERROR, DAILY_BUDGET_ERROR, SECTIONS_PAUSED_ERROR, SECTION_RETRY_MS, runIndexer } from "../src/semantic/indexer";
@@ -3030,6 +3031,31 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
       expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
     });
 
+    // LC-146, 2026-12-31: the cause of the stalled rebuild. Production answered "VECTOR_DELETE_ERROR
+    // (code = 40007): too many ids in payload; max id count is 100, got 204" to one step's delete.
+    it("a step whose pages hold more than 100 retired block vectors deletes them in calls of at most 100 ids and builds the pages", async () => {
+      const today = Date.UTC(2026, 11, 31, 12);
+      const texts = (p: string) => Array.from({ length: 102 }, (_, i) => `zz ${p} block ${i}`);
+      const seeded = await seed0008Era(WORK_ID, [{ title: "zz Era A", texts: texts("a") }, { title: "zz Era B", texts: texts("b") }]);
+      const sizes: number[] = [];
+      const original = index.deleteByIds.bind(index);
+      index.deleteByIds = async (ids: string[]) => {
+        sizes.push(ids.length);
+        return original(ids);
+      };
+      for (let i = 0; i < 6; i++) {
+        await expireLeases();
+        await runAt(today + i * 60_000);
+      }
+      index.deleteByIds = original;
+      expect(await semanticStore().state(WORK_ID)).toMatchObject({ status: "ready", error: null });
+      expect(await dirtyRows()).toEqual([]);
+      expect(await retiredRows()).toEqual([]);
+      expect(sizes.reduce((n, x) => n + x, 0)).toBe(204);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(VECTORIZE_DELETE_IDS);
+      for (const r of seeded) expect(index.vectors.has(r.vectorId), r.vectorId).toBe(false);
+    });
+
     it("a D1 section commit that fails after the embedding is recorded on the graph instead of ending the cron run", async () => {
       const at = Date.UTC(2026, 11, 20, 12);
       const page = work.addPage("zz Stuck");
@@ -3752,7 +3778,7 @@ describe("section embeddings (plan 2026-12-18 stage 3)", () => {
         throw new Error("vectorize down");
       };
       await expireLeases();
-      await expect(run()).rejects.toThrow("Vectorize delete failed: vectorize down");
+      await expect(run()).rejects.toThrow(/Vectorize delete of \d+ ids failed: vectorize down/);
       await addWork();
       await expireLeases();
       await drain();

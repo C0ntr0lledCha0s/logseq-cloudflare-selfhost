@@ -33,6 +33,8 @@ export const DAILY_SECTION_BLOCKS = 4_000;
 export { SECTION_PAGE_ROWS } from "./sections";
 /** Pending pages `sectionCounts` counts exactly; past it the count reads one more (shown as "more than 100"), so the read stops at 101 rows. */
 export const PENDING_PAGES_SHOWN = 100;
+/** Ids Vectorize takes in one deleteByIds call ("too many ids in payload; max id count is 100"). */
+export const VECTORIZE_DELETE_IDS = 100;
 /** Vectors of disconnected graphs deleted per run. */
 export const ORPHAN_BATCH = 500;
 /** Nearest neighbours fetched per query (Vectorize allows 100 without values or metadata). */

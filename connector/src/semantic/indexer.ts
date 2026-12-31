@@ -6,6 +6,7 @@ import {
   DIMENSIONS,
   LEASE_MS,
   ORPHAN_BATCH,
+  VECTORIZE_DELETE_IDS,
   PAGES_PER_RUN,
   PAGE_SIZE,
   SECTION_EMBEDS_PER_RUN,
@@ -186,11 +187,23 @@ class Run {
     this.dimensionsChecked = true;
   }
 
+  /**
+   * Deletes vectors in calls of at most VECTORIZE_DELETE_IDS ids, in order. A failed call leaves the
+   * earlier ones deleted, which every caller already allows for: a deleted vector whose row is still
+   * stored is deleted again on the retry, and deleting an id that is gone is not an error.
+   */
+  private async deleteVectorIds(ids: string[]): Promise<void> {
+    for (let i = 0; i < ids.length; i += VECTORIZE_DELETE_IDS) {
+      const slice = ids.slice(i, i + VECTORIZE_DELETE_IDS);
+      await binding(`Vectorize delete of ${slice.length} ids`, () => this.index.deleteByIds(slice));
+    }
+  }
+
   async deleteOrphans(): Promise<number> {
     const ids = await this.deps.store.orphans(ORPHAN_BATCH);
     if (ids.length === 0) return 0;
     await this.checkDimensions();
-    await binding("Vectorize delete", () => this.index.deleteByIds(ids));
+    await this.deleteVectorIds(ids);
     await this.deps.store.deleteVectors(ids);
     return ids.length;
   }
@@ -267,7 +280,7 @@ class Run {
     const deleteRetiredIds = [...deleted.values()].map((r) => r.vectorId).filter((id) => retired.has(id));
     if (deleteSectionIds.length + deleteRetiredIds.length > 0) {
       await this.checkDimensions();
-      await binding("Vectorize delete", () => this.index.deleteByIds([...deleteSectionIds, ...deleteRetiredIds]));
+      await this.deleteVectorIds([...deleteSectionIds, ...deleteRetiredIds]);
     }
 
     const pendingT = first ? page.t : state.pendingT;
@@ -443,7 +456,7 @@ class Run {
           this.index.upsert(chunks.map((c, i) => ({ id: c.vectorId, values: vectors[i], namespace: graphId }))),
         );
       }
-      if (deleteIds.length > 0) await binding(`Vectorize delete of ${deleteIds.length} ids`, () => this.index.deleteByIds(deleteIds));
+      await this.deleteVectorIds(deleteIds);
       // A D1 failure here used to leave the cron run by throwing, with nothing recorded on the graph.
       await binding(`D1 section commit of ${taken.length} pages`, () => store.commitSectionStep(taken.map((t) => t.commit), refusals));
     } catch (error) {
