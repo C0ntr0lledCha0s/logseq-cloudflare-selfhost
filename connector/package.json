@@ -26,5 +26,8 @@
     "wrangler": "4.176.0",
     "vitest": "4.1.12",
     "@cloudflare/vitest-plugin": "1.13.0"
+  },
+  "overrides": {
+    "ws": "8.23.4"
   }
 }
