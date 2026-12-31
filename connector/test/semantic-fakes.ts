@@ -130,6 +130,8 @@ export class FakeVectorIndex implements VectorIndex {
 
   async deleteByIds(ids: string[]): Promise<VectorizeAsyncMutation> {
     this.deletes += 1;
+    // Vectorize's own limit and error, as production answered on 2026-12-31 (LC-146).
+    if (ids.length > 100) throw new Error(`VECTOR_DELETE_ERROR (code = 40007): too many ids in payload; max id count is 100, got ${ids.length}`);
     for (const id of ids) this.vectors.delete(id);
     return { mutationId: `d${this.deletes}` };
   }
